@@ -156,9 +156,9 @@ function makeMockServices() {
         sponsoredDemoAvailable: true,
       };
     },
-    async verifyInboundPayment(txHash, minAmountUsdc): Promise<ArcPaymentProof> {
+    async verifyInboundPayment(txHash, minAmountUsdc, expectedPayer): Promise<ArcPaymentProof> {
       return {
-        payer: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        payer: expectedPayer || "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         recipient: treasuryAddr,
         amountUsdc: minAmountUsdc,
         txHash,
@@ -298,7 +298,7 @@ describe("SealPack Engine & Cryptographic Proof Suite", () => {
     await store.flushPendingAnchors();
   });
 
-  it("5. Crowd-Funded Grail Vault hits 100%, picks deterministic winner, and unseals on Walrus rev 1", async () => {
+  it("5. Crowd-Funded Grail Vault hides sealed grade, uses canonical commitment, blocks sponsored buyback, and unseals on Walrus rev 1", async () => {
     const stateFile = makeTempStatePath();
     tempFiles.push(stateFile);
     const { mockArc, mockMorse } = makeMockServices();
@@ -307,39 +307,73 @@ describe("SealPack Engine & Cryptographic Proof Suite", () => {
     const initVaults = await store.getVaults();
     expect(initVaults.activeVault.status).toBe("SEALED");
     expect(initVaults.activeVault.prizeCard).toBeNull();
+    expect(initVaults.activeVault.maskedPrize?.grade).toBe("SEALED · GRADE 10 MYTHIC");
+    expect(initVaults.activeVault.targetUsdc).toBeGreaterThan(initVaults.activeVault.maskedPrize!.estimatedFmvUsdc);
     const vaultId = initVaults.activeVault.vaultId;
 
     const w1 = "0x3333333333333333333333333333333333333333";
     const w2 = "0x4444444444444444444444444444444444444444";
 
-    // 4 contributions of $0.50 = $2.00 goal
-    for (let i = 0; i < 3; i++) {
-      const v = await store.contributeVault({
+    let cur = initVaults.activeVault;
+    let step = 0;
+    while (cur.status === "SEALED" && step < 25) {
+      cur = await store.contributeVault({
         vaultId,
-        contributorWallet: i % 2 === 0 ? w1 : w2,
+        contributorWallet: step % 2 === 0 ? w1 : w2,
         amountUsdc: 0.5,
         demoSponsored: true,
       });
-      expect(v.status).toBe("SEALED");
+      step += 1;
     }
 
-    const revealed = await store.contributeVault({
-      vaultId,
-      contributorWallet: w2,
-      amountUsdc: 0.5,
-      demoSponsored: true,
-    });
+    expect(cur.status).toBe("REVEALED");
+    expect(cur.fundedUsdc).toBeGreaterThanOrEqual(cur.targetUsdc);
+    expect(cur.prizeCard?.rarity).toBe("mythic");
+    expect(cur.walrusReveal?.revisionId).toBe(1);
+    expect([w1, w2]).toContain(cur.winnerWallet!);
 
-    expect(revealed.status).toBe("REVEALED");
-    expect(revealed.fundedUsdc).toBe(2.0);
-    expect(revealed.prizeCard?.rarity).toBe("mythic");
-    expect(revealed.walrusReveal?.revisionId).toBe(1);
-    expect([w1, w2]).toContain(revealed.winnerWallet!);
+    // Verify Proof passes for won Vault Grail pull!
+    const col = await store.getCollection(cur.winnerWallet!);
+    const wonPull = col.items.find((p) => p.poolId === vaultId)!;
+    expect(wonPull).toBeDefined();
+    expect(wonPull.buybackValueUsdc).toBe(0);
+    const vRes = await store.verifyPull(wonPull.pullId);
+    expect(vRes.verified).toBe(true);
+    expect(vRes.commitmentMatch).toBe(true);
+
+    // Sponsored Vault Grail cannot be bought back for USDC
+    await expect(
+      store.buybackPull({ pullId: wonPull.pullId, playerWallet: cur.winnerWallet! }),
+    ).rejects.toThrow(/collectible-only|ineligible/i);
 
     // Additional contribution blocked after reveal
     await expect(
       store.contributeVault({ vaultId, contributorWallet: w1, amountUsdc: 0.25, demoSponsored: true }),
     ).rejects.toThrow(/already unsealed/i);
+
+    // Payer mismatch anti-hijacking check
+    const hijackStore = new SealPackStore({
+      arc: {
+        ...mockArc,
+        async verifyInboundPayment(txHash, minAmountUsdc) {
+          return {
+            payer: w1,
+            recipient: "0x1111111111111111111111111111111111111111",
+            amountUsdc: minAmountUsdc,
+            txHash,
+            blockNumber: 123457,
+            blockHash: `0x${"c".repeat(64)}`,
+            explorerUrl: `https://testnet.arcscan.app/tx/${txHash}`,
+            sponsored: false,
+          };
+        },
+      },
+      morse: mockMorse,
+      stateFilePath: makeTempStatePath(),
+    });
+    await expect(
+      hijackStore.ripPack({ machineId: "spark", playerWallet: w2, txHash: `0x${"7".repeat(64)}` }),
+    ).rejects.toThrow(/does not match/i);
   });
 
   it("6. Returns ripPack & buybackPull without blocking on slow Walrus uploads while verifyPull still verifies live", async () => {
@@ -524,19 +558,22 @@ describe("SealPack Engine & Cryptographic Proof Suite", () => {
     await store.flushPendingAnchors();
 
     // Vault contribution to 100% + resetVault calls saveVaultContribution & rotateVault
-    const vaultBefore = (await store.getVaults()).activeVault;
-    for (let step = 0; step < 4; step++) {
-      await store.contributeVault({
-        vaultId: vaultBefore.vaultId,
+    let vaultState = (await store.getVaults()).activeVault;
+    const vaultId8 = vaultState.vaultId;
+    let steps = 0;
+    while (vaultState.status === "SEALED" && steps < 25) {
+      vaultState = await store.contributeVault({
+        vaultId: vaultId8,
         contributorWallet: playerWallet,
         amountUsdc: 0.5,
         demoSponsored: true,
       });
+      steps += 1;
     }
-    expect(calls.vaultContribCount).toBe(4);
+    expect(calls.vaultContribCount).toBe(steps);
     expect((await store.getVaults()).activeVault.status).toBe("REVEALED");
 
-    await store.resetVault();
+    await store.resetVault({ wallet: playerWallet, isAdmin: false });
     expect(calls.rotateCount).toBe(1);
 
     // Storage health & secret-free host extraction

@@ -172,9 +172,9 @@ function makeGateArc() {
         sponsoredDemoAvailable: true,
       };
     },
-    async verifyInboundPayment(txHash, minAmountUsdc) {
+    async verifyInboundPayment(txHash, minAmountUsdc, expectedPayer) {
       return {
-        payer: TREASURY_ADDR,
+        payer: expectedPayer || TREASURY_ADDR,
         recipient: TREASURY_ADDR,
         amountUsdc: minAmountUsdc,
         txHash,
