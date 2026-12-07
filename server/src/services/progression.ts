@@ -25,7 +25,7 @@ export interface OwnedCardForScore {
   collectionId: string;
   cardDefinitionId: string;
   rarity: RarityTier;
-  ownershipState: "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" | "WITHDRAW_PENDING" | "WITHDRAWN";
+  ownershipState: "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" | "WITHDRAW_PENDING" | "WITHDRAWN" | "TRADE_PENDING";
 }
 
 export interface SetScoreBreakdown {
@@ -58,7 +58,7 @@ export function computeCardIndividualScoreV1(rarity: RarityTier, isExtraDuplicat
 
 /**
  * Deterministic Collection Score v1:
- * - Only currently OWNED cards contribute (BOUGHT_BACK, BUYBACK_PENDING, WITHDRAW_PENDING, WITHDRAWN are excluded).
+ * - Only currently OWNED cards contribute (BOUGHT_BACK, BUYBACK_PENDING, TRADE_PENDING, WITHDRAW_PENDING, WITHDRAWN are excluded).
  * - First owned copy of each unique card_definition_id awards full rarity points (10/25/60/150/350).
  * - Up to 3 extra owned copies of the same card_definition_id award 20% rarity points each (4th+ duplicate adds 0).
  * - Standard collections (countsTowardSetMilestones = true) award +50/+125/+250/+500 at 25%/50%/75%/100% unique set completion.
@@ -221,7 +221,9 @@ export interface MissionSeedRow {
     | "UNIQUE_CARDS_IN_SET"
     | "COLLECTION_SCORE"
     | "BATTLES_PLAYED"
-    | "BATTLES_WON";
+    | "BATTLES_WON"
+    | "GIFTS_SENT"
+    | "TRADES_COMPLETED";
   targetValue: number;
   targetCollectionId: string | null;
   xpReward: number;
@@ -360,6 +362,32 @@ export const P0_MISSIONS_SEED: MissionSeedRow[] = [
     cosmeticRewardId: "badge_arena_champion",
     sortOrder: 10,
   },
+  {
+    missionId: "milestone_gift_1_pack",
+    code: "MILESTONE_GIFT_1_PACK",
+    title: "Pack Patron",
+    description: "Send 1 Gift Pack to another collector on Arc Testnet to unlock the Generous Breaker crest.",
+    cadence: "MILESTONE",
+    metricType: "GIFTS_SENT",
+    targetValue: 1,
+    targetCollectionId: null,
+    xpReward: 100,
+    cosmeticRewardId: "badge_generous_breaker",
+    sortOrder: 11,
+  },
+  {
+    missionId: "milestone_complete_1_trade",
+    code: "MILESTONE_COMPLETE_1_TRADE",
+    title: "Vault Negotiator",
+    description: "Complete 1 atomic P2P Card Trade to unlock the Emerald Exchange frame.",
+    cadence: "MILESTONE",
+    metricType: "TRADES_COMPLETED",
+    targetValue: 1,
+    targetCollectionId: null,
+    xpReward: 150,
+    cosmeticRewardId: "frame_emerald_exchange",
+    sortOrder: 12,
+  },
 ];
 
 export interface CosmeticSeedRow {
@@ -431,6 +459,17 @@ export const P0_COSMETICS_SEED: CosmeticSeedRow[] = [
     sortOrder: 5,
   },
   {
+    cosmeticId: "frame_emerald_exchange",
+    kind: "FRAME",
+    name: "Emerald Exchange Frame",
+    description: "Luminous emerald border unlocked after completing 1 atomic P2P card trade.",
+    cssClass: "frame-emerald-exchange",
+    unlockRuleType: "MISSION",
+    unlockThreshold: 1,
+    unlockRef: "milestone_complete_1_trade",
+    sortOrder: 6,
+  },
+  {
     cosmeticId: "badge_genesis_collector",
     kind: "BADGE",
     name: "Genesis Collector",
@@ -495,6 +534,17 @@ export const P0_COSMETICS_SEED: CosmeticSeedRow[] = [
     unlockThreshold: 3,
     unlockRef: "milestone_win_3_battles",
     sortOrder: 15,
+  },
+  {
+    cosmeticId: "badge_generous_breaker",
+    kind: "BADGE",
+    name: "Generous Breaker",
+    description: "Awarded for gifting a sealed pack to another collector on Arc Testnet.",
+    cssClass: "badge-generous",
+    unlockRuleType: "MISSION",
+    unlockThreshold: 1,
+    unlockRef: "milestone_gift_1_pack",
+    sortOrder: 16,
   },
 ];
 

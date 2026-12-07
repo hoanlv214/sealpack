@@ -5,6 +5,10 @@ import { applyP0SchemaMigration } from "./002_p0_schema.js";
 import { applyP0Seed } from "./002_p0_seed.js";
 import { applyP1BattlesSchemaMigration } from "./003_p1_battles_schema.js";
 import { applyP1Seed } from "./003_p1_seed.js";
+import { applyP2SocialSchemaMigration } from "./004_p2_social_schema.js";
+import { applyP2Seed } from "./004_p2_seed.js";
+import { applyP3OnchainNftSchemaMigration } from "./005_p3_onchain_nft_schema.js";
+import { applySecurityVaultHardeningMigration } from "./006_security_vault_hardening.js";
 
 const DDL_ADVISORY_LOCK_KEY = 904200201;
 
@@ -31,9 +35,9 @@ export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promi
 export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
   try {
     const check = await pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed')`,
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006')`,
     );
-    if ((check.rows[0]?.cnt ?? 0) >= 5) {
+    if ((check.rows[0]?.cnt ?? 0) >= 9) {
       return;
     }
   } catch {
@@ -43,15 +47,27 @@ export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
 }
 
 export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
+  let applied = new Set<string>();
+  try {
+    const res = await pool.query<{ version: string }>(`SELECT version FROM sealpack_schema_migrations`);
+    applied = new Set(res.rows.map((r) => r.version));
+  } catch {
+    applied = new Set();
+  }
+
   await withDdlTx(pool, async (client) => {
     await client.query(SCHEMA_SQL);
-    await applyBaselineMigration(client);
-    await applyP0SchemaMigration(client);
-    await applyP1BattlesSchemaMigration(client);
+    if (!applied.has("001")) await applyBaselineMigration(client);
+    if (!applied.has("002")) await applyP0SchemaMigration(client);
+    if (!applied.has("003")) await applyP1BattlesSchemaMigration(client);
+    if (!applied.has("004")) await applyP2SocialSchemaMigration(client);
+    if (!applied.has("005")) await applyP3OnchainNftSchemaMigration(client);
+    if (!applied.has("006")) await applySecurityVaultHardeningMigration(client);
   });
   await withDdlTx(pool, async (client) => {
     await applyP0Seed(client);
     await applyP1Seed(client);
+    await applyP2Seed(client);
   });
 }
 

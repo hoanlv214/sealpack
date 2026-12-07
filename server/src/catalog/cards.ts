@@ -726,12 +726,64 @@ export const VAULT_GRAIL_CARDS: Array<Omit<CardTemplate, "machineId" | "poolCopi
     set: "Crowd-Funded Grail Crate",
     rarity: "mythic",
     grade: "PSA 10 GEM MINT",
-    fmvUsdc: 5.0,
+    fmvUsdc: 4.0,
     edition: "1/1 VAULT GRAIL",
-    tagline: "Revealed irreversibly on Walrus rev 1 upon hitting $2.00 community goal.",
+    tagline: "Revealed irreversibly on Walrus rev 1 upon hitting 100% community goal.",
     artworkId: "relic-crown",
   },
+  {
+    id: "vault-emperor-3",
+    name: "Obsidian Mecha Emperor 1/1",
+    set: "Crowd-Funded Grail Crate",
+    rarity: "mythic",
+    grade: "CGC 10 PRISTINE",
+    fmvUsdc: 3.5,
+    edition: "1/1 VAULT GRAIL",
+    tagline: "Apex cybernetic guardian sealed for collective Arc pool contributors.",
+    artworkId: "mecha-emperor",
+  },
+  {
+    id: "vault-hyperion-4",
+    name: "Hyperion Aegis Prime 1/1",
+    set: "Crowd-Funded Grail Crate",
+    rarity: "mythic",
+    grade: "PSA 10 GEM MINT",
+    fmvUsdc: 3.0,
+    edition: "1/1 VAULT GRAIL",
+    tagline: "Solar vanguard slab decrypted only when community vault funding closes.",
+    artworkId: "mecha-hyperion",
+  },
+  {
+    id: "vault-ark-5",
+    name: "Celestial Threshold Ark 1/1",
+    set: "Crowd-Funded Grail Crate",
+    rarity: "mythic",
+    grade: "BGS 10 BLACK LABEL",
+    fmvUsdc: 2.5,
+    edition: "1/1 VAULT GRAIL",
+    tagline: "Threshold-encrypted reliquary anchored on Walrus & Arc.",
+    artworkId: "grail-ark",
+  },
+  {
+    id: "vault-genesis-6",
+    name: "Genesis Seal Singularity 1/1",
+    set: "Crowd-Funded Grail Crate",
+    rarity: "mythic",
+    grade: "CGC 10 PRISTINE",
+    fmvUsdc: 2.0,
+    edition: "1/1 VAULT GRAIL",
+    tagline: "Pure cryptographic relic minted 1-of-1 for the Grail Vault draw.",
+    artworkId: "relic-genesis",
+  },
 ];
+
+/**
+ * Ensures Grail Vault funding target strictly exceeds both FMV and 90% buyback payout
+ * so no user or consortium can execute risk-free treasury arbitrage.
+ */
+export function computeVaultTargetUsdc(fmvUsdc: number): number {
+  return Math.ceil(fmvUsdc * 1.12 * 4) / 4;
+}
 
 export const P0_COLLECTIONS: CollectionMeta[] = [
   {

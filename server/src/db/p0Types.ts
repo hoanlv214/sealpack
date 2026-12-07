@@ -8,7 +8,8 @@ export type OwnershipState =
   | "BUYBACK_PENDING"
   | "BOUGHT_BACK"
   | "WITHDRAW_PENDING"
-  | "WITHDRAWN";
+  | "WITHDRAWN"
+  | "TRADE_PENDING";
 
 export type MintStatus = "NONE" | "MINT_PENDING" | "MINTED_ONCHAIN";
 
@@ -18,7 +19,13 @@ export type OutboxJobType =
   | "ANCHOR_WALRUS_REVEAL"
   | "ANCHOR_WALRUS_BUYBACK"
   | "RECONCILE_ARC_PAYOUT"
-  | "ANCHOR_WALRUS_BATTLE";
+  | "ANCHOR_WALRUS_BATTLE"
+  | "ANCHOR_WALRUS_GIFT"
+  | "ANCHOR_WALRUS_TRADE"
+  | "ANCHOR_WALRUS_VAULT_REVEAL"
+  | "MINT_ARC_ERC721"
+  | "WITHDRAW_ARC_ERC721"
+  | "BURN_ARC_ERC721";
 
 export interface ReservedBuybackBatch {
   payoutId: string;
@@ -81,7 +88,7 @@ export interface OwnershipEventDTO {
 
 export interface CardProofDTO {
   proofId: string;
-  proofKind: "POOL_SEAL" | "REVEAL_RECEIPT" | "BUYBACK_RECEIPT";
+  proofKind: "POOL_SEAL" | "REVEAL_RECEIPT" | "BUYBACK_RECEIPT" | "BATTLE_RECEIPT" | "GIFT_RECEIPT" | "TRADE_RECEIPT";
   proofStatus: "STAGED" | "ANCHORED" | "VERIFIED" | "FAILED";
   receiptContentSha256: string;
   walrusBlobId: string | null;
@@ -97,7 +104,7 @@ export interface CardProofDTO {
 export interface CardInstanceDetailDTO {
   cardInstanceId: string;
   legacyPullId: string;
-  originType: "PACK_PULL" | "VAULT_GRAIL";
+  originType: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL";
   collectionId: string;
   cardDefinitionId: string;
   machineId: string;
@@ -112,10 +119,28 @@ export interface CardInstanceDetailDTO {
   initialOwnerWallet: string;
   currentOwnerWallet: string | null;
   ownershipState: OwnershipState;
+  isDemoSponsored?: boolean;
   mintStatus: MintStatus;
   erc721Contract: string | null;
   erc721TokenId: string | null;
   mintTxHash: string | null;
+  vaultId: string;
+  gradingCompany: string;
+  gradingId: string;
+  genericGrade: number;
+  parallelLabel: string;
+  releaseYear: number;
+  nftStandard: string;
+  blockchainName: string;
+  chainId: number;
+  tokenUri: string | null;
+  mintExplorerUrl: string | null;
+  tokenExplorerUrl: string | null;
+  contractExplorerUrl: string | null;
+  withdrawTxHash: string | null;
+  withdrawExplorerUrl: string | null;
+  burnTxHash: string | null;
+  custodyMode: "VAULT_CUSTODY" | "EXTERNAL_WALLET" | "BURNED_RECLAIMED";
   arcRevealTxHash: string;
   slotCommitment: string;
   entropyDigest: string;
@@ -300,4 +325,108 @@ export interface LeaderboardResponseDTO {
   totalCollectors: number;
   entries: LeaderboardEntryDTO[];
   viewerEntry: LeaderboardEntryDTO | null;
+}
+
+export type GiftStatus = "PENDING" | "CLAIMED" | "OPENED" | "CANCELLED" | "EXPIRED" | "REFUNDED";
+
+export interface GiftPackDTO {
+  giftId: string;
+  machineId: "spark" | "nova" | "sovereign";
+  quantity: 1 | 3 | 5;
+  totalCostUsdc: number;
+  senderWallet: string;
+  recipientWallet: string;
+  message: string | null;
+  arcTxHash: string;
+  arcBlockNumber: number;
+  arcExplorerUrl: string;
+  sponsored: boolean;
+  status: GiftStatus;
+  claimedByWallet: string | null;
+  expiresAt: string;
+  claimedAt: string | null;
+  openedAt: string | null;
+  cancelledAt: string | null;
+  revealedCards: Array<{
+    cardInstanceId: string;
+    card: CardTemplate;
+    slotIndex: number;
+    poolId: string;
+  }>;
+  receiptContentSha256: string | null;
+  walrusBlobId: string | null;
+  walrusBlobSha256: string | null;
+  walrusUrl: string | null;
+  createdAt: string;
+}
+
+export type TradeStatus = "OPEN" | "ACCEPTED" | "CANCELLED" | "EXPIRED";
+
+export interface TradeItemDTO {
+  cardInstanceId: string;
+  side: "OFFERED" | "REQUESTED";
+  isActive: boolean;
+  ownershipState: OwnershipState;
+  currentOwnerWallet: string | null;
+  card: CardTemplate;
+  slotIndex: number;
+  poolId: string;
+}
+
+export interface TradeOfferDTO {
+  tradeId: string;
+  proposerWallet: string;
+  counterpartyWallet: string;
+  status: TradeStatus;
+  note: string | null;
+  expiresAt: string;
+  receiptContentSha256: string | null;
+  walrusBlobId: string | null;
+  walrusBlobSha256: string | null;
+  walrusUrl: string | null;
+  createdAt: string;
+  settledAt: string | null;
+  offeredItems: TradeItemDTO[];
+  requestedItems: TradeItemDTO[];
+}
+
+export type ActivityCategory = "all" | "pulls" | "battles" | "gifts" | "trades";
+
+export interface ActivityEventDTO {
+  activityId: string;
+  kind: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_SETTLED" | "GIFT_SENT" | "GIFT_OPENED" | "TRADE_SETTLED";
+  category: Exclude<ActivityCategory, "all">;
+  actorWallet: string;
+  counterpartyWallet: string | null;
+  title: string;
+  subtitle: string;
+  amountUsdc: number | null;
+  primaryCardInstanceId: string | null;
+  referenceId: string;
+  walrusBlobId: string | null;
+  createdAt: string;
+}
+
+export interface SlabContractInfoDTO {
+  enabled: boolean;
+  contractAddress: string | null;
+  standard: "ERC-721";
+  blockchainName: string;
+  chainId: number;
+  vaultCustodian: string | null;
+  contractExplorerUrl: string | null;
+}
+
+export interface OnChainVerificationDTO {
+  verified: boolean;
+  contractAddress: string;
+  tokenId: string;
+  onChainOwner: string | null;
+  burned: boolean;
+  tokenUri: string | null;
+  vaultId: string | null;
+  gradingId: string | null;
+  walrusSealSha256: string | null;
+  contractExplorerUrl: string;
+  tokenExplorerUrl: string;
 }
