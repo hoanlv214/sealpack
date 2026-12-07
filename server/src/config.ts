@@ -56,6 +56,8 @@ export const CONFIG = {
   arcUsdcAddress: String(process.env.ARC_USDC_ADDRESS || "0x3600000000000000000000000000000000000000").trim() as `0x${string}`,
   arcExplorerUrl: String(process.env.ARC_EXPLORER_URL || "https://testnet.arcscan.app").trim().replace(/\/$/, ""),
   arcTreasuryPrivateKey: String(process.env.ARC_TREASURY_PRIVATE_KEY || "").trim(),
+  arcSlabContractAddress: String(process.env.ARC_SLAB_ERC721_CONTRACT || "").trim(),
+  publicApiBaseUrl: String(process.env.PUBLIC_API_BASE_URL || "http://127.0.0.1:4100").trim().replace(/\/$/, ""),
   arcFaucetUrl: "https://faucet.circle.com",
   morseNetwork: ((): "testnet" | "mainnet" => {
     const raw = String(process.env.MORSE_NETWORK || "testnet").trim().toLowerCase();
@@ -73,5 +75,12 @@ export const CONFIG = {
     packPulls: "pack-pulls",
     grailVaults: "grail-vaults",
   },
+  allowSponsoredBuyback:
+    String(process.env.ALLOW_SPONSORED_BUYBACK ?? (process.env.NODE_ENV === "production" ? "false" : "true"))
+      .trim()
+      .toLowerCase() === "true",
+  adminApiKey: String(process.env.SEALPACK_ADMIN_KEY || "").trim(),
+  requireWalletAuth: String(process.env.REQUIRE_WALLET_AUTH ?? "true").trim().toLowerCase() !== "false",
+  trustProxy: String(process.env.TRUST_PROXY ?? "1").trim(),
   dataDir: resolve(REPO_ROOT, "data"),
 };

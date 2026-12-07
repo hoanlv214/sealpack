@@ -86,7 +86,7 @@ export interface ArcReconciliationResult {
 export interface IArcUsdcService {
   getTreasuryAddress?(): string;
   getTreasuryInfo(): Promise<ArcTreasuryInfo>;
-  verifyInboundPayment(txHash: string, minAmountUsdc: number): Promise<ArcPaymentProof>;
+  verifyInboundPayment(txHash: string, minAmountUsdc: number, expectedPayer?: string): Promise<ArcPaymentProof>;
   executeBuybackPayout(toAddress: string, amountUsdc: number): Promise<ArcPayoutReceipt>;
   executeSponsoredDemoPayment(amountUsdc: number): Promise<ArcPaymentProof>;
   getPendingNonce?(address?: string): Promise<number>;
@@ -218,7 +218,7 @@ export class ArcUsdcService implements IArcUsdcService {
     };
   }
 
-  async verifyInboundPayment(txHash: string, minAmountUsdc: number): Promise<ArcPaymentProof> {
+  async verifyInboundPayment(txHash: string, minAmountUsdc: number, expectedPayer?: string): Promise<ArcPaymentProof> {
     const hash = txHash.trim() as `0x${string}`;
     if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) {
       throw new Error("Invalid Arc transaction hash format.");
@@ -267,6 +267,12 @@ export class ArcUsdcService implements IArcUsdcService {
     if (matchedAmount + 0.0001 < minAmountUsdc) {
       throw new Error(
         `Arc payment ${hash} delivered ${matchedAmount.toFixed(4)} USDC to treasury ${treasury}, required ${minAmountUsdc.toFixed(4)} USDC.`,
+      );
+    }
+
+    if (expectedPayer && matchedPayer.toLowerCase() !== expectedPayer.trim().toLowerCase()) {
+      throw new Error(
+        `Arc payment sender (${matchedPayer}) does not match claiming wallet (${expectedPayer}).`,
       );
     }
 

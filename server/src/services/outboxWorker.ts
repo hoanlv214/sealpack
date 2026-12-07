@@ -2,12 +2,14 @@ import { CONFIG } from "../config.js";
 import type { IStateRepository } from "../db/repository.js";
 import type { StagedBuybackAnchorPayload } from "../db/p0Types.js";
 import type { IArcUsdcService } from "./arcUsdc.js";
+import type { IArcSlabNftService } from "./arcSlabNft.js";
 import type { IMorseWalrusService } from "./morseWalrus.js";
-import { canonicalJson, sha256Hex } from "./poolEngine.js";
-import type { PullRecord } from "./store.js";
+import { canonicalJson, sha256Hex, type WalrusSealAnchor } from "./poolEngine.js";
+import type { GrailVaultState, PullRecord } from "./store.js";
 
 export interface OutboxWorkerCallbacks {
   onPullsUpdated?: (pulls: PullRecord[]) => void;
+  onVaultUpdated?: (vault: GrailVaultState) => void;
   buildBuybackPayload: (ctx: {
     payoutId: string;
     recipientWallet: string;
@@ -30,6 +32,7 @@ export class OutboxWorker {
     private readonly morse: IMorseWalrusService,
     private readonly callbacks: OutboxWorkerCallbacks,
     workerId?: string,
+    private readonly slabNft?: IArcSlabNftService,
   ) {
     this.workerId = workerId || `worker_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
   }
@@ -162,6 +165,143 @@ export class OutboxWorker {
         return true;
       }
 
+      if (job.jobType === "ANCHOR_WALRUS_GIFT") {
+        const giftId = String(job.payload.giftId || "");
+        const cardInstanceIds = Array.isArray(job.payload.cardInstanceIds)
+          ? job.payload.cardInstanceIds.map(String)
+          : [];
+        const collection = String(job.payload.collection || CONFIG.morseCollections.packPulls);
+        const entryName = String(job.payload.entryName || giftId || job.jobId);
+        const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
+        const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
+        const declaredSha = job.payload.receiptContentSha256 ? String(job.payload.receiptContentSha256) : computedPayloadSha;
+        if (computedPayloadSha !== declaredSha) {
+          throw new Error(
+            `Fail-closed: gift receiptPayload SHA-256 (${computedPayloadSha}) does not match declared (${declaredSha}).`,
+          );
+        }
+        const receiptContentSha256 = computedPayloadSha;
+
+        const anchor = await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
+        const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
+        if (walrusBlobSha256 !== receiptContentSha256) {
+          throw new Error(
+            `Fail-closed: gift Walrus SHA-256 (${walrusBlobSha256}) mismatch (${receiptContentSha256}).`,
+          );
+        }
+
+        if (this.repo.recordWalrusGiftAnchored && giftId) {
+          const updatedPulls = await this.repo.recordWalrusGiftAnchored({
+            giftId,
+            cardInstanceIds,
+            receiptContentSha256,
+            walrusBlobId: anchor.blobId || null,
+            walrusBlobSha256,
+            anchor,
+          });
+          if (updatedPulls.length > 0) {
+            this.callbacks.onPullsUpdated?.(updatedPulls);
+          }
+        }
+
+        await this.repo.completeOutboxJob(job.jobId);
+        return true;
+      }
+
+      if (job.jobType === "ANCHOR_WALRUS_TRADE") {
+        const tradeId = String(job.payload.tradeId || "");
+        const cardInstanceIds = Array.isArray(job.payload.cardInstanceIds)
+          ? job.payload.cardInstanceIds.map(String)
+          : [];
+        const collection = String(job.payload.collection || CONFIG.morseCollections.packPulls);
+        const entryName = String(job.payload.entryName || tradeId || job.jobId);
+        const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
+        const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
+        const declaredSha = job.payload.receiptContentSha256 ? String(job.payload.receiptContentSha256) : computedPayloadSha;
+        if (computedPayloadSha !== declaredSha) {
+          throw new Error(
+            `Fail-closed: trade receiptPayload SHA-256 (${computedPayloadSha}) does not match declared (${declaredSha}).`,
+          );
+        }
+        const receiptContentSha256 = computedPayloadSha;
+
+        const anchor = await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
+        const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
+        if (walrusBlobSha256 !== receiptContentSha256) {
+          throw new Error(
+            `Fail-closed: trade Walrus SHA-256 (${walrusBlobSha256}) mismatch (${receiptContentSha256}).`,
+          );
+        }
+
+        if (this.repo.recordWalrusTradeAnchored && tradeId) {
+          await this.repo.recordWalrusTradeAnchored({
+            tradeId,
+            cardInstanceIds,
+            receiptContentSha256,
+            walrusBlobId: anchor.blobId || null,
+            walrusBlobSha256,
+            anchor,
+          });
+        }
+
+        await this.repo.completeOutboxJob(job.jobId);
+        return true;
+      }
+
+      if (job.jobType === "ANCHOR_WALRUS_VAULT_REVEAL") {
+        const vaultId = String(job.payload.vaultId || "");
+        const cardInstanceIds = Array.isArray(job.payload.cardInstanceIds)
+          ? job.payload.cardInstanceIds.map(String)
+          : [];
+        const collection = String(job.payload.collection || CONFIG.morseCollections.grailVaults);
+        const entryName = String(job.payload.entryName || `${vaultId}-reveal`);
+        const rawEntryId = job.payload.entryId;
+        const entryId = rawEntryId !== null && rawEntryId !== undefined && Number.isFinite(Number(rawEntryId))
+          ? Number(rawEntryId)
+          : null;
+        const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
+        const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
+        const declaredSha = job.payload.receiptContentSha256 ? String(job.payload.receiptContentSha256) : computedPayloadSha;
+        if (computedPayloadSha !== declaredSha) {
+          throw new Error(
+            `Fail-closed: vault receiptPayload SHA-256 (${computedPayloadSha}) does not match declared (${declaredSha}).`,
+          );
+        }
+        const receiptContentSha256 = computedPayloadSha;
+
+        const anchor: WalrusSealAnchor =
+          entryId !== null
+            ? await this.morse.revealEntryDirect(collection, entryId, receiptPayload)
+            : await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
+
+        const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
+        if (walrusBlobSha256 !== receiptContentSha256) {
+          throw new Error(
+            `Fail-closed: vault Walrus SHA-256 (${walrusBlobSha256}) mismatch (${receiptContentSha256}).`,
+          );
+        }
+
+        if (this.repo.recordWalrusVaultRevealed && vaultId) {
+          const res = await this.repo.recordWalrusVaultRevealed({
+            vaultId,
+            cardInstanceIds,
+            receiptContentSha256,
+            walrusBlobId: anchor.blobId || null,
+            walrusBlobSha256,
+            anchor,
+          });
+          if (res.updatedPulls.length > 0) {
+            this.callbacks.onPullsUpdated?.(res.updatedPulls);
+          }
+          if (res.updatedVault) {
+            this.callbacks.onVaultUpdated?.(res.updatedVault);
+          }
+        }
+
+        await this.repo.completeOutboxJob(job.jobId);
+        return true;
+      }
+
       if (job.jobType === "RECONCILE_ARC_PAYOUT") {
         const payoutId = String(job.payload.payoutId || "");
         if (!payoutId || !this.repo.getPayoutById) {
@@ -220,6 +360,113 @@ export class OutboxWorker {
         // UNKNOWN: do NOT rollback cards; reschedule reconciliation safely
         await this.repo.retryOrFailOutboxJob(job.jobId, rec.reason);
         return true;
+      }
+
+      if (job.jobType === "MINT_ARC_ERC721") {
+        const cardInstanceId = String(job.payload.cardInstanceId || "");
+        if (!cardInstanceId || !this.slabNft || !this.repo.reserveSlabMint || !this.repo.finalizeSlabMintConfirmed || !this.repo.finalizeSlabMintFailed) {
+          throw new Error("Missing cardInstanceId or slabNft repository handlers.");
+        }
+        const info = this.slabNft.getContractInfo();
+        if (!info.enabled || !info.contractAddress || !info.vaultCustodian) {
+          await this.repo.retryOrFailOutboxJob(job.jobId, "ERC-721 Slab contract not enabled yet.");
+          return true;
+        }
+        const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
+        const reserved = await this.repo.reserveSlabMint({
+          cardInstanceId,
+          chainId: CONFIG.arcChainId,
+          fromAddress: info.vaultCustodian,
+          contractAddress: info.contractAddress,
+          onChainPendingNonce,
+        });
+        if (reserved.alreadyMinted) {
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        }
+        try {
+          const receipt = await this.slabNft.mintVaultedSlab({
+            cardInstanceId: reserved.cardInstanceId,
+            vaultId: reserved.vaultId,
+            gradingId: reserved.gradingId,
+            walrusSha256: reserved.walrusSha256,
+            tokenUri: reserved.tokenUri,
+            nonce: reserved.nonce,
+          });
+          await this.repo.finalizeSlabMintConfirmed({
+            cardInstanceId: reserved.cardInstanceId,
+            chainId: CONFIG.arcChainId,
+            fromAddress: info.vaultCustodian,
+            nonce: reserved.nonce,
+            contractAddress: receipt.contractAddress,
+            tokenId: receipt.tokenId,
+            txHash: receipt.txHash,
+            tokenUri: reserved.tokenUri,
+          });
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
+          await this.repo.finalizeSlabMintFailed({
+            cardInstanceId: reserved.cardInstanceId,
+            chainId: CONFIG.arcChainId,
+            fromAddress: info.vaultCustodian,
+            nonce: reserved.nonce,
+            reason: msg,
+            txBroadcasted: maybeBroadcasted,
+          });
+          throw err;
+        }
+      }
+
+      if (job.jobType === "BURN_ARC_ERC721") {
+        const cardInstanceId = String(job.payload.cardInstanceId || "");
+        if (!cardInstanceId || !this.slabNft || !this.repo.reserveSlabBurn || !this.repo.finalizeSlabBurnConfirmed || !this.repo.finalizeSlabBurnFailed) {
+          throw new Error("Missing cardInstanceId or burn repository handlers.");
+        }
+        const info = this.slabNft.getContractInfo();
+        if (!info.enabled || !info.contractAddress || !info.vaultCustodian) {
+          await this.repo.retryOrFailOutboxJob(job.jobId, "ERC-721 Slab contract not enabled yet.");
+          return true;
+        }
+        const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
+        const reserved = await this.repo.reserveSlabBurn({
+          cardInstanceId,
+          chainId: CONFIG.arcChainId,
+          fromAddress: info.vaultCustodian,
+          contractAddress: info.contractAddress,
+          onChainPendingNonce,
+        });
+        if (reserved.skipBurn) {
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        }
+        try {
+          const receipt = await this.slabNft.burnVaultedSlab({
+            tokenId: reserved.tokenId,
+            nonce: reserved.nonce,
+          });
+          await this.repo.finalizeSlabBurnConfirmed({
+            cardInstanceId: reserved.cardInstanceId,
+            chainId: CONFIG.arcChainId,
+            fromAddress: info.vaultCustodian,
+            nonce: reserved.nonce,
+            txHash: receipt.txHash,
+          });
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
+          await this.repo.finalizeSlabBurnFailed({
+            chainId: CONFIG.arcChainId,
+            fromAddress: info.vaultCustodian,
+            nonce: reserved.nonce,
+            txBroadcasted: maybeBroadcasted,
+          });
+          throw err;
+        }
       }
 
       throw new Error(`Unsupported outbox jobType: ${job.jobType}`);

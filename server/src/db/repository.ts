@@ -3,7 +3,7 @@ import { basename, dirname } from "node:path";
 import { Pool, type PoolClient } from "pg";
 import type { MachineId } from "../catalog/cards.js";
 import type { MachinePool, WalrusSealAnchor } from "../services/poolEngine.js";
-import type { GrailVaultState, PersistedState, PullRecord } from "../services/store.js";
+import type { GrailVaultState, PersistedState, PullRecord, VaultContribution } from "../services/store.js";
 import { ensureSchemaAndSeedFast } from "./migrations/index.js";
 import { JsonP0StoreHelper } from "./p0JsonRepo.js";
 import {
@@ -23,15 +23,21 @@ import {
   recordPayoutSignedSql,
   recordVerificationResultSql,
   recordWalrusProofAnchoredSql,
+  recordWalrusVaultRevealedSql,
   reserveBuybackBatchSql,
   retryOrFailOutboxJobSql,
+  rotateVaultSql,
+  saveVaultContributionSql,
 } from "./p0SqlRepo.js";
 import type {
+  ActivityCategory,
+  ActivityEventDTO,
   BattleDetailDTO,
   BattleMode,
   BattleWinRule,
   BinderResponseDTO,
   CardInstanceDetailDTO,
+  GiftPackDTO,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
   OutboxJobRecord,
@@ -39,6 +45,8 @@ import type {
   ProgressionResponseDTO,
   ReservedBuybackBatch,
   StagedBuybackAnchorPayload,
+  TradeOfferDTO,
+  TradeStatus,
 } from "./p0Types.js";
 import {
   createBattleSql,
@@ -49,6 +57,33 @@ import {
   listBattlesSql,
   recordWalrusBattleAnchoredSql,
 } from "./p1SqlRepo.js";
+import {
+  acceptTradeOfferSql,
+  cancelGiftPackSql,
+  cancelTradeOfferSql,
+  claimGiftPackSql,
+  createGiftPackSql,
+  createTradeOfferSql,
+  getGiftDetailSql,
+  getTradeDetailSql,
+  getUnifiedActivityFeedSql,
+  listGiftsSql,
+  listTradesSql,
+  recordWalrusGiftAnchoredSql,
+  recordWalrusTradeAnchoredSql,
+} from "./p2SqlRepo.js";
+import {
+  finalizeSlabBurnConfirmedSql,
+  finalizeSlabBurnFailedSql,
+  finalizeSlabMintConfirmedSql,
+  finalizeSlabMintFailedSql,
+  finalizeSlabWithdrawConfirmedSql,
+  finalizeSlabWithdrawFailedSql,
+  getTokenMetadataJsonSql,
+  requestSlabWithdrawSql,
+  reserveSlabBurnSql,
+  reserveSlabMintSql,
+} from "./p3SqlRepo.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
 
 export interface StorageHealth {
@@ -93,14 +128,26 @@ export interface IStateRepository {
     vault: GrailVaultState;
     txHash: string;
     consumedFor: string;
+    contribution?: VaultContribution;
     prizePull?: PullRecord;
     stateSnapshot?: PersistedState;
-  }): Promise<void>;
+  }): Promise<{ vault: GrailVaultState; prizePull?: PullRecord; outboxJobId?: string } | void>;
   rotateVault(params: {
     archivedVault: GrailVaultState;
     nextActiveVault: GrailVaultState;
+    actorWallet?: string;
+    isAdmin?: boolean;
     stateSnapshot?: PersistedState;
-  }): Promise<void>;
+  }): Promise<{ rotated: boolean; activeVault: GrailVaultState; archivedVault?: GrailVaultState } | void>;
+  recordWalrusVaultRevealed?(params: {
+    vaultId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<{ updatedPulls: PullRecord[]; updatedVault: GrailVaultState | null }>;
+  loadVaultsSnapshot?(): Promise<{ activeVault: GrailVaultState; archivedVaults: GrailVaultState[] } | null>;
   getHealth(): Promise<StorageHealth>;
   close(): Promise<void>;
 
@@ -233,6 +280,166 @@ export interface IStateRepository {
     limit?: number;
     viewerWallet?: string;
   }): Promise<LeaderboardResponseDTO>;
+  createGiftPack?(params: {
+    giftId: string;
+    machineId: MachineId;
+    quantity: 1 | 3 | 5;
+    totalCostUsdc: number;
+    senderWallet: string;
+    recipientWallet: string;
+    message?: string;
+    payment: ArcPaymentProof;
+  }): Promise<void>;
+  claimGiftPack?(params: {
+    giftId: string;
+    claimerWallet: string;
+    activePool: MachinePool;
+  }): Promise<{
+    updatedPool: MachinePool;
+    createdPulls: PullRecord[];
+    giftOutboxJobId: string;
+  }>;
+  cancelGiftPack?(params: { giftId: string; senderWallet: string }): Promise<void>;
+  recordWalrusGiftAnchored?(params: {
+    giftId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<PullRecord[]>;
+  getGiftDetail?(giftId: string): Promise<GiftPackDTO | null>;
+  listGifts?(params: { wallet?: string; limit?: number }): Promise<GiftPackDTO[]>;
+  createTradeOffer?(params: {
+    tradeId: string;
+    proposerWallet: string;
+    counterpartyWallet: string;
+    offeredCardIds: string[];
+    requestedCardIds: string[];
+    note?: string;
+  }): Promise<void>;
+  acceptTradeOffer?(params: {
+    tradeId: string;
+    counterpartyWallet: string;
+  }): Promise<{
+    updatedPulls: PullRecord[];
+    tradeOutboxJobId: string;
+  }>;
+  cancelTradeOffer?(params: { tradeId: string; actorWallet: string }): Promise<void>;
+  recordWalrusTradeAnchored?(params: {
+    tradeId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<void>;
+  getTradeDetail?(tradeId: string): Promise<TradeOfferDTO | null>;
+  listTrades?(params: {
+    wallet?: string;
+    status?: TradeStatus;
+    limit?: number;
+  }): Promise<TradeOfferDTO[]>;
+  getActivityFeed?(params: {
+    category?: ActivityCategory;
+    limit?: number;
+  }): Promise<ActivityEventDTO[]>;
+  reserveSlabMint?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    contractAddress: string;
+    onChainPendingNonce: number;
+  }): Promise<
+    | { alreadyMinted: true; contractAddress: string; tokenId: string; txHash: string }
+    | {
+        alreadyMinted: false;
+        cardInstanceId: string;
+        vaultId: string;
+        gradingId: string;
+        walrusSha256: string;
+        tokenUri: string;
+        nonce: number;
+      }
+  >;
+  finalizeSlabMintConfirmed?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    contractAddress: string;
+    tokenId: string;
+    txHash: string;
+    tokenUri: string;
+  }): Promise<void>;
+  finalizeSlabMintFailed?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    reason: string;
+    txBroadcasted: boolean;
+    txHash?: string | null;
+  }): Promise<void>;
+  requestSlabWithdraw?(params: {
+    cardInstanceId: string;
+    ownerWallet: string;
+    recipientWallet: string;
+    chainId: number;
+    fromAddress: string;
+    contractAddress: string;
+    onChainPendingNonce: number;
+  }): Promise<{
+    cardInstanceId: string;
+    tokenId: string;
+    contractAddress: string;
+    recipientWallet: string;
+    nonce: number;
+  }>;
+  finalizeSlabWithdrawConfirmed?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    recipientWallet: string;
+    txHash: string;
+    explorerUrl: string;
+  }): Promise<PullRecord | null>;
+  finalizeSlabWithdrawFailed?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    reason: string;
+    txBroadcasted: boolean;
+    txHash?: string | null;
+  }): Promise<void>;
+  reserveSlabBurn?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    contractAddress: string;
+    onChainPendingNonce: number;
+  }): Promise<
+    | { skipBurn: true }
+    | { skipBurn: false; cardInstanceId: string; tokenId: string; contractAddress: string; nonce: number }
+  >;
+  finalizeSlabBurnConfirmed?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    txHash: string;
+  }): Promise<void>;
+  finalizeSlabBurnFailed?(params: {
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    txBroadcasted: boolean;
+    txHash?: string | null;
+  }): Promise<void>;
+  getTokenMetadataJson?(tokenIdOrCardId: string): Promise<Record<string, unknown> | null>;
+  hasCardVerifyXp?(cardInstanceId: string, wallet: string): Promise<boolean>;
 }
 
 export function extractMaskedDbHost(connectionString: string): string | null {
@@ -637,14 +844,15 @@ export class PostgresRepository implements IStateRepository {
     await client.query(
       `
       INSERT INTO sealpack_vaults (
-        vault_id, is_active, status, target_usdc, funded_usdc, record, created_at, revealed_at
+        vault_id, is_active, status, target_usdc, funded_usdc, crate_number, record, created_at, revealed_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::timestamptz, $8::timestamptz)
+      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::timestamptz, $9::timestamptz)
       ON CONFLICT (vault_id) DO UPDATE SET
         is_active = EXCLUDED.is_active,
         status = EXCLUDED.status,
         target_usdc = EXCLUDED.target_usdc,
         funded_usdc = EXCLUDED.funded_usdc,
+        crate_number = EXCLUDED.crate_number,
         record = EXCLUDED.record,
         revealed_at = EXCLUDED.revealed_at
       `,
@@ -654,6 +862,7 @@ export class PostgresRepository implements IStateRepository {
         vault.status,
         vault.targetUsdc,
         vault.fundedUsdc,
+        vault.crateNumber || 1,
         JSON.stringify(vault),
         vault.createdAt,
         vault.revealedAt || null,
@@ -677,8 +886,8 @@ export class PostgresRepository implements IStateRepository {
       this.pool.query<{ tx_hash: string; consumed_for: string }>(
         `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes`,
       ),
-      this.pool.query<{ is_active: boolean; record: GrailVaultState }>(
-        `SELECT is_active, record FROM sealpack_vaults ORDER BY created_at DESC`,
+      this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
+        `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults ORDER BY created_at DESC`,
       ),
     ]);
 
@@ -705,10 +914,14 @@ export class PostgresRepository implements IStateRepository {
     let activeVault: GrailVaultState | null = null;
     const archivedVaults: GrailVaultState[] = [];
     for (const row of vaultsRes.rows) {
+      const hydrated: GrailVaultState = {
+        ...row.record,
+        crateNumber: row.record.crateNumber || row.crate_number || 1,
+      };
       if (row.is_active && !activeVault) {
-        activeVault = row.record;
+        activeVault = hydrated;
       } else {
-        archivedVaults.push(row.record);
+        archivedVaults.push(hydrated);
       }
     }
 
@@ -854,9 +1067,22 @@ export class PostgresRepository implements IStateRepository {
     vault: GrailVaultState;
     txHash: string;
     consumedFor: string;
+    contribution?: VaultContribution;
     prizePull?: PullRecord;
-  }): Promise<void> {
+  }): Promise<{ vault: GrailVaultState; prizePull?: PullRecord; outboxJobId?: string } | void> {
     await this.init();
+    if (params.contribution) {
+      return this.withTx((client) =>
+        saveVaultContributionSql(client, {
+          vaultId: params.vault.vaultId,
+          txHash: params.txHash,
+          consumedFor: params.consumedFor,
+          contribution: params.contribution!,
+          insertUsedTxHash: (txHash, consumedFor) => this.insertUsedTxHash(client, txHash, consumedFor, true),
+          upsertPull: (pull) => this.upsertPull(client, pull),
+        }),
+      );
+    }
     await this.withTx(async (client) => {
       await this.insertUsedTxHash(client, params.txHash, params.consumedFor, true);
       await this.upsertVault(client, params.vault, true);
@@ -876,12 +1102,50 @@ export class PostgresRepository implements IStateRepository {
   async rotateVault(params: {
     archivedVault: GrailVaultState;
     nextActiveVault: GrailVaultState;
-  }): Promise<void> {
+    actorWallet?: string;
+    isAdmin?: boolean;
+  }): Promise<{ rotated: boolean; activeVault: GrailVaultState; archivedVault?: GrailVaultState }> {
     await this.init();
-    await this.withTx(async (client) => {
-      await this.upsertVault(client, params.archivedVault, false);
-      await this.upsertVault(client, params.nextActiveVault, true);
-    });
+    return this.withTx((client) =>
+      rotateVaultSql(client, {
+        nextActiveVault: params.nextActiveVault,
+        actorWallet: params.actorWallet,
+        isAdmin: params.isAdmin,
+      }),
+    );
+  }
+
+  async recordWalrusVaultRevealed(params: {
+    vaultId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }) {
+    await this.init();
+    return recordWalrusVaultRevealedSql(this.pool, params);
+  }
+
+  async loadVaultsSnapshot(): Promise<{ activeVault: GrailVaultState; archivedVaults: GrailVaultState[] } | null> {
+    await this.init();
+    const res = await this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
+      `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults ORDER BY created_at DESC LIMIT 8`,
+    );
+    let activeVault: GrailVaultState | null = null;
+    const archivedVaults: GrailVaultState[] = [];
+    for (const row of res.rows) {
+      const hydrated: GrailVaultState = {
+        ...row.record,
+        crateNumber: row.record.crateNumber || row.crate_number || 1,
+      };
+      if (row.is_active && !activeVault) {
+        activeVault = hydrated;
+      } else {
+        archivedVaults.push(hydrated);
+      }
+    }
+    return activeVault ? { activeVault, archivedVaults } : null;
   }
 
   async getHealth(): Promise<StorageHealth> {
@@ -1093,6 +1357,247 @@ export class PostgresRepository implements IStateRepository {
   }): Promise<LeaderboardResponseDTO> {
     await this.init();
     return getLeaderboardSql(this.pool, params);
+  }
+
+  async createGiftPack(params: {
+    giftId: string;
+    machineId: MachineId;
+    quantity: 1 | 3 | 5;
+    totalCostUsdc: number;
+    senderWallet: string;
+    recipientWallet: string;
+    message?: string;
+    payment: ArcPaymentProof;
+  }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => createGiftPackSql(client, params));
+  }
+
+  async claimGiftPack(params: {
+    giftId: string;
+    claimerWallet: string;
+    activePool: MachinePool;
+  }): Promise<{
+    updatedPool: MachinePool;
+    createdPulls: PullRecord[];
+    giftOutboxJobId: string;
+  }> {
+    await this.init();
+    return this.withTx((client) => claimGiftPackSql(client, params));
+  }
+
+  async cancelGiftPack(params: { giftId: string; senderWallet: string }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => cancelGiftPackSql(client, params));
+  }
+
+  async recordWalrusGiftAnchored(params: {
+    giftId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<PullRecord[]> {
+    await this.init();
+    return this.withTx((client) => recordWalrusGiftAnchoredSql(client, params));
+  }
+
+  async getGiftDetail(giftId: string): Promise<GiftPackDTO | null> {
+    await this.init();
+    return getGiftDetailSql(this.pool, giftId);
+  }
+
+  async listGifts(params: { wallet?: string; limit?: number }): Promise<GiftPackDTO[]> {
+    await this.init();
+    return listGiftsSql(this.pool, params);
+  }
+
+  async createTradeOffer(params: {
+    tradeId: string;
+    proposerWallet: string;
+    counterpartyWallet: string;
+    offeredCardIds: string[];
+    requestedCardIds: string[];
+    note?: string;
+  }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => createTradeOfferSql(client, params));
+  }
+
+  async acceptTradeOffer(params: {
+    tradeId: string;
+    counterpartyWallet: string;
+  }): Promise<{
+    updatedPulls: PullRecord[];
+    tradeOutboxJobId: string;
+  }> {
+    await this.init();
+    return this.withTx((client) => acceptTradeOfferSql(client, params));
+  }
+
+  async cancelTradeOffer(params: { tradeId: string; actorWallet: string }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => cancelTradeOfferSql(client, params));
+  }
+
+  async recordWalrusTradeAnchored(params: {
+    tradeId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => recordWalrusTradeAnchoredSql(client, params));
+  }
+
+  async getTradeDetail(tradeId: string): Promise<TradeOfferDTO | null> {
+    await this.init();
+    return getTradeDetailSql(this.pool, tradeId);
+  }
+
+  async listTrades(params: {
+    wallet?: string;
+    status?: TradeStatus;
+    limit?: number;
+  }): Promise<TradeOfferDTO[]> {
+    await this.init();
+    return listTradesSql(this.pool, params);
+  }
+
+  async getActivityFeed(params: {
+    category?: ActivityCategory;
+    limit?: number;
+  }): Promise<ActivityEventDTO[]> {
+    await this.init();
+    return getUnifiedActivityFeedSql(this.pool, params);
+  }
+
+  async reserveSlabMint(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    contractAddress: string;
+    onChainPendingNonce: number;
+  }) {
+    await this.init();
+    return this.withTx((client) => reserveSlabMintSql(client, params));
+  }
+
+  async finalizeSlabMintConfirmed(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    contractAddress: string;
+    tokenId: string;
+    txHash: string;
+    tokenUri: string;
+  }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => finalizeSlabMintConfirmedSql(client, params));
+  }
+
+  async finalizeSlabMintFailed(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    reason: string;
+    txBroadcasted: boolean;
+    txHash?: string | null;
+  }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => finalizeSlabMintFailedSql(client, params));
+  }
+
+  async requestSlabWithdraw(params: {
+    cardInstanceId: string;
+    ownerWallet: string;
+    recipientWallet: string;
+    chainId: number;
+    fromAddress: string;
+    contractAddress: string;
+    onChainPendingNonce: number;
+  }) {
+    await this.init();
+    return this.withTx((client) => requestSlabWithdrawSql(client, params));
+  }
+
+  async finalizeSlabWithdrawConfirmed(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    recipientWallet: string;
+    txHash: string;
+    explorerUrl: string;
+  }): Promise<PullRecord | null> {
+    await this.init();
+    return this.withTx((client) => finalizeSlabWithdrawConfirmedSql(client, params));
+  }
+
+  async finalizeSlabWithdrawFailed(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    reason: string;
+    txBroadcasted: boolean;
+    txHash?: string | null;
+  }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => finalizeSlabWithdrawFailedSql(client, params));
+  }
+
+  async reserveSlabBurn(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    contractAddress: string;
+    onChainPendingNonce: number;
+  }) {
+    await this.init();
+    return this.withTx((client) => reserveSlabBurnSql(client, params));
+  }
+
+  async finalizeSlabBurnConfirmed(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    txHash: string;
+  }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => finalizeSlabBurnConfirmedSql(client, params));
+  }
+
+  async finalizeSlabBurnFailed(params: {
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    txBroadcasted: boolean;
+    txHash?: string | null;
+  }): Promise<void> {
+    await this.init();
+    return this.withTx((client) => finalizeSlabBurnFailedSql(client, params));
+  }
+
+  async hasCardVerifyXp(cardInstanceId: string, wallet: string): Promise<boolean> {
+    await this.init();
+    const key = `card_verified:${wallet.trim().toLowerCase()}:${cardInstanceId.trim()}`;
+    const res = await this.pool.query(
+      `SELECT 1 FROM sealpack_progression_events WHERE idempotency_key = $1 LIMIT 1`,
+      [key],
+    );
+    return res.rows.length > 0;
+  }
+
+  async getTokenMetadataJson(tokenIdOrCardId: string): Promise<Record<string, unknown> | null> {
+    await this.init();
+    return getTokenMetadataJsonSql(this.pool, tokenIdOrCardId);
   }
 
   async close(): Promise<void> {

@@ -69,13 +69,14 @@ export class JsonP0StoreHelper {
           },
         ]);
       }
+      const isVaultGrail = originType === "VAULT_GRAIL" || p.poolId.startsWith("vault_");
       this.appendProgressionEvent({
         wallet: p.ownerWallet.toLowerCase(),
-        eventType: "PACK_OPENED",
-        entityId: p.pullId,
-        xpDelta: 25,
-        idempotencyKey: `pack_opened:${p.pullId}`,
-        payload: { collectionId: p.poolId.startsWith("vault_") ? "grail_vault" : p.machineId },
+        eventType: isVaultGrail ? "VAULT_WON" : "PACK_OPENED",
+        entityId: isVaultGrail ? p.poolId : p.pullId,
+        xpDelta: isVaultGrail ? 50 : 25,
+        idempotencyKey: isVaultGrail ? `vault_won:${p.poolId}` : `pack_opened:${p.pullId}`,
+        payload: { collectionId: isVaultGrail ? "grail_vault" : p.machineId, pullId: p.pullId },
         createdAt: p.createdAt,
       });
     }
@@ -168,6 +169,14 @@ export class JsonP0StoreHelper {
       if (this.activeCardPayout.has(id)) throw new Error(`Instant buyback already in flight for card ${id}.`);
       if (pull.ownerWallet.toLowerCase() !== walletLower) {
         throw new Error("Only the card owner wallet can claim Instant Buyback.");
+      }
+      const isVault = pull.poolId.startsWith("vault_");
+      const sponsored = Boolean(pull.isDemoSponsored ?? pull.arcPayment?.sponsored);
+      if ((isVault && sponsored) || pull.buybackValueUsdc <= 0) {
+        throw new Error(`Sponsored testnet Grail Vault slab ${pull.pullId} is collectible-only and ineligible for USDC buyback.`);
+      }
+      if (!CONFIG.allowSponsoredBuyback && sponsored) {
+        throw new Error(`Sponsored testnet card ${pull.pullId} is ineligible for real USDC buyback.`);
       }
       if (Date.now() > Date.parse(pull.buybackExpiresAt)) {
         throw new Error(`7-day Instant Buyback window has expired for ${pull.pullId}.`);
@@ -551,10 +560,30 @@ export class JsonP0StoreHelper {
       initialOwnerWallet: pull.ownerWallet.toLowerCase(),
       currentOwnerWallet: ownState === "BOUGHT_BACK" ? null : pull.ownerWallet.toLowerCase(),
       ownershipState: ownState,
+      isDemoSponsored: Boolean(pull.isDemoSponsored ?? pull.arcPayment?.sponsored),
       mintStatus: "NONE",
       erc721Contract: null,
       erc721TokenId: null,
       mintTxHash: null,
+      vaultId: `SPV-${pull.pullId.slice(-8).toUpperCase()}`,
+      gradingCompany: "SealPack Grading (SPG)",
+      gradingId: "10000001",
+      genericGrade: 10,
+      parallelLabel: pull.card.rarity === "mythic" ? "Grail Gold Foil" : "Base",
+      releaseYear: 2026,
+      nftStandard: "ERC-721",
+      blockchainName: "Arc Testnet",
+      chainId: CONFIG.arcChainId,
+      tokenUri: `${CONFIG.publicApiBaseUrl}/api/nft/metadata/${encodeURIComponent(pull.pullId)}`,
+      mintExplorerUrl: null,
+      tokenExplorerUrl: null,
+      contractExplorerUrl: CONFIG.arcSlabContractAddress
+        ? `${CONFIG.arcExplorerUrl}/address/${CONFIG.arcSlabContractAddress.toLowerCase()}`
+        : null,
+      withdrawTxHash: null,
+      withdrawExplorerUrl: null,
+      burnTxHash: null,
+      custodyMode: ownState === "BOUGHT_BACK" ? "BURNED_RECLAIMED" : "VAULT_CUSTODY",
       arcRevealTxHash: pull.arcPayment.txHash.toLowerCase(),
       slotCommitment: pull.slotCommitment,
       entropyDigest: pull.entropyDigest,

@@ -1,6 +1,7 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { resolve } from "node:path";
 import {
+  computeVaultTargetUsdc,
   MACHINE_MAP,
   MACHINES,
   VAULT_GRAIL_CARDS,
@@ -10,12 +11,19 @@ import {
 } from "../catalog/cards.js";
 import { CONFIG } from "../config.js";
 import type {
+  ActivityCategory,
+  ActivityEventDTO,
   BattleDetailDTO,
   BattleMode,
   BattleWinRule,
+  GiftPackDTO,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
+  OnChainVerificationDTO,
+  SlabContractInfoDTO,
   StagedBuybackAnchorPayload,
+  TradeOfferDTO,
+  TradeStatus,
 } from "../db/p0Types.js";
 import {
   JsonFileRepository,
@@ -24,11 +32,13 @@ import {
   type StorageHealth,
 } from "../db/repository.js";
 import type { ArcPaymentProof, ArcPayoutReceipt, IArcUsdcService } from "./arcUsdc.js";
+import { ArcSlabNftService, type IArcSlabNftService } from "./arcSlabNft.js";
 import type { IMorseWalrusService, WalrusReadVerification } from "./morseWalrus.js";
 import { OutboxWorker } from "./outboxWorker.js";
 import {
   canonicalJson,
   computeLiveMachineStats,
+  computeSlotCommitment,
   generateMachinePool,
   roundUsdc,
   selectVerifiableSlot,
@@ -56,6 +66,7 @@ export interface PullRecord {
   buybackValueUsdc: number;
   buybackExpiresAt: string;
   status: "OWNED" | "BOUGHT_BACK";
+  isDemoSponsored?: boolean;
   arcPayment: ArcPaymentProof;
   arcBuyback?: ArcPayoutReceipt;
   walrusPoolSeal?: WalrusSealAnchor;
@@ -75,6 +86,8 @@ export interface VaultContribution {
 
 export interface GrailVaultState {
   vaultId: string;
+  crateNumber?: number;
+  hasSponsoredContributions?: boolean;
   title: string;
   subtitle: string;
   targetUsdc: number;
@@ -105,6 +118,7 @@ export interface PersistedState {
 export interface StoreDeps {
   arc: IArcUsdcService;
   morse: IMorseWalrusService;
+  slabNft?: IArcSlabNftService;
   stateFilePath?: string;
   repo?: IStateRepository;
   disableOutboxTimer?: boolean;
@@ -113,6 +127,7 @@ export interface StoreDeps {
 export class SealPackStore {
   private arc: IArcUsdcService;
   private morse: IMorseWalrusService;
+  private slabNft: IArcSlabNftService;
   private repo: IStateRepository;
   private outboxWorker: OutboxWorker;
   private disableOutboxTimer: boolean;
@@ -127,6 +142,7 @@ export class SealPackStore {
   constructor(deps: StoreDeps) {
     this.arc = deps.arc;
     this.morse = deps.morse;
+    this.slabNft = deps.slabNft || new ArcSlabNftService();
     this.disableOutboxTimer = Boolean(deps.disableOutboxTimer);
     if (deps.repo) {
       this.repo = deps.repo;
@@ -138,10 +154,39 @@ export class SealPackStore {
       this.repo = new JsonFileRepository(resolve(CONFIG.dataDir, "state.json"));
     }
 
-    this.outboxWorker = new OutboxWorker(this.repo, this.arc, this.morse, {
-      onPullsUpdated: (pulls) => this.syncPullsIntoMemory(pulls),
-      buildBuybackPayload: (ctx) => this.buildBuybackAnchorPayload(ctx),
-    });
+    this.outboxWorker = new OutboxWorker(
+      this.repo,
+      this.arc,
+      this.morse,
+      {
+        onPullsUpdated: (pulls) => this.syncPullsIntoMemory(pulls),
+        onVaultUpdated: (vault) => this.syncVaultIntoMemory(vault),
+        buildBuybackPayload: (ctx) => this.buildBuybackAnchorPayload(ctx),
+      },
+      undefined,
+      this.slabNft,
+    );
+  }
+
+  private syncVaultIntoMemory(vault: GrailVaultState): void {
+    if (!this.state) return;
+    if (this.state.activeVault.vaultId === vault.vaultId) {
+      this.state.activeVault = vault;
+      return;
+    }
+    const idx = this.state.archivedVaults.findIndex((v) => v.vaultId === vault.vaultId);
+    if (idx >= 0) {
+      this.state.archivedVaults[idx] = vault;
+    }
+  }
+
+  private assertPaymentPayerMatches(payment: ArcPaymentProof, expectedWallet: string): void {
+    if (payment.sponsored) return;
+    if (payment.payer.toLowerCase() !== expectedWallet.trim().toLowerCase()) {
+      throw new Error(
+        `Arc payment sender (${payment.payer}) does not match claiming wallet (${expectedWallet}).`,
+      );
+    }
   }
 
   private syncPullsIntoMemory(pulls: PullRecord[]): void {
@@ -214,6 +259,21 @@ export class SealPackStore {
     };
   }
 
+  private kickSlabMints(cardInstanceIds: string[]): void {
+    if (!this.slabNft.getContractInfo().enabled || !this.repo.claimNextOutboxJob) return;
+    const ids = cardInstanceIds.slice();
+    void (async () => {
+      for (const id of ids) {
+        const jobId = `job_nftmint_${id}`.slice(0, 120);
+        try {
+          await this.outboxWorker.processNextJob(jobId);
+        } catch (err) {
+          console.warn(`[SealPackStore] Deferred ERC-721 mint ${jobId}:`, err instanceof Error ? err.message : err);
+        }
+      }
+    })();
+  }
+
   private kickOutboxAnchor(keys: string[], jobId: string): void {
     const p = this.outboxWorker
       .processNextJob(jobId)
@@ -239,23 +299,32 @@ export class SealPackStore {
     return this.repo.getHealth();
   }
 
+  getRawPool() {
+    return this.repo instanceof PostgresRepository ? this.repo.getRawPool() : null;
+  }
+
   async close(): Promise<void> {
     this.outboxWorker.stop();
     await this.flushPendingAnchors();
     await this.repo.close();
   }
 
-  private createVault(index: number): GrailVaultState {
-    const tpl = VAULT_GRAIL_CARDS[index % VAULT_GRAIL_CARDS.length];
+  private createVault(crateNumber: number, excludeCardId?: string): GrailVaultState {
+    const num = Math.max(1, Math.floor(crateNumber));
+    const pool = excludeCardId && VAULT_GRAIL_CARDS.length > 1
+      ? VAULT_GRAIL_CARDS.filter((c) => c.id !== excludeCardId)
+      : VAULT_GRAIL_CARDS;
+    const tpl = pool[randomInt(pool.length)];
     const vaultId = `vault_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
     const salt = randomBytes(16).toString("hex");
     const prizeCard: CardTemplate = { ...tpl, machineId: "sovereign", poolCopies: 1 };
-    const secretCommitment = sha256Hex(JSON.stringify({ vaultId, card: prizeCard, salt }));
+    const secretCommitment = computeSlotCommitment(vaultId, 0, prizeCard, salt);
     return {
       vaultId,
-      title: "Mythic Community Grail Crate",
+      crateNumber: num,
+      title: `Grail Vault Crate #${num}`,
       subtitle: "Pool USDC on Arc to shatter the Seal rev 0 threshold key on Walrus.",
-      targetUsdc: 2.0,
+      targetUsdc: computeVaultTargetUsdc(prizeCard.fmvUsdc),
       fundedUsdc: 0,
       status: "SEALED",
       secretCommitment,
@@ -388,7 +457,7 @@ export class SealPackStore {
       const sparkPool = await this.sealPoolToWalrus(generateMachinePool("spark", 1));
       const novaPool = await this.sealPoolToWalrus(generateMachinePool("nova", 1));
       const sovereignPool = await this.sealPoolToWalrus(generateMachinePool("sovereign", 1));
-      const initialVault = await this.sealVaultToWalrus(this.createVault(0));
+      const initialVault = await this.sealVaultToWalrus(this.createVault(1));
 
       this.state = {
         version: 1,
@@ -524,7 +593,8 @@ export class SealPackStore {
       }
       this.inflightTxHashes.add(normalizedTx);
       try {
-        payment = await this.arc.verifyInboundPayment(normalizedTx, totalPriceUsdc);
+        payment = await this.arc.verifyInboundPayment(normalizedTx, totalPriceUsdc, cleanWallet);
+        this.assertPaymentPayerMatches(payment, cleanWallet);
       } catch (err) {
         this.inflightTxHashes.delete(normalizedTx);
         throw err;
@@ -611,6 +681,7 @@ export class SealPackStore {
           buybackValueUsdc,
           buybackExpiresAt,
           status: "OWNED",
+          isDemoSponsored: payment.sponsored,
           arcPayment: payment,
           walrusPoolSeal: pool.walrusSeal,
           createdAt: now,
@@ -696,6 +767,9 @@ export class SealPackStore {
           batchPulls.map((p) => p.pullId),
           revealJobId,
         );
+        if (!this.disableOutboxTimer && this.slabNft.getContractInfo().enabled) {
+          this.kickSlabMints(batchPulls.map((p) => p.pullId));
+        }
       } else {
         this.enqueueWalrusReceiptAnchor(
           batchPulls.map((p) => p.pullId),
@@ -921,6 +995,14 @@ export class SealPackStore {
         if (pull.ownerWallet.toLowerCase() !== cleanWallet.toLowerCase()) {
           throw new Error("Only the card owner wallet can claim Instant Buyback.");
         }
+        const isVault = pull.poolId.startsWith("vault_");
+        const sponsored = Boolean(pull.isDemoSponsored ?? pull.arcPayment?.sponsored);
+        if ((isVault && sponsored) || pull.buybackValueUsdc <= 0) {
+          throw new Error(`Sponsored testnet Grail Vault slab ${pull.pullId} is collectible-only and ineligible for USDC buyback.`);
+        }
+        if (!CONFIG.allowSponsoredBuyback && sponsored) {
+          throw new Error(`Sponsored testnet card ${pull.pullId} is ineligible for real USDC buyback.`);
+        }
         if (Date.now() > Date.parse(pull.buybackExpiresAt)) {
           throw new Error(`7-day Instant Buyback window has expired for ${pull.pullId}.`);
         }
@@ -1080,13 +1162,18 @@ export class SealPackStore {
     const pull = cardDetail?.legacyPull || this.state!.pulls.find((p) => p.pullId === pullId);
     if (!pull) throw new Error(`Pull ${pullId} not found.`);
 
-    const commitmentMatch = verifySlotCommitment(
+    const canonicalCommitmentMatch = verifySlotCommitment(
       pull.poolId,
       pull.slotIndex,
       pull.card,
       pull.salt,
       pull.slotCommitment,
     );
+    const legacyVaultCommitmentMatch =
+      !canonicalCommitmentMatch &&
+      pull.poolId.startsWith("vault_") &&
+      sha256Hex(JSON.stringify({ vaultId: pull.poolId, card: pull.card, salt: pull.salt })) === pull.slotCommitment;
+    const commitmentMatch = canonicalCommitmentMatch || legacyVaultCommitmentMatch;
 
     const sealedAtMs = pull.walrusPoolSeal?.sealedAt ? Date.parse(pull.walrusPoolSeal.sealedAt) : 0;
     const paidAtMs = Date.parse(pull.createdAt);
@@ -1192,6 +1279,13 @@ export class SealPackStore {
     return detail;
   }
 
+  async hasViewerClaimedVerifyXp(cardInstanceId: string, wallet: string): Promise<boolean> {
+    await this.ensureInitialized();
+    const clean = wallet.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(clean) || !this.repo.hasCardVerifyXp) return false;
+    return this.repo.hasCardVerifyXp(cardInstanceId, clean);
+  }
+
   async getProgression(wallet: string) {
     await this.ensureInitialized();
     const clean = wallet.trim();
@@ -1250,6 +1344,7 @@ export class SealPackStore {
 
   private async verifyOrSponsorBattlePayment(params: {
     entryCostUsdc: number;
+    expectedPayer: string;
     txHash?: string;
     demoSponsored?: boolean;
   }): Promise<{ payment: ArcPaymentProof; txKey: string; trackedInflight: boolean }> {
@@ -1272,7 +1367,8 @@ export class SealPackStore {
       }
       this.inflightTxHashes.add(normalizedTx);
       try {
-        const payment = await this.arc.verifyInboundPayment(normalizedTx, params.entryCostUsdc);
+        const payment = await this.arc.verifyInboundPayment(normalizedTx, params.entryCostUsdc, params.expectedPayer);
+        this.assertPaymentPayerMatches(payment, params.expectedPayer);
         const txKey = payment.txHash.toLowerCase();
         if (state.usedTxHashes[txKey]) {
           throw new Error(`Replay rejected: Arc transaction ${txKey} already consumed.`);
@@ -1323,6 +1419,7 @@ export class SealPackStore {
     const entryCostUsdc = roundUsdc(machine.packPriceUsdc * packsPerPlayer, 4);
     const { payment, txKey, trackedInflight } = await this.verifyOrSponsorBattlePayment({
       entryCostUsdc,
+      expectedPayer: cleanWallet,
       txHash: params.txHash,
       demoSponsored: params.demoSponsored,
     });
@@ -1379,6 +1476,7 @@ export class SealPackStore {
 
     const { payment, txKey, trackedInflight } = await this.verifyOrSponsorBattlePayment({
       entryCostUsdc: existing.entryCostUsdc,
+      expectedPayer: cleanWallet,
       txHash: params.txHash,
       demoSponsored: params.demoSponsored,
     });
@@ -1467,19 +1565,442 @@ export class SealPackStore {
     return this.repo.getLeaderboard({ sortBy, limit, viewerWallet });
   }
 
+  // ===== P2: Gift Packs, P2P Trading & Unified Activity Feed =====
+
+  async createGiftPack(params: {
+    machineId: MachineId;
+    quantity?: number;
+    senderWallet: string;
+    recipientWallet: string;
+    message?: string;
+    txHash?: string;
+    demoSponsored?: boolean;
+  }): Promise<GiftPackDTO> {
+    if (!this.repo.createGiftPack || !this.repo.getGiftDetail) {
+      throw new Error("Gift repository not available (requires Postgres).");
+    }
+    const machine = MACHINE_MAP[params.machineId];
+    if (!machine) throw new Error(`Unknown machine '${params.machineId}'.`);
+
+    const rawQuantity = params.quantity === undefined ? 1 : Number(params.quantity);
+    if (rawQuantity !== 1 && rawQuantity !== 3 && rawQuantity !== 5) {
+      throw new Error("Gift pack quantity must be 1, 3, or 5.");
+    }
+    const quantity: 1 | 3 | 5 = rawQuantity;
+
+    const senderWallet = params.senderWallet.trim();
+    const recipientWallet = params.recipientWallet.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(senderWallet) || !/^0x[0-9a-fA-F]{40}$/.test(recipientWallet)) {
+      throw new Error("Valid EVM wallet addresses (0x...) are required for sender and recipient.");
+    }
+    if (senderWallet.toLowerCase() === recipientWallet.toLowerCase()) {
+      throw new Error("Cannot send a gift pack to your own wallet.");
+    }
+
+    await this.ensureInitialized();
+    const state = this.state!;
+    const totalCostUsdc = roundUsdc(machine.packPriceUsdc * quantity, 4);
+    const { payment, txKey, trackedInflight } = await this.verifyOrSponsorBattlePayment({
+      entryCostUsdc: totalCostUsdc,
+      expectedPayer: senderWallet,
+      txHash: params.txHash,
+      demoSponsored: params.demoSponsored,
+    });
+
+    const giftId = `gift_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+    const message = params.message ? params.message.trim().slice(0, 180) : undefined;
+    try {
+      await this.repo.createGiftPack({
+        giftId,
+        machineId: machine.id,
+        quantity,
+        totalCostUsdc,
+        senderWallet,
+        recipientWallet,
+        message,
+        payment,
+      });
+      state.usedTxHashes[txKey] = `gift:${giftId}`;
+      const detail = await this.repo.getGiftDetail(giftId);
+      if (!detail) throw new Error(`Created gift ${giftId} could not be loaded.`);
+      return detail;
+    } finally {
+      if (trackedInflight) {
+        this.inflightTxHashes.delete(txKey);
+      }
+    }
+  }
+
+  async claimGiftPack(params: {
+    giftId: string;
+    claimerWallet: string;
+  }): Promise<GiftPackDTO> {
+    if (!this.repo.claimGiftPack || !this.repo.getGiftDetail) {
+      throw new Error("Gift repository not available (requires Postgres).");
+    }
+    const cleanWallet = params.claimerWallet.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
+      throw new Error("Valid EVM wallet address (0x...) is required.");
+    }
+
+    await this.ensureInitialized();
+    const existing = await this.repo.getGiftDetail(params.giftId);
+    if (!existing) throw new Error(`Gift ${params.giftId} not found.`);
+    if (existing.status !== "PENDING") {
+      throw new Error(`Gift ${params.giftId} is already ${existing.status}.`);
+    }
+    if (existing.recipientWallet.toLowerCase() !== cleanWallet.toLowerCase()) {
+      throw new Error("Only the designated recipient wallet can claim and open this gift.");
+    }
+
+    const activePool = await this.ensurePoolCapacity(existing.machineId, existing.quantity);
+    const res = await this.repo.claimGiftPack({
+      giftId: params.giftId,
+      claimerWallet: cleanWallet,
+      activePool,
+    });
+
+    const state = this.state;
+    if (state) {
+      state.pools[existing.machineId] = res.updatedPool;
+      this.syncPullsIntoMemory(res.createdPulls);
+      if (res.giftOutboxJobId && this.repo.claimNextOutboxJob) {
+        this.kickOutboxAnchor(
+          res.createdPulls.map((p) => p.pullId),
+          res.giftOutboxJobId,
+        );
+      }
+    }
+
+    const detail = await this.repo.getGiftDetail(params.giftId);
+    if (!detail) throw new Error(`Gift ${params.giftId} could not be reloaded.`);
+    return detail;
+  }
+
+  async cancelGiftPack(params: {
+    giftId: string;
+    senderWallet: string;
+  }): Promise<GiftPackDTO> {
+    if (!this.repo.cancelGiftPack || !this.repo.getGiftDetail) {
+      throw new Error("Gift repository not available (requires Postgres).");
+    }
+    const cleanWallet = params.senderWallet.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
+      throw new Error("Valid EVM wallet address (0x...) is required.");
+    }
+
+    await this.ensureInitialized();
+    await this.repo.cancelGiftPack({ giftId: params.giftId, senderWallet: cleanWallet });
+    const detail = await this.repo.getGiftDetail(params.giftId);
+    if (!detail) throw new Error(`Gift ${params.giftId} not found.`);
+    return detail;
+  }
+
+  async listGifts(params?: { wallet?: string; limit?: number }): Promise<GiftPackDTO[]> {
+    await this.ensureInitialized();
+    if (!this.repo.listGifts) return [];
+    const wallet =
+      params?.wallet && /^0x[0-9a-fA-F]{40}$/.test(params.wallet.trim())
+        ? params.wallet.trim()
+        : undefined;
+    const limit = Math.min(Math.max(1, Number(params?.limit) || 40), 100);
+    return this.repo.listGifts({ wallet, limit });
+  }
+
+  async createTradeOffer(params: {
+    proposerWallet: string;
+    counterpartyWallet: string;
+    offeredCardIds: string[];
+    requestedCardIds: string[];
+    note?: string;
+  }): Promise<TradeOfferDTO> {
+    if (!this.repo.createTradeOffer || !this.repo.getTradeDetail) {
+      throw new Error("Trade repository not available (requires Postgres).");
+    }
+    const proposerWallet = params.proposerWallet.trim();
+    const counterpartyWallet = params.counterpartyWallet.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(proposerWallet) || !/^0x[0-9a-fA-F]{40}$/.test(counterpartyWallet)) {
+      throw new Error("Valid EVM wallet addresses (0x...) are required for proposer and counterparty.");
+    }
+    if (proposerWallet.toLowerCase() === counterpartyWallet.toLowerCase()) {
+      throw new Error("Cannot create a P2P trade offer with your own wallet.");
+    }
+
+    const offeredCardIds = Array.from(new Set((params.offeredCardIds || []).map((id) => String(id).trim()).filter(Boolean)));
+    const requestedCardIds = Array.from(new Set((params.requestedCardIds || []).map((id) => String(id).trim()).filter(Boolean)));
+    if (offeredCardIds.length === 0 || offeredCardIds.length > 10 || requestedCardIds.length === 0 || requestedCardIds.length > 10) {
+      throw new Error("Each trade side must include between 1 and 10 unique cards.");
+    }
+
+    await this.ensureInitialized();
+    const tradeId = `trd_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+    const note = params.note ? params.note.trim().slice(0, 180) : undefined;
+    await this.repo.createTradeOffer({
+      tradeId,
+      proposerWallet,
+      counterpartyWallet,
+      offeredCardIds,
+      requestedCardIds,
+      note,
+    });
+    const detail = await this.repo.getTradeDetail(tradeId);
+    if (!detail) throw new Error(`Created trade ${tradeId} could not be loaded.`);
+    return detail;
+  }
+
+  async acceptTradeOffer(params: {
+    tradeId: string;
+    counterpartyWallet: string;
+  }): Promise<TradeOfferDTO> {
+    if (!this.repo.acceptTradeOffer || !this.repo.getTradeDetail) {
+      throw new Error("Trade repository not available (requires Postgres).");
+    }
+    const cleanWallet = params.counterpartyWallet.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
+      throw new Error("Valid EVM wallet address (0x...) is required.");
+    }
+
+    await this.ensureInitialized();
+    const res = await this.repo.acceptTradeOffer({
+      tradeId: params.tradeId,
+      counterpartyWallet: cleanWallet,
+    });
+
+    if (res.updatedPulls.length > 0) {
+      this.syncPullsIntoMemory(res.updatedPulls);
+    }
+    if (res.tradeOutboxJobId && this.repo.claimNextOutboxJob) {
+      this.kickOutboxAnchor(
+        res.updatedPulls.map((p) => p.pullId),
+        res.tradeOutboxJobId,
+      );
+    }
+
+    const detail = await this.repo.getTradeDetail(params.tradeId);
+    if (!detail) throw new Error(`Trade ${params.tradeId} could not be reloaded.`);
+    return detail;
+  }
+
+  async cancelTradeOffer(params: {
+    tradeId: string;
+    actorWallet: string;
+  }): Promise<TradeOfferDTO> {
+    if (!this.repo.cancelTradeOffer || !this.repo.getTradeDetail) {
+      throw new Error("Trade repository not available (requires Postgres).");
+    }
+    const cleanWallet = params.actorWallet.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
+      throw new Error("Valid EVM wallet address (0x...) is required.");
+    }
+
+    await this.ensureInitialized();
+    await this.repo.cancelTradeOffer({ tradeId: params.tradeId, actorWallet: cleanWallet });
+    const detail = await this.repo.getTradeDetail(params.tradeId);
+    if (!detail) throw new Error(`Trade ${params.tradeId} not found.`);
+    return detail;
+  }
+
+  async listTrades(params?: {
+    wallet?: string;
+    status?: TradeStatus;
+    limit?: number;
+  }): Promise<TradeOfferDTO[]> {
+    await this.ensureInitialized();
+    if (!this.repo.listTrades) return [];
+    const wallet =
+      params?.wallet && /^0x[0-9a-fA-F]{40}$/.test(params.wallet.trim())
+        ? params.wallet.trim()
+        : undefined;
+    const validStatuses: TradeStatus[] = ["OPEN", "ACCEPTED", "CANCELLED", "EXPIRED"];
+    const status = params?.status && validStatuses.includes(params.status) ? params.status : undefined;
+    const limit = Math.min(Math.max(1, Number(params?.limit) || 40), 100);
+    return this.repo.listTrades({ wallet, status, limit });
+  }
+
+  async getActivityFeed(params?: {
+    category?: ActivityCategory;
+    limit?: number;
+  }): Promise<ActivityEventDTO[]> {
+    await this.ensureInitialized();
+    if (!this.repo.getActivityFeed) return [];
+    const validCategories: ActivityCategory[] = ["all", "pulls", "battles", "gifts", "trades"];
+    const category =
+      params?.category && validCategories.includes(params.category) ? params.category : "all";
+    const limit = Math.min(Math.max(1, Number(params?.limit) || 50), 100);
+    return this.repo.getActivityFeed({ category, limit });
+  }
+
+  // ===== P3: On-Chain Arc ERC-721 Graded Slabs =====
+
+  getSlabContractInfo(): SlabContractInfoDTO {
+    return this.slabNft.getContractInfo();
+  }
+
+  async mintCardOnChain(cardInstanceId: string) {
+    await this.ensureInitialized();
+    if (!this.repo.reserveSlabMint || !this.repo.finalizeSlabMintConfirmed || !this.repo.finalizeSlabMintFailed) {
+      throw new Error("On-chain ERC-721 mint requires Postgres repository.");
+    }
+    const info = this.slabNft.getContractInfo();
+    if (!info.enabled || !info.contractAddress || !info.vaultCustodian) {
+      throw new Error("ERC-721 Slab contract is not configured on this server.");
+    }
+    const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
+    const reserved = await this.repo.reserveSlabMint({
+      cardInstanceId,
+      chainId: CONFIG.arcChainId,
+      fromAddress: info.vaultCustodian,
+      contractAddress: info.contractAddress,
+      onChainPendingNonce,
+    });
+    if (!reserved.alreadyMinted) {
+      try {
+        const receipt = await this.slabNft.mintVaultedSlab({
+          cardInstanceId: reserved.cardInstanceId,
+          vaultId: reserved.vaultId,
+          gradingId: reserved.gradingId,
+          walrusSha256: reserved.walrusSha256,
+          tokenUri: reserved.tokenUri,
+          nonce: reserved.nonce,
+        });
+        await this.repo.finalizeSlabMintConfirmed({
+          cardInstanceId: reserved.cardInstanceId,
+          chainId: CONFIG.arcChainId,
+          fromAddress: info.vaultCustodian,
+          nonce: reserved.nonce,
+          contractAddress: receipt.contractAddress,
+          tokenId: receipt.tokenId,
+          txHash: receipt.txHash,
+          tokenUri: reserved.tokenUri,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
+        await this.repo.finalizeSlabMintFailed({
+          cardInstanceId: reserved.cardInstanceId,
+          chainId: CONFIG.arcChainId,
+          fromAddress: info.vaultCustodian,
+          nonce: reserved.nonce,
+          reason: msg,
+          txBroadcasted: maybeBroadcasted,
+        });
+        throw err;
+      }
+    }
+    return this.getCardDetail(cardInstanceId);
+  }
+
+  async withdrawCardOnChain(params: {
+    cardInstanceId: string;
+    ownerWallet: string;
+    recipientWallet?: string;
+  }) {
+    await this.ensureInitialized();
+    if (!this.repo.requestSlabWithdraw || !this.repo.finalizeSlabWithdrawConfirmed || !this.repo.finalizeSlabWithdrawFailed) {
+      throw new Error("On-chain ERC-721 withdraw requires Postgres repository.");
+    }
+    const cleanOwner = params.ownerWallet.trim();
+    const cleanRecipient = (params.recipientWallet || cleanOwner).trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanOwner) || !/^0x[0-9a-fA-F]{40}$/.test(cleanRecipient)) {
+      throw new Error("Valid EVM wallet addresses (0x...) are required for owner and recipient.");
+    }
+
+    const detailBefore = await this.getCardDetail(params.cardInstanceId);
+    if (detailBefore.ownershipState !== "OWNED") {
+      throw new Error(`Card ${params.cardInstanceId} cannot be withdrawn while ${detailBefore.ownershipState}.`);
+    }
+    if (!detailBefore.currentOwnerWallet || detailBefore.currentOwnerWallet.toLowerCase() !== cleanOwner.toLowerCase()) {
+      throw new Error("Only the current owner wallet can withdraw this graded slab on-chain.");
+    }
+    if (detailBefore.mintStatus === "NONE") {
+      await this.mintCardOnChain(params.cardInstanceId);
+    }
+
+    const info = this.slabNft.getContractInfo();
+    if (!info.enabled || !info.contractAddress || !info.vaultCustodian) {
+      throw new Error("ERC-721 Slab contract is not configured on this server.");
+    }
+    const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
+    const reserved = await this.repo.requestSlabWithdraw({
+      cardInstanceId: params.cardInstanceId,
+      ownerWallet: cleanOwner,
+      recipientWallet: cleanRecipient,
+      chainId: CONFIG.arcChainId,
+      fromAddress: info.vaultCustodian,
+      contractAddress: info.contractAddress,
+      onChainPendingNonce,
+    });
+
+    try {
+      const receipt = await this.slabNft.withdrawSlabToWallet({
+        tokenId: reserved.tokenId,
+        recipientWallet: reserved.recipientWallet,
+        nonce: reserved.nonce,
+      });
+      const updatedLegacy = await this.repo.finalizeSlabWithdrawConfirmed({
+        cardInstanceId: reserved.cardInstanceId,
+        chainId: CONFIG.arcChainId,
+        fromAddress: info.vaultCustodian,
+        nonce: reserved.nonce,
+        recipientWallet: reserved.recipientWallet,
+        txHash: receipt.txHash,
+        explorerUrl: receipt.explorerUrl,
+      });
+      if (updatedLegacy) {
+        this.syncPullsIntoMemory([updatedLegacy]);
+      }
+      return this.getCardDetail(params.cardInstanceId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
+      await this.repo.finalizeSlabWithdrawFailed({
+        cardInstanceId: reserved.cardInstanceId,
+        chainId: CONFIG.arcChainId,
+        fromAddress: info.vaultCustodian,
+        nonce: reserved.nonce,
+        reason: msg,
+        txBroadcasted: maybeBroadcasted,
+      });
+      throw err;
+    }
+  }
+
+  async verifyCardOnChain(cardInstanceId: string): Promise<OnChainVerificationDTO> {
+    await this.ensureInitialized();
+    const detail = await this.getCardDetail(cardInstanceId);
+    if (detail.mintStatus !== "MINTED_ONCHAIN" || !detail.erc721TokenId) {
+      throw new Error(`Card ${cardInstanceId} has not finished ERC-721 minting yet (${detail.mintStatus}).`);
+    }
+    return this.slabNft.verifyOnChainOwner({ tokenId: detail.erc721TokenId });
+  }
+
+  async getNftMetadata(tokenIdOrCardId: string): Promise<Record<string, unknown> | null> {
+    await this.ensureInitialized();
+    if (!this.repo.getTokenMetadataJson) return null;
+    return this.repo.getTokenMetadataJson(tokenIdOrCardId);
+  }
+
   private redactVault(vault: GrailVaultState) {
+    const contributions = Array.isArray(vault.contributions) ? vault.contributions : [];
+    const hasSponsoredContributions =
+      Boolean(vault.hasSponsoredContributions) || contributions.some((c) => Boolean(c.arcPayment?.sponsored));
+    const hasRealContributions = contributions.some((c) => !c.arcPayment?.sponsored);
     return {
       vaultId: vault.vaultId,
+      crateNumber: vault.crateNumber || 1,
       title: vault.title,
       subtitle: vault.subtitle,
       targetUsdc: vault.targetUsdc,
       fundedUsdc: vault.fundedUsdc,
+      remainingUsdc: Math.max(0, roundUsdc(vault.targetUsdc - vault.fundedUsdc, 4)),
       progressPct: Math.min(100, roundUsdc((vault.fundedUsdc / vault.targetUsdc) * 100, 1)),
       status: vault.status,
+      hasSponsoredContributions,
+      hasRealContributions,
       secretCommitment: vault.secretCommitment,
       walrusSeal: vault.walrusSeal,
       walrusReveal: vault.walrusReveal,
-      contributions: vault.contributions,
+      contributions,
       winnerWallet: vault.winnerWallet,
       winningTxHash: vault.winningTxHash,
       createdAt: vault.createdAt,
@@ -1490,7 +2011,7 @@ export class SealPackStore {
         vault.status === "SEALED"
           ? {
               rarity: "mythic",
-              grade: vault.prizeCard.grade,
+              grade: "SEALED · GRADE 10 MYTHIC",
               estimatedFmvUsdc: vault.prizeCard.fmvUsdc,
             }
           : null,
@@ -1500,6 +2021,13 @@ export class SealPackStore {
   async getVaults() {
     await this.ensureInitialized();
     const state = this.state!;
+    if (this.repo.loadVaultsSnapshot) {
+      const fresh = await this.repo.loadVaultsSnapshot();
+      if (fresh) {
+        state.activeVault = fresh.activeVault;
+        state.archivedVaults = fresh.archivedVaults;
+      }
+    }
     return {
       activeVault: this.redactVault(state.activeVault),
       archivedVaults: state.archivedVaults.slice(0, 6).map((v) => this.redactVault(v)),
@@ -1519,12 +2047,37 @@ export class SealPackStore {
     if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
       throw new Error("Valid EVM wallet address is required.");
     }
+    if (params.amountUsdc !== undefined && (!Number.isFinite(Number(params.amountUsdc)) || Number(params.amountUsdc) < 0.05)) {
+      throw new Error("Minimum Grail Vault contribution is $0.05 USDC.");
+    }
+
+    if (this.repo.loadVaultsSnapshot) {
+      const fresh = await this.repo.loadVaultsSnapshot();
+      if (fresh) {
+        state.activeVault = fresh.activeVault;
+        state.archivedVaults = fresh.archivedVaults;
+      }
+    }
+
     const vault = state.activeVault;
     if (vault.vaultId !== params.vaultId) {
       throw new Error(`Active vault mismatch (expected ${vault.vaultId}).`);
     }
     if (vault.status !== "SEALED") {
       throw new Error("This Grail Crate is already unsealed! Start the next crate first.");
+    }
+    if (vault.contributions.length >= 200) {
+      throw new Error("Maximum contributor cap (200) reached for this Grail Crate.");
+    }
+
+    const wantSponsored = Boolean(params.demoSponsored);
+    const hasReal = vault.contributions.some((c) => !c.arcPayment?.sponsored);
+    const hasSponsored = Boolean(vault.hasSponsoredContributions) || vault.contributions.some((c) => c.arcPayment?.sponsored);
+    if (wantSponsored && hasReal) {
+      throw new Error("Sponsored testnet contributions cannot be mixed into a real Arc USDC Grail Vault.");
+    }
+    if (!wantSponsored && hasSponsored) {
+      throw new Error("This crate is in Sponsored Testnet mode; wait for the next real USDC crate.");
     }
 
     if (this.inflightVaultOps.has(vault.vaultId)) {
@@ -1534,19 +2087,24 @@ export class SealPackStore {
 
     try {
       const remainingToTarget = Math.max(0.05, roundUsdc(vault.targetUsdc - vault.fundedUsdc, 4));
-      const requestedAmount = Math.min(remainingToTarget, Math.max(0.1, Number(params.amountUsdc || 0.25)));
+      const requestedAmount = Math.min(remainingToTarget, Math.max(0.05, Number(params.amountUsdc || 0.25)));
 
       let payment: ArcPaymentProof;
-      if (params.demoSponsored) {
+      if (wantSponsored) {
         payment = await this.arc.executeSponsoredDemoPayment(Math.min(0.5, requestedAmount));
       } else if (params.txHash) {
         const normTx = params.txHash.trim().toLowerCase();
         if (state.usedTxHashes[normTx]) {
           throw new Error(`Arc transaction ${normTx} already redeemed.`);
         }
-        payment = await this.arc.verifyInboundPayment(normTx, 0.05);
+        payment = await this.arc.verifyInboundPayment(normTx, 0.05, cleanWallet);
+        this.assertPaymentPayerMatches(payment, cleanWallet);
       } else {
         throw new Error("Provide an Arc USDC txHash or enable demoSponsored.");
+      }
+
+      if (payment.amountUsdc > vault.targetUsdc * 2) {
+        throw new Error(`Contribution amount $${payment.amountUsdc} exceeds maximum allowed crate threshold.`);
       }
 
       const txKey = payment.txHash.toLowerCase();
@@ -1555,21 +2113,25 @@ export class SealPackStore {
       }
 
       const contribId = `contrib_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
-      state.usedTxHashes[txKey] = contribId;
-
-      vault.contributions.push({
+      const contribution: VaultContribution = {
         contributionId: contribId,
         contributorWallet: cleanWallet,
         amountUsdc: payment.amountUsdc,
         arcPayment: payment,
         createdAt: new Date().toISOString(),
-      });
+      };
+
       const prevFundedUsdc = vault.fundedUsdc;
+      const prevHasSponsored = vault.hasSponsoredContributions;
+      state.usedTxHashes[txKey] = contribId;
+      vault.contributions.push(contribution);
+      if (wantSponsored) vault.hasSponsoredContributions = true;
       vault.fundedUsdc = roundUsdc(vault.fundedUsdc + payment.amountUsdc, 4);
-      let prizePull: PullRecord | undefined;
+
+      let candidatePrizePull: PullRecord | undefined;
+      let candidateRevealPayload: Record<string, unknown> | undefined;
 
       if (vault.fundedUsdc >= vault.targetUsdc) {
-        // Weighted deterministic winner selection from final Arc tx + block hash entropy
         const totalScaled = vault.contributions.reduce((acc, c) => acc + Math.max(1, Math.round(c.amountUsdc * 10000)), 0);
         const entropy = sha256Hex(`${payment.txHash}:${payment.blockHash}:${vault.vaultId}:${totalScaled}`);
         let cursor = Number(BigInt(`0x${entropy}`) % BigInt(totalScaled));
@@ -1589,9 +2151,10 @@ export class SealPackStore {
         vault.winningTxHash = payment.txHash;
         vault.revealedAt = revealedAt;
 
-        const revealPayload = {
+        candidateRevealPayload = {
           schema: "sealpack.grail-vault.revealed.v1",
           vaultId: vault.vaultId,
+          crateNumber: vault.crateNumber || 1,
           targetUsdc: vault.targetUsdc,
           fundedUsdc: vault.fundedUsdc,
           secretCommitment: vault.secretCommitment,
@@ -1602,28 +2165,22 @@ export class SealPackStore {
           contributionsCount: vault.contributions.length,
           revealedAt,
         };
+        vault.walrusReveal = this.buildStagedAnchor(
+          CONFIG.morseCollections.grailVaults,
+          `${vault.vaultId}-reveal`,
+          candidateRevealPayload,
+        );
 
-        if (vault.walrusSeal?.mode === "live_walrus_morse" && vault.walrusSeal.entryId !== null) {
-          vault.walrusReveal = await this.morse.revealEntryDirect(
-            CONFIG.morseCollections.grailVaults,
-            vault.walrusSeal.entryId,
-            revealPayload,
-          );
-        } else {
-          vault.walrusReveal = await this.morse.publishPublicEntry(
-            CONFIG.morseCollections.grailVaults,
-            `${vault.vaultId}-reveal`,
-            revealPayload,
-          );
-        }
-
-        // Also place the won Grail into the winner's collection so they can hold or buyback!
+        const vaultIsSponsored =
+          Boolean(vault.hasSponsoredContributions) || vault.contributions.some((c) => Boolean(c.arcPayment?.sponsored));
+        const buybackRate = vaultIsSponsored ? 0 : 0.9;
+        const buybackValueUsdc = vaultIsSponsored ? 0 : roundUsdc(vault.prizeCard.fmvUsdc * buybackRate, 4);
         const pullId = `vaultpull_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
-        prizePull = {
+        candidatePrizePull = {
           pullId,
           machineId: "sovereign",
           poolId: vault.vaultId,
-          batchNumber: 1,
+          batchNumber: vault.crateNumber || 1,
           slotIndex: 0,
           card: vault.prizeCard,
           salt: vault.salt,
@@ -1632,32 +2189,34 @@ export class SealPackStore {
           payerWallet: winner,
           ownerWallet: winner,
           packPriceUsdc: vault.fundedUsdc,
-          buybackRate: 0.92,
-          buybackValueUsdc: roundUsdc(vault.prizeCard.fmvUsdc * 0.92, 4),
+          buybackRate,
+          buybackValueUsdc,
           buybackExpiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
           status: "OWNED",
+          isDemoSponsored: vaultIsSponsored,
           arcPayment: payment,
           walrusPoolSeal: vault.walrusSeal,
           walrusPullProof: vault.walrusReveal,
           createdAt: revealedAt,
         };
-        state.pulls.unshift(prizePull);
       }
 
+      let repoRes: { vault: GrailVaultState; prizePull?: PullRecord; outboxJobId?: string } | void;
       try {
-        await this.repo.saveVaultContribution({
+        repoRes = await this.repo.saveVaultContribution({
           vault,
           txHash: txKey,
           consumedFor: contribId,
-          prizePull,
+          contribution,
+          prizePull: candidatePrizePull,
           stateSnapshot: state,
         });
       } catch (err) {
         vault.contributions.pop();
         vault.fundedUsdc = prevFundedUsdc;
+        vault.hasSponsoredContributions = prevHasSponsored;
         delete state.usedTxHashes[txKey];
-        if (prizePull) {
-          state.pulls = state.pulls.filter((p) => p.pullId !== prizePull!.pullId);
+        if (candidatePrizePull) {
           vault.status = "SEALED";
           vault.winnerWallet = undefined;
           vault.winningTxHash = undefined;
@@ -1667,32 +2226,104 @@ export class SealPackStore {
         throw err;
       }
 
+      if (repoRes && "vault" in repoRes) {
+        state.activeVault = repoRes.vault;
+        if (repoRes.prizePull) {
+          this.syncPullsIntoMemory([repoRes.prizePull]);
+        }
+        if (repoRes.outboxJobId && this.repo.claimNextOutboxJob) {
+          const anchorKeys = repoRes.prizePull ? [repoRes.prizePull.pullId, repoRes.vault.vaultId] : [repoRes.vault.vaultId];
+          this.kickOutboxAnchor(anchorKeys, repoRes.outboxJobId);
+        }
+        return this.redactVault(state.activeVault);
+      }
+
+      // Offline JsonFileRepository / custom mock repo path: publish reveal ONLY AFTER repository commit
+      if (candidatePrizePull) {
+        state.pulls.unshift(candidatePrizePull);
+        if (candidateRevealPayload) {
+          if (vault.walrusSeal?.mode === "live_walrus_morse" && vault.walrusSeal.entryId !== null) {
+            vault.walrusReveal = await this.morse.revealEntryDirect(
+              CONFIG.morseCollections.grailVaults,
+              vault.walrusSeal.entryId,
+              candidateRevealPayload,
+            );
+          } else {
+            vault.walrusReveal = await this.morse.publishPublicEntry(
+              CONFIG.morseCollections.grailVaults,
+              `${vault.vaultId}-reveal`,
+              candidateRevealPayload,
+            );
+          }
+          candidatePrizePull.walrusPullProof = vault.walrusReveal;
+          await this.repo.saveFullState(state);
+        }
+      }
+
       return this.redactVault(vault);
     } finally {
       this.inflightVaultOps.delete(vault.vaultId);
     }
   }
 
-  async resetVault() {
+  async resetVault(actor?: { wallet?: string; isAdmin?: boolean }) {
     await this.ensureInitialized();
     const state = this.state!;
-    if (state.activeVault.status === "REVEALED") {
-      const archivedVault = state.activeVault;
-      const nextActiveVault = await this.sealVaultToWalrus(this.createVault(state.archivedVaults.length + 1));
-      state.archivedVaults.unshift(archivedVault);
-      state.activeVault = nextActiveVault;
-      try {
-        await this.repo.rotateVault({
-          archivedVault,
-          nextActiveVault,
-          stateSnapshot: state,
-        });
-      } catch (err) {
-        state.archivedVaults.shift();
-        state.activeVault = archivedVault;
-        throw err;
-      }
+    if (this.inflightVaultOps.has("__reset__")) {
+      throw new Error("Vault rotation already in flight, please wait.");
     }
-    return this.redactVault(state.activeVault);
+    this.inflightVaultOps.add("__reset__");
+    try {
+      if (this.repo.loadVaultsSnapshot) {
+        const fresh = await this.repo.loadVaultsSnapshot();
+        if (fresh) {
+          state.activeVault = fresh.activeVault;
+          state.archivedVaults = fresh.archivedVaults;
+        }
+      }
+
+      if (state.activeVault.status === "REVEALED") {
+        const archivedVault = state.activeVault;
+        const cooldownMs = 15_000;
+        const winnerLower = (archivedVault.winnerWallet || "").toLowerCase();
+        const actorLower = (actor?.wallet || "").trim().toLowerCase();
+        const revealedMs = Date.parse(archivedVault.revealedAt || "0");
+        const elapsedMs = Date.now() - (Number.isFinite(revealedMs) ? revealedMs : 0);
+        if (actor && !actor.isAdmin && actorLower !== winnerLower && elapsedMs < cooldownMs) {
+          throw new Error(
+            `Only the crate winner can seal the next crate immediately (public rotation unlocks in ${Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 1000))}s).`,
+          );
+        }
+
+        const nextCrateNumber = (archivedVault.crateNumber || state.archivedVaults.length + 1) + 1;
+        const nextActiveVault = await this.sealVaultToWalrus(
+          this.createVault(nextCrateNumber, archivedVault.prizeCard.id),
+        );
+        state.archivedVaults.unshift(archivedVault);
+        state.activeVault = nextActiveVault;
+        try {
+          const rotRes = await this.repo.rotateVault({
+            archivedVault,
+            nextActiveVault,
+            actorWallet: actor?.wallet,
+            isAdmin: actor?.isAdmin,
+            stateSnapshot: state,
+          });
+          if (rotRes && "activeVault" in rotRes) {
+            state.activeVault = rotRes.activeVault;
+            if (!rotRes.rotated) {
+              state.archivedVaults.shift();
+            }
+          }
+        } catch (err) {
+          state.archivedVaults.shift();
+          state.activeVault = archivedVault;
+          throw err;
+        }
+      }
+      return this.redactVault(state.activeVault);
+    } finally {
+      this.inflightVaultOps.delete("__reset__");
+    }
   }
 }

@@ -10,8 +10,8 @@ import {
   getPeriodKey,
   P0_COSMETICS_SEED,
 } from "../services/progression.js";
-import { canonicalJson, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
-import type { PullRecord } from "../services/store.js";
+import { canonicalJson, roundUsdc, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
+import type { GrailVaultState, PullRecord, VaultContribution } from "../services/store.js";
 import type {
   BinderCollectionDTO,
   BinderResponseDTO,
@@ -29,6 +29,14 @@ import type {
   ReservedBuybackBatch,
   StagedBuybackAnchorPayload,
 } from "./p0Types.js";
+import {
+  deriveCustodyMode,
+  deriveGenericGrade,
+  deriveGradingId,
+  deriveParallelLabel,
+  deriveVaultId,
+  enqueueSlabMintJobTx,
+} from "./p3SqlRepo.js";
 
 function iso(d: Date | string | null | undefined): string | null {
   if (!d) return null;
@@ -96,6 +104,11 @@ export async function dualWriteRevealedPullsTx(
       pull.walrusPullProof?.contentSha256 ||
       sha256Hex(canonicalJson({ pullId: pull.pullId, poolId: pull.poolId, slotIndex: pull.slotIndex }));
 
+    const vaultId = deriveVaultId(pull.pullId);
+    const gradingId = deriveGradingId(pull.pullId);
+    const genericGrade = deriveGenericGrade(pull.card.grade);
+    const parallelLabel = deriveParallelLabel(pull.card.rarity);
+
     await client.query(
       `
       INSERT INTO sealpack_card_instances (
@@ -103,6 +116,8 @@ export async function dualWriteRevealedPullsTx(
         machine_id, pool_id, batch_number, slot_index, serial_number, rarity,
         fmv_usdc, buyback_rate, buyback_value_usdc, buyback_expires_at,
         initial_owner_wallet, current_owner_wallet, ownership_state, mint_status,
+        vault_id, grading_company, grading_id, generic_grade, parallel_label, release_year, nft_standard,
+        is_demo_sponsored,
         arc_reveal_tx_hash, slot_commitment, entropy_digest, salt,
         receipt_content_sha256, walrus_blob_id, walrus_blob_sha256,
         revealed_at, updated_at
@@ -112,9 +127,11 @@ export async function dualWriteRevealedPullsTx(
         $6, $7, $8, $9, 1, $10,
         $11, $12, $13, $14::timestamptz,
         $15, $16, 'OWNED', 'NONE',
-        $17, $18, $19, $20,
-        $21, $22, NULL,
-        $23::timestamptz, NOW()
+        $17, 'SealPack Grading (SPG)', $18, $19, $20, 2026, 'ERC-721',
+        $21,
+        $22, $23, $24, $25,
+        $26, $27, NULL,
+        $28::timestamptz, NOW()
       )
       ON CONFLICT (card_instance_id) DO NOTHING
       `,
@@ -135,6 +152,11 @@ export async function dualWriteRevealedPullsTx(
         pull.buybackExpiresAt,
         ownerLower,
         ownerLower,
+        vaultId,
+        gradingId,
+        genericGrade,
+        parallelLabel,
+        Boolean(pull.isDemoSponsored ?? pull.arcPayment?.sponsored),
         pull.arcPayment.txHash.toLowerCase(),
         pull.slotCommitment,
         pull.entropyDigest,
@@ -215,16 +237,19 @@ export async function dualWriteRevealedPullsTx(
       ],
     );
 
+    const isVaultGrail = params.originType === "VAULT_GRAIL";
     await recordProgressionEventTx(client, {
       wallet: ownerLower,
-      eventType: "PACK_OPENED",
-      entityType: "card_instance",
-      entityId: pull.pullId,
-      xpDelta: 25,
-      idempotencyKey: `pack_opened:${pull.pullId}`,
-      payload: { arcTxHash: pull.arcPayment.txHash.toLowerCase(), collectionId },
+      eventType: isVaultGrail ? "VAULT_WON" : "PACK_OPENED",
+      entityType: isVaultGrail ? "grail_vault" : "card_instance",
+      entityId: isVaultGrail ? pull.poolId : pull.pullId,
+      xpDelta: isVaultGrail ? 50 : 25,
+      idempotencyKey: isVaultGrail ? `vault_won:${pull.poolId}` : `pack_opened:${pull.pullId}`,
+      payload: { arcTxHash: pull.arcPayment.txHash.toLowerCase(), collectionId, pullId: pull.pullId },
       createdAt: pull.createdAt,
     });
+
+    await enqueueSlabMintJobTx(client, pull.pullId);
   }
 
   if (params.isCombo && params.pulls.length > 1) {
@@ -282,7 +307,12 @@ export async function recordProgressionEventTx(
       | "COLLECTION_SCORE_MILESTONE"
       | "CARD_BOUGHT_BACK"
       | "BATTLE_PLAYED"
-      | "BATTLE_WON";
+      | "BATTLE_WON"
+      | "GIFT_SENT"
+      | "GIFT_CLAIMED"
+      | "TRADE_COMPLETED"
+      | "VAULT_CONTRIBUTED"
+      | "VAULT_WON";
     entityType: string;
     entityId: string;
     xpDelta: number;
@@ -429,6 +459,8 @@ export async function reserveBuybackBatchSql(
   // Lock target cards in deterministic ID order to eliminate deadlocks
   const cardRes = await client.query<{
     card_instance_id: string;
+    origin_type: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL";
+    is_demo_sponsored: boolean;
     current_owner_wallet: string | null;
     ownership_state: OwnershipState;
     mint_status: MintStatus;
@@ -439,6 +471,8 @@ export async function reserveBuybackBatchSql(
     `
     SELECT
       ci.card_instance_id,
+      ci.origin_type,
+      COALESCE(ci.is_demo_sponsored, FALSE) AS is_demo_sponsored,
       ci.current_owner_wallet,
       ci.ownership_state,
       ci.mint_status,
@@ -466,11 +500,20 @@ export async function reserveBuybackBatchSql(
     if (row.ownership_state === "BUYBACK_PENDING") {
       throw new Error(`Instant buyback already in flight for card ${id}.`);
     }
-    if (row.ownership_state === "WITHDRAW_PENDING" || row.ownership_state === "WITHDRAWN" || row.mint_status !== "NONE") {
-      throw new Error(`Card ${id} is withdrawn/minting on-chain (${row.ownership_state}/${row.mint_status}); internal buyback is locked.`);
+    if (row.ownership_state === "TRADE_PENDING") {
+      throw new Error(`Card ${id} is reserved in an open trade offer; cancel the trade before buyback.`);
+    }
+    if (row.ownership_state === "WITHDRAW_PENDING" || row.ownership_state === "WITHDRAWN" || row.mint_status === "MINT_PENDING") {
+      throw new Error(`Card ${id} is withdrawn or actively minting on-chain (${row.ownership_state}/${row.mint_status}); internal buyback is locked.`);
     }
     if (!row.current_owner_wallet || row.current_owner_wallet !== walletLower) {
       throw new Error("Only the card owner wallet can claim Instant Buyback.");
+    }
+    if ((row.origin_type === "VAULT_GRAIL" && row.is_demo_sponsored) || Number(row.buyback_value_usdc) <= 0) {
+      throw new Error(`Sponsored testnet Grail Vault slab ${id} is collectible-only and ineligible for USDC buyback.`);
+    }
+    if (!CONFIG.allowSponsoredBuyback && row.is_demo_sponsored) {
+      throw new Error(`Sponsored testnet card ${id} is ineligible for real USDC buyback.`);
     }
     const expMs = row.buyback_expires_at instanceof Date
       ? row.buyback_expires_at.getTime()
@@ -483,6 +526,8 @@ export async function reserveBuybackBatchSql(
   const totalPayoutUsdc =
     Math.round(cardRes.rows.reduce((acc, r) => acc + Number(r.buyback_value_usdc), 0) * 1_000_000) / 1_000_000;
   const valueAtomic = BigInt(Math.round(totalPayoutUsdc * 1_000_000)).toString();
+
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`${params.chainId}:${fromLower}`]);
 
   const nonceRes = await client.query<{ next_nonce: string }>(
     `
@@ -521,11 +566,13 @@ export async function reserveBuybackBatchSql(
   await client.query(
     `
     INSERT INTO sealpack_arc_nonces (
-      chain_id, from_address, nonce, payout_id, to_address, value_atomic, status
+      chain_id, from_address, nonce, payout_id, tx_purpose, entity_id, to_address, value_atomic, status
     )
-    VALUES ($1, $2, $3, $4, $5, $6, 'RESERVED')
+    VALUES ($1, $2, $3, $4, 'PAYOUT', $4, $5, $6, 'RESERVED')
     ON CONFLICT (chain_id, from_address, nonce) DO UPDATE SET
       payout_id = EXCLUDED.payout_id,
+      tx_purpose = 'PAYOUT',
+      entity_id = EXCLUDED.entity_id,
       to_address = EXCLUDED.to_address,
       value_atomic = EXCLUDED.value_atomic,
       tx_hash = NULL,
@@ -734,10 +781,12 @@ export async function finalizePayoutConfirmedSql(
   const itemRes = await client.query<{
     card_instance_id: string;
     ownership_state: OwnershipState;
+    mint_status: MintStatus;
+    erc721_token_id: string | null;
     record: PullRecord;
   }>(
     `
-    SELECT pi.card_instance_id, ci.ownership_state, sp.record
+    SELECT pi.card_instance_id, ci.ownership_state, ci.mint_status, ci.erc721_token_id, sp.record
     FROM sealpack_payout_items pi
     JOIN sealpack_card_instances ci ON ci.card_instance_id = pi.card_instance_id
     JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
@@ -883,6 +932,23 @@ export async function finalizePayoutConfirmedSql(
       payload: { payoutId: params.payoutId, txHash: cleanHash },
       createdAt: params.boughtBackAt,
     });
+
+    if (row.mint_status === "MINTED_ONCHAIN" && row.erc721_token_id && CONFIG.arcSlabContractAddress) {
+      await client.query(
+        `
+        INSERT INTO sealpack_outbox_jobs (
+          job_id, job_type, idempotency_key, status, payload
+        )
+        VALUES ($1, 'BURN_ARC_ERC721', $2, 'PENDING', $3::jsonb)
+        ON CONFLICT (idempotency_key) DO NOTHING
+        `,
+        [
+          `job_nftburn_${row.card_instance_id}`.slice(0, 120),
+          `burn_arc_erc721:${row.card_instance_id}`,
+          JSON.stringify({ cardInstanceId: row.card_instance_id }),
+        ],
+      );
+    }
   }
 
   await client.query(
@@ -1341,7 +1407,7 @@ export async function getCardDetailSql(pool: Pool, cardInstanceId: string): Prom
   const res = await pool.query<{
     card_instance_id: string;
     legacy_pull_id: string;
-    origin_type: "PACK_PULL" | "VAULT_GRAIL";
+    origin_type: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL";
     collection_id: string;
     card_definition_id: string;
     machine_id: string;
@@ -1357,10 +1423,21 @@ export async function getCardDetailSql(pool: Pool, cardInstanceId: string): Prom
     initial_owner_wallet: string;
     current_owner_wallet: string | null;
     ownership_state: OwnershipState;
+    is_demo_sponsored: boolean;
     mint_status: MintStatus;
     erc721_contract: string | null;
     erc721_token_id: string | null;
     mint_tx_hash: string | null;
+    vault_id: string | null;
+    grading_company: string | null;
+    grading_id: string | null;
+    generic_grade: number | null;
+    parallel_label: string | null;
+    release_year: number | null;
+    nft_standard: string | null;
+    token_uri: string | null;
+    withdraw_tx_hash: string | null;
+    burn_tx_hash: string | null;
     arc_reveal_tx_hash: string;
     slot_commitment: string;
     entropy_digest: string;
@@ -1452,10 +1529,35 @@ export async function getCardDetailSql(pool: Pool, cardInstanceId: string): Prom
     initialOwnerWallet: row.initial_owner_wallet,
     currentOwnerWallet: row.current_owner_wallet,
     ownershipState: row.ownership_state,
+    isDemoSponsored: Boolean(row.is_demo_sponsored),
     mintStatus: row.mint_status,
     erc721Contract: row.erc721_contract,
     erc721TokenId: row.erc721_token_id,
     mintTxHash: row.mint_tx_hash,
+    vaultId: row.vault_id || deriveVaultId(row.card_instance_id),
+    gradingCompany: row.grading_company || "SealPack Grading (SPG)",
+    gradingId: row.grading_id || deriveGradingId(row.card_instance_id),
+    genericGrade: row.generic_grade || deriveGenericGrade(row.grade),
+    parallelLabel: row.parallel_label || deriveParallelLabel(row.rarity),
+    releaseYear: row.release_year || 2026,
+    nftStandard: row.nft_standard || "ERC-721",
+    blockchainName: "Arc Testnet",
+    chainId: CONFIG.arcChainId,
+    tokenUri: row.token_uri || `${CONFIG.publicApiBaseUrl}/api/nft/metadata/${encodeURIComponent(row.card_instance_id)}`,
+    mintExplorerUrl: row.mint_tx_hash ? `${CONFIG.arcExplorerUrl}/tx/${row.mint_tx_hash}` : null,
+    tokenExplorerUrl:
+      row.erc721_contract && row.erc721_token_id
+        ? `${CONFIG.arcExplorerUrl}/token/${row.erc721_contract}/instance/${row.erc721_token_id}`
+        : null,
+    contractExplorerUrl: row.erc721_contract
+      ? `${CONFIG.arcExplorerUrl}/address/${row.erc721_contract}`
+      : CONFIG.arcSlabContractAddress
+        ? `${CONFIG.arcExplorerUrl}/address/${CONFIG.arcSlabContractAddress.toLowerCase()}`
+        : null,
+    withdrawTxHash: row.withdraw_tx_hash,
+    withdrawExplorerUrl: row.withdraw_tx_hash ? `${CONFIG.arcExplorerUrl}/tx/${row.withdraw_tx_hash}` : null,
+    burnTxHash: row.burn_tx_hash,
+    custodyMode: deriveCustodyMode({ ownershipState: row.ownership_state, burnTxHash: row.burn_tx_hash }),
     arcRevealTxHash: row.arc_reveal_tx_hash,
     slotCommitment: row.slot_commitment,
     entropyDigest: row.entropy_digest,
@@ -1663,6 +1765,14 @@ export async function getProgressionDataSql(
     } else if (m.metric_type === "BATTLES_WON") {
       progressValue = new Set(
         eventsRes.rows.filter((e) => e.event_type === "BATTLE_WON" && inPeriod(e.created_at)).map((e) => e.entity_id),
+      ).size;
+    } else if (m.metric_type === "GIFTS_SENT") {
+      progressValue = new Set(
+        eventsRes.rows.filter((e) => e.event_type === "GIFT_SENT" && inPeriod(e.created_at)).map((e) => e.entity_id),
+      ).size;
+    } else if (m.metric_type === "TRADES_COMPLETED") {
+      progressValue = new Set(
+        eventsRes.rows.filter((e) => e.event_type === "TRADE_COMPLETED" && inPeriod(e.created_at)).map((e) => e.entity_id),
       ).size;
     }
 
@@ -1902,9 +2012,438 @@ export async function recordVerificationResultSql(
           },
         });
         await syncAutoUnlockedCosmeticsTx(client, viewer);
-        progressionUpdated = res.inserted;
+    progressionUpdated = res.inserted;
       }
     }
   });
   return { progressionUpdated };
+}
+
+export async function saveVaultContributionSql(
+  client: PoolClient,
+  params: {
+    vaultId: string;
+    txHash: string;
+    consumedFor: string;
+    contribution: VaultContribution;
+    insertUsedTxHash: (txHash: string, consumedFor: string) => Promise<void>;
+    upsertPull: (pull: PullRecord) => Promise<void>;
+  },
+): Promise<{ vault: GrailVaultState; prizePull?: PullRecord; outboxJobId?: string }> {
+  const lockedRes = await client.query<{
+    vault_id: string;
+    status: "SEALED" | "REVEALED";
+    target_usdc: string;
+    funded_usdc: string;
+    crate_number: number;
+    version: number;
+    record: GrailVaultState;
+  }>(
+    `
+    SELECT vault_id, status, target_usdc::text, funded_usdc::text, crate_number, version, record
+    FROM sealpack_vaults
+    WHERE vault_id = $1 AND is_active = TRUE
+    FOR UPDATE
+    `,
+    [params.vaultId],
+  );
+  const row = lockedRes.rows[0];
+  if (!row) {
+    throw new Error("Active vault mismatch or crate is no longer active.");
+  }
+  if (row.status !== "SEALED" || row.record.status !== "SEALED") {
+    throw new Error("This Grail Crate is already unsealed! Start the next crate first.");
+  }
+
+  const freshVault: GrailVaultState = {
+    ...structuredClone(row.record),
+    crateNumber: row.record.crateNumber || row.crate_number || 1,
+    contributions: Array.isArray(row.record.contributions) ? structuredClone(row.record.contributions) : [],
+  };
+
+  if (freshVault.contributions.length >= 200) {
+    throw new Error("Maximum contributor cap (200) reached for this Grail Crate.");
+  }
+
+  const incomingSponsored = Boolean(params.contribution.arcPayment?.sponsored);
+  const hasReal = freshVault.contributions.some((c) => !c.arcPayment?.sponsored);
+  const hasSponsored = Boolean(freshVault.hasSponsoredContributions) || freshVault.contributions.some((c) => c.arcPayment?.sponsored);
+  if (incomingSponsored && hasReal) {
+    throw new Error("Sponsored testnet contributions cannot be mixed into a real Arc USDC Grail Vault.");
+  }
+  if (!incomingSponsored && hasSponsored) {
+    throw new Error("This crate is in Sponsored Testnet mode; wait for the next real USDC crate.");
+  }
+
+  await params.insertUsedTxHash(params.txHash, params.consumedFor);
+
+  freshVault.contributions.push(params.contribution);
+  if (incomingSponsored) {
+    freshVault.hasSponsoredContributions = true;
+  }
+  freshVault.fundedUsdc = roundUsdc(
+    freshVault.contributions.reduce((acc, c) => acc + Number(c.amountUsdc || 0), 0),
+    4,
+  );
+
+  await recordProgressionEventTx(client, {
+    wallet: params.contribution.contributorWallet.toLowerCase(),
+    eventType: "VAULT_CONTRIBUTED",
+    entityType: "grail_vault",
+    entityId: freshVault.vaultId,
+    xpDelta: 10,
+    idempotencyKey: `vault_contrib:${params.contribution.contributionId}`,
+    payload: {
+      crateNumber: freshVault.crateNumber,
+      amountUsdc: params.contribution.amountUsdc,
+      sponsored: incomingSponsored,
+    },
+    createdAt: params.contribution.createdAt,
+  });
+
+  let prizePull: PullRecord | undefined;
+  let outboxJobId: string | undefined;
+
+  if (freshVault.fundedUsdc >= freshVault.targetUsdc) {
+    const totalScaled = freshVault.contributions.reduce(
+      (acc, c) => acc + Math.max(1, Math.round(c.amountUsdc * 10000)),
+      0,
+    );
+    const payment = params.contribution.arcPayment;
+    const entropy = sha256Hex(`${payment.txHash}:${payment.blockHash}:${freshVault.vaultId}:${totalScaled}`);
+    let cursor = Number(BigInt(`0x${entropy}`) % BigInt(totalScaled));
+    let winner = freshVault.contributions[freshVault.contributions.length - 1].contributorWallet;
+    for (const c of freshVault.contributions) {
+      const weight = Math.max(1, Math.round(c.amountUsdc * 10000));
+      if (cursor < weight) {
+        winner = c.contributorWallet;
+        break;
+      }
+      cursor -= weight;
+    }
+
+    const revealedAt = new Date().toISOString();
+    freshVault.status = "REVEALED";
+    freshVault.winnerWallet = winner;
+    freshVault.winningTxHash = payment.txHash;
+    freshVault.revealedAt = revealedAt;
+
+    const revealPayload = {
+      schema: "sealpack.grail-vault.revealed.v1",
+      vaultId: freshVault.vaultId,
+      crateNumber: freshVault.crateNumber,
+      targetUsdc: freshVault.targetUsdc,
+      fundedUsdc: freshVault.fundedUsdc,
+      secretCommitment: freshVault.secretCommitment,
+      prizeCard: freshVault.prizeCard,
+      salt: freshVault.salt,
+      winnerWallet: winner,
+      winningTxHash: payment.txHash,
+      contributionsCount: freshVault.contributions.length,
+      revealedAt,
+    };
+    const collection = CONFIG.morseCollections.grailVaults;
+    const entryName = `${freshVault.vaultId}-reveal`;
+    const receiptSha = sha256Hex(canonicalJson(revealPayload));
+
+    freshVault.walrusReveal = {
+      mode: "local_staged",
+      publicationSlug: CONFIG.morsePublicationSlug,
+      collection,
+      entryName:
+        freshVault.walrusSeal?.mode === "live_walrus_morse" && freshVault.walrusSeal.entryId !== null
+          ? `entry-${freshVault.walrusSeal.entryId}-reveal`
+          : entryName,
+      entryId: freshVault.walrusSeal?.entryId ?? null,
+      revisionId: 1,
+      contentSha256: receiptSha,
+      sealedAt: revealedAt,
+    };
+
+    const vaultIsSponsored =
+      Boolean(freshVault.hasSponsoredContributions) || freshVault.contributions.some((c) => c.arcPayment?.sponsored);
+    const buybackRate = vaultIsSponsored ? 0 : 0.9;
+    const buybackValueUsdc = vaultIsSponsored ? 0 : roundUsdc(freshVault.prizeCard.fmvUsdc * buybackRate, 4);
+    const pullId = `vaultpull_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+
+    prizePull = {
+      pullId,
+      machineId: "sovereign",
+      poolId: freshVault.vaultId,
+      batchNumber: freshVault.crateNumber || 1,
+      slotIndex: 0,
+      card: freshVault.prizeCard,
+      salt: freshVault.salt,
+      slotCommitment: freshVault.secretCommitment,
+      entropyDigest: entropy,
+      payerWallet: winner,
+      ownerWallet: winner,
+      packPriceUsdc: freshVault.fundedUsdc,
+      buybackRate,
+      buybackValueUsdc,
+      buybackExpiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      status: "OWNED",
+      isDemoSponsored: vaultIsSponsored,
+      arcPayment: payment,
+      walrusPoolSeal: freshVault.walrusSeal,
+      walrusPullProof: freshVault.walrusReveal,
+      createdAt: revealedAt,
+    };
+
+    await params.upsertPull(prizePull);
+    await dualWriteRevealedPullsTx(client, {
+      originType: "VAULT_GRAIL",
+      poolId: freshVault.vaultId,
+      walrusPoolSeal: freshVault.walrusSeal,
+      pulls: [prizePull],
+      isCombo: false,
+    });
+
+    outboxJobId = `job_walvault_${freshVault.vaultId}`;
+    await client.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload
+      )
+      VALUES ($1, 'ANCHOR_WALRUS_VAULT_REVEAL', $2, 'PENDING', $3::jsonb)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [
+        outboxJobId,
+        `walrus_vault_rev:${freshVault.vaultId}`,
+        JSON.stringify({
+          vaultId: freshVault.vaultId,
+          prizePullId: prizePull.pullId,
+          cardInstanceIds: [prizePull.pullId],
+          collection,
+          entryId: freshVault.walrusSeal?.mode === "live_walrus_morse" ? freshVault.walrusSeal.entryId : null,
+          entryName,
+          receiptContentSha256: receiptSha,
+          receiptPayload: revealPayload,
+        }),
+      ],
+    );
+  }
+
+  await client.query(
+    `
+    UPDATE sealpack_vaults
+    SET status = $2,
+        funded_usdc = $3,
+        crate_number = $4,
+        version = version + 1,
+        record = $5::jsonb,
+        revealed_at = $6::timestamptz
+    WHERE vault_id = $1
+    `,
+    [
+      freshVault.vaultId,
+      freshVault.status,
+      freshVault.fundedUsdc,
+      freshVault.crateNumber || 1,
+      JSON.stringify(freshVault),
+      freshVault.revealedAt || null,
+    ],
+  );
+
+  return { vault: freshVault, prizePull, outboxJobId };
+}
+
+export async function recordWalrusVaultRevealedSql(
+  pool: Pool,
+  params: {
+    vaultId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  },
+): Promise<{ updatedPulls: PullRecord[]; updatedVault: GrailVaultState | null }> {
+  let updatedPulls: PullRecord[] = [];
+  let updatedVault: GrailVaultState | null = null;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const vRes = await client.query<{ record: GrailVaultState }>(
+      `SELECT record FROM sealpack_vaults WHERE vault_id = $1 FOR UPDATE`,
+      [params.vaultId],
+    );
+    if (vRes.rows[0]) {
+      updatedVault = {
+        ...vRes.rows[0].record,
+        walrusReveal: params.anchor,
+      };
+      await client.query(
+        `UPDATE sealpack_vaults SET record = $2::jsonb, version = version + 1 WHERE vault_id = $1`,
+        [params.vaultId, JSON.stringify(updatedVault)],
+      );
+    }
+
+    if (params.cardInstanceIds.length > 0) {
+      const anchored = params.anchor.mode === "live_walrus_morse" && Boolean(params.walrusBlobId);
+      const proofStatus = anchored ? "ANCHORED" : "STAGED";
+      for (const id of params.cardInstanceIds) {
+        await client.query(
+          `
+          UPDATE sealpack_card_proofs
+          SET proof_status = CASE WHEN proof_status = 'VERIFIED' THEN 'VERIFIED' ELSE $2 END,
+              walrus_blob_id = COALESCE($3, walrus_blob_id),
+              walrus_blob_sha256 = $4,
+              walrus_url = COALESCE($5, walrus_url),
+              mode = $6,
+              entry_name = $7,
+              collection_name = $8,
+              payload = $9::jsonb,
+              updated_at = NOW()
+          WHERE card_instance_id = $1 AND proof_kind = 'REVEAL_RECEIPT'
+          `,
+          [
+            id,
+            proofStatus,
+            params.walrusBlobId,
+            params.walrusBlobSha256,
+            params.anchor.walrusUrl || null,
+            params.anchor.mode,
+            params.anchor.entryName,
+            params.anchor.collection,
+            JSON.stringify(params.anchor),
+          ],
+        );
+        await client.query(
+          `
+          UPDATE sealpack_card_instances
+          SET walrus_blob_id = COALESCE($2, walrus_blob_id),
+              updated_at = NOW()
+          WHERE card_instance_id = $1
+          `,
+          [id, params.walrusBlobId],
+        );
+        const pullRes = await client.query<{ record: PullRecord }>(
+          `SELECT record FROM sealpack_pulls WHERE pull_id = $1 FOR UPDATE`,
+          [id],
+        );
+        if (pullRes.rows[0]) {
+          const pullRec = pullRes.rows[0].record;
+          pullRec.walrusPullProof = params.anchor;
+          await client.query(
+            `UPDATE sealpack_pulls SET record = $2::jsonb WHERE pull_id = $1`,
+            [id, JSON.stringify(pullRec)],
+          );
+          updatedPulls.push(pullRec);
+        }
+      }
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+  return { updatedPulls, updatedVault };
+}
+
+export async function rotateVaultSql(
+  client: PoolClient,
+  params: {
+    nextActiveVault: GrailVaultState;
+    actorWallet?: string;
+    isAdmin?: boolean;
+    cooldownMs?: number;
+  },
+): Promise<{ rotated: boolean; activeVault: GrailVaultState; archivedVault?: GrailVaultState }> {
+  const activeRes = await client.query<{
+    vault_id: string;
+    status: "SEALED" | "REVEALED";
+    crate_number: number;
+    record: GrailVaultState;
+    revealed_at: Date | string | null;
+  }>(
+    `
+    SELECT vault_id, status, crate_number, record, revealed_at
+    FROM sealpack_vaults
+    WHERE is_active = TRUE
+    FOR UPDATE
+    `,
+  );
+  const activeRow = activeRes.rows[0];
+  if (!activeRow) {
+    await client.query(
+      `
+      INSERT INTO sealpack_vaults (
+        vault_id, is_active, status, target_usdc, funded_usdc, crate_number, version, record, created_at, revealed_at
+      )
+      VALUES ($1, TRUE, $2, $3, $4, $5, 1, $6::jsonb, $7::timestamptz, $8::timestamptz)
+      `,
+      [
+        params.nextActiveVault.vaultId,
+        params.nextActiveVault.status,
+        params.nextActiveVault.targetUsdc,
+        params.nextActiveVault.fundedUsdc,
+        params.nextActiveVault.crateNumber || 1,
+        JSON.stringify(params.nextActiveVault),
+        params.nextActiveVault.createdAt,
+        params.nextActiveVault.revealedAt || null,
+      ],
+    );
+    return { rotated: true, activeVault: params.nextActiveVault };
+  }
+
+  if (activeRow.status === "SEALED") {
+    return { rotated: false, activeVault: activeRow.record };
+  }
+
+  const cooldownMs = params.cooldownMs ?? 15_000;
+  const winnerLower = (activeRow.record.winnerWallet || "").toLowerCase();
+  const actorLower = (params.actorWallet || "").trim().toLowerCase();
+  const revealedAtMs = activeRow.revealed_at
+    ? activeRow.revealed_at instanceof Date
+      ? activeRow.revealed_at.getTime()
+      : Date.parse(String(activeRow.revealed_at))
+    : Date.parse(activeRow.record.revealedAt || "0");
+  const elapsedMs = Date.now() - (Number.isFinite(revealedAtMs) ? revealedAtMs : 0);
+
+  if (!params.isAdmin && actorLower !== winnerLower && elapsedMs < cooldownMs) {
+    throw new Error(
+      `Only the crate winner can seal the next crate immediately (public rotation unlocks in ${Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 1000))}s).`,
+    );
+  }
+
+  const archived = activeRow.record;
+  await client.query(
+    `UPDATE sealpack_vaults SET is_active = FALSE, version = version + 1 WHERE vault_id = $1`,
+    [activeRow.vault_id],
+  );
+
+  const nextCrateNumber = (activeRow.crate_number || archived.crateNumber || 1) + 1;
+  const nextVault: GrailVaultState = {
+    ...params.nextActiveVault,
+    crateNumber: nextCrateNumber,
+    title: `Grail Vault Crate #${nextCrateNumber}`,
+  };
+
+  await client.query(
+    `
+    INSERT INTO sealpack_vaults (
+      vault_id, is_active, status, target_usdc, funded_usdc, crate_number, version, record, created_at, revealed_at
+    )
+    VALUES ($1, TRUE, $2, $3, $4, $5, 1, $6::jsonb, $7::timestamptz, NULL)
+    `,
+    [
+      nextVault.vaultId,
+      nextVault.status,
+      nextVault.targetUsdc,
+      nextVault.fundedUsdc,
+      nextCrateNumber,
+      JSON.stringify(nextVault),
+      nextVault.createdAt,
+    ],
+  );
+
+  return { rotated: true, activeVault: nextVault, archivedVault: archived };
 }

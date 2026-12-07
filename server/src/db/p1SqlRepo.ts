@@ -7,6 +7,13 @@ import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type Machine
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
 import type { PullRecord } from "../services/store.js";
 import { recordProgressionEventTx, syncAutoUnlockedCosmeticsTx } from "./p0SqlRepo.js";
+import {
+  deriveGenericGrade,
+  deriveGradingId,
+  deriveParallelLabel,
+  deriveVaultId,
+  enqueueSlabMintJobTx,
+} from "./p3SqlRepo.js";
 import type {
   BattleDetailDTO,
   BattleMode,
@@ -587,6 +594,11 @@ async function resolveBattleLockedSql(
     );
 
     // Insert canonical card_instance (origin_type = BATTLE_PULL)
+    const vaultId = deriveVaultId(d.pullId);
+    const gradingId = deriveGradingId(d.pullId);
+    const genericGrade = deriveGenericGrade(d.card.grade);
+    const parallelLabel = deriveParallelLabel(d.card.rarity);
+
     await client.query(
       `
       INSERT INTO sealpack_card_instances (
@@ -594,6 +606,7 @@ async function resolveBattleLockedSql(
         machine_id, pool_id, batch_number, slot_index, serial_number, rarity,
         fmv_usdc, buyback_rate, buyback_value_usdc, buyback_expires_at,
         initial_owner_wallet, current_owner_wallet, ownership_state, mint_status,
+        vault_id, grading_company, grading_id, generic_grade, parallel_label, release_year, nft_standard,
         arc_reveal_tx_hash, slot_commitment, entropy_digest, salt,
         receipt_content_sha256, revealed_at, updated_at
       )
@@ -602,8 +615,9 @@ async function resolveBattleLockedSql(
         $5, $6, $7, $8, 1, $9,
         $10, $11, $12, $13::timestamptz,
         $14, $15, 'OWNED', 'NONE',
-        $16, $17, $18, $19,
-        $20, $21::timestamptz, NOW()
+        $16, 'SealPack Grading (SPG)', $17, $18, $19, 2026, 'ERC-721',
+        $20, $21, $22, $23,
+        $24, $25::timestamptz, NOW()
       )
       `,
       [
@@ -622,6 +636,10 @@ async function resolveBattleLockedSql(
         buybackExpiresAt,
         d.participant.wallet,
         winnerWallet,
+        vaultId,
+        gradingId,
+        genericGrade,
+        parallelLabel,
         d.participant.arc_tx_hash,
         d.commitment,
         d.entropyDigest,
@@ -630,6 +648,8 @@ async function resolveBattleLockedSql(
         now,
       ],
     );
+
+    await enqueueSlabMintJobTx(client, d.pullId);
 
     // Append-only ownership events: REVEALED + (if winner != drawer) BATTLE_WON_TRANSFER
     await client.query(
