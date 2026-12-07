@@ -727,6 +727,9 @@ export async function finalizePayoutConfirmedSql(
   if (!payout) {
     throw new Error(`Payout ${params.payoutId} not found.`);
   }
+  if (payout.status === "FAILED") {
+    throw new Error(`Cannot confirm already FAILED payout ${params.payoutId}.`);
+  }
 
   const itemRes = await client.query<{
     card_instance_id: string;
@@ -1014,15 +1017,22 @@ export async function claimNextOutboxJobSql(
           attempts = attempts + 1,
           updated_at = NOW()
       WHERE job_id = $1
-        AND status = 'PENDING'
+        AND attempts < max_attempts
+        AND (
+          status = 'PENDING'
+          OR (status = 'PROCESSING' AND locked_at <= NOW() - INTERVAL '120 seconds')
+        )
       RETURNING job_id, job_type, idempotency_key, status, payload, attempts, max_attempts, last_error
       `
       : `
       WITH next_job AS (
         SELECT job_id
         FROM sealpack_outbox_jobs
-        WHERE status = 'PENDING'
-          AND next_attempt_at <= NOW()
+        WHERE attempts < max_attempts
+          AND (
+            (status = 'PENDING' AND next_attempt_at <= NOW())
+            OR (status = 'PROCESSING' AND locked_at <= NOW() - INTERVAL '120 seconds')
+          )
         ORDER BY created_at ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
@@ -1059,6 +1069,7 @@ export async function completeOutboxJobSql(client: PoolClient, jobId: string): P
     UPDATE sealpack_outbox_jobs
     SET status = 'COMPLETED',
         locked_by = NULL,
+        locked_at = NULL,
         last_error = NULL,
         updated_at = NOW()
     WHERE job_id = $1
@@ -1074,9 +1085,11 @@ export async function retryOrFailOutboxJobSql(client: PoolClient, jobId: string,
     SET status = CASE WHEN attempts >= max_attempts THEN 'DEAD_LETTER' ELSE 'PENDING' END,
         last_error = $2,
         locked_by = NULL,
+        locked_at = NULL,
         next_attempt_at = NOW() + (LEAST(300, POWER(2, LEAST(attempts, 8))::int) * INTERVAL '1 second'),
         updated_at = NOW()
     WHERE job_id = $1
+      AND status <> 'COMPLETED'
     `,
     [jobId, errorMsg.slice(0, 1000)],
   );
@@ -1095,7 +1108,7 @@ export async function recordWalrusProofAnchoredSql(
 ): Promise<PullRecord[]> {
   const updatedPulls: PullRecord[] = [];
   for (const id of params.cardInstanceIds) {
-    await client.query(
+    const updProof = await client.query<{ proof_id: string }>(
       `
       UPDATE sealpack_card_proofs
       SET proof_status = 'ANCHORED',
@@ -1108,7 +1121,10 @@ export async function recordWalrusProofAnchoredSql(
           collection_name = $9,
           payload = $10::jsonb,
           updated_at = NOW()
-      WHERE card_instance_id = $1 AND proof_kind = $2
+      WHERE card_instance_id = $1
+        AND proof_kind = $2
+        AND (proof_status IN ('STAGED', 'FAILED') OR walrus_blob_id IS NULL)
+      RETURNING proof_id
       `,
       [
         id,
@@ -1124,12 +1140,16 @@ export async function recordWalrusProofAnchoredSql(
       ],
     );
 
+    if ((updProof.rowCount ?? 0) === 0) {
+      continue;
+    }
+
     if (params.proofKind === "REVEAL_RECEIPT") {
       await client.query(
         `
         UPDATE sealpack_card_instances
-        SET walrus_blob_id = $2,
-            walrus_blob_sha256 = $3,
+        SET walrus_blob_id = COALESCE(walrus_blob_id, $2),
+            walrus_blob_sha256 = COALESCE(walrus_blob_sha256, $3),
             updated_at = NOW()
         WHERE card_instance_id = $1
         `,

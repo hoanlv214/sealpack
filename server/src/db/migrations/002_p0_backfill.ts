@@ -322,6 +322,10 @@ export async function applyP0Backfill(
   }
 
   // 2. Insert canonical card instances, payout items, ownership events, proofs, outbox jobs
+  const poolRowsRes = await client.query<{ pool_id: string; merkle_root: string }>(
+    `SELECT pool_id, merkle_root FROM sealpack_pools`,
+  );
+  const poolMerkleMap = new Map<string, string>(poolRowsRes.rows.map((r) => [r.pool_id, r.merkle_root]));
   const revealTxGroups = new Map<string, { wallet: string; revealedAt: string; pulls: BackfillRowMapping[] }>();
 
   for (const row of report.mappings) {
@@ -491,6 +495,7 @@ export async function applyP0Backfill(
         machineId: rec.machineId,
         poolId: rec.poolId,
         batchNumber: rec.batchNumber,
+        poolMerkleRoot: poolMerkleMap.get(rec.poolId) ?? null,
         poolWalrusBlobId: rec.walrusPoolSeal?.blobId || null,
         slotIndex: rec.slotIndex,
         slotCommitment: rec.slotCommitment,
@@ -505,26 +510,34 @@ export async function applyP0Backfill(
         buybackValueUsdc: rec.buybackValueUsdc,
         revealedAt: rec.createdAt,
       };
-      await client.query(
-        `
-        INSERT INTO sealpack_outbox_jobs (
-          job_id, job_type, idempotency_key, status, payload, created_at
-        )
-        VALUES ($1, 'ANCHOR_WALRUS_REVEAL', $2, 'PENDING', $3::jsonb, NOW())
-        ON CONFLICT (idempotency_key) DO NOTHING
-        `,
-        [
-          `job_walrev_${row.pullId}`,
-          `walrus_reveal:${row.pullId}`,
-          JSON.stringify({
-            cardInstanceIds: [row.pullId],
-            collection: rec.walrusPullProof?.collection || CONFIG.morseCollections.packPulls,
-            entryName: rec.walrusPullProof?.entryName || row.pullId,
-            receiptContentSha256: row.receiptContentSha256,
-            receiptPayload: stagedPayload,
-          }),
-        ],
-      );
+      const recomputedSha = sha256Hex(canonicalJson(stagedPayload));
+      if (recomputedSha !== row.receiptContentSha256) {
+        await client.query(
+          `UPDATE sealpack_card_proofs SET proof_status = 'FAILED', updated_at = NOW() WHERE proof_id = $1`,
+          [`proof_rev_${row.pullId}`],
+        );
+      } else {
+        await client.query(
+          `
+          INSERT INTO sealpack_outbox_jobs (
+            job_id, job_type, idempotency_key, status, payload, created_at
+          )
+          VALUES ($1, 'ANCHOR_WALRUS_REVEAL', $2, 'PENDING', $3::jsonb, NOW())
+          ON CONFLICT (idempotency_key) DO NOTHING
+          `,
+          [
+            `job_walrev_${row.pullId}`,
+            `walrus_reveal:${row.pullId}`,
+            JSON.stringify({
+              cardInstanceIds: [row.pullId],
+              collection: rec.walrusPullProof?.collection || CONFIG.morseCollections.packPulls,
+              entryName: rec.walrusPullProof?.entryName || row.pullId,
+              receiptContentSha256: row.receiptContentSha256,
+              receiptPayload: stagedPayload,
+            }),
+          ],
+        );
+      }
     }
 
     if (rec.walrusBuybackProof) {

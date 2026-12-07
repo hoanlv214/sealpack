@@ -83,13 +83,23 @@ export class OutboxWorker {
         const collection = String(job.payload.collection || CONFIG.morseCollections.packPulls);
         const entryName = String(job.payload.entryName || job.jobId);
         const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
-        const receiptContentSha256 = String(
-          job.payload.receiptContentSha256 || sha256Hex(canonicalJson(receiptPayload)),
-        );
+        const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
+        const declaredSha = job.payload.receiptContentSha256 ? String(job.payload.receiptContentSha256) : computedPayloadSha;
+        if (computedPayloadSha !== declaredSha) {
+          throw new Error(
+            `Fail-closed: receiptPayload SHA-256 (${computedPayloadSha}) does not match declared receiptContentSha256 (${declaredSha}).`,
+          );
+        }
+        const receiptContentSha256 = computedPayloadSha;
 
         // External side effect strictly OUTSIDE any database transaction
         const anchor = await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
         const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
+        if (walrusBlobSha256 !== receiptContentSha256) {
+          throw new Error(
+            `Fail-closed: Walrus uploaded SHA-256 (${walrusBlobSha256}) does not match expected receiptContentSha256 (${receiptContentSha256}).`,
+          );
+        }
 
         if (this.repo.recordWalrusProofAnchored && cardInstanceIds.length > 0) {
           const updatedPulls = await this.repo.recordWalrusProofAnchored({
@@ -117,12 +127,22 @@ export class OutboxWorker {
         const collection = String(job.payload.collection || CONFIG.morseCollections.packPulls);
         const entryName = String(job.payload.entryName || battleId || job.jobId);
         const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
-        const receiptContentSha256 = String(
-          job.payload.receiptContentSha256 || sha256Hex(canonicalJson(receiptPayload)),
-        );
+        const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
+        const declaredSha = job.payload.receiptContentSha256 ? String(job.payload.receiptContentSha256) : computedPayloadSha;
+        if (computedPayloadSha !== declaredSha) {
+          throw new Error(
+            `Fail-closed: battle receiptPayload SHA-256 (${computedPayloadSha}) does not match declared (${declaredSha}).`,
+          );
+        }
+        const receiptContentSha256 = computedPayloadSha;
 
         const anchor = await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
         const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
+        if (walrusBlobSha256 !== receiptContentSha256) {
+          throw new Error(
+            `Fail-closed: battle Walrus SHA-256 (${walrusBlobSha256}) mismatch (${receiptContentSha256}).`,
+          );
+        }
 
         if (this.repo.recordWalrusBattleAnchored && battleId) {
           const updatedPulls = await this.repo.recordWalrusBattleAnchored({
