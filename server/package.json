@@ -1,0 +1,31 @@
+{
+  "name": "@sealpack/server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsc && node dist/index.js",
+    "start": "node dist/index.js",
+    "bootstrap:morse": "bun src/scripts/bootstrapMorse.ts",
+    "migrate:pg": "node dist/scripts/migrateJsonToPg.js",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@arcadiasystems/morse-sdk": "0.11.0",
+    "@mysten/seal": "1.5.2",
+    "@mysten/sui": "2.38.0",
+    "@mysten/walrus": "1.2.37",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "pg": "^8.23.1",
+    "viem": "^2.23.13"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,417 @@
+import { useCallback, useEffect, useState } from "react";
+import { Award, BookOpen, Coins, ExternalLink, Flame, Grid, ShieldCheck, Trophy } from "lucide-react";
+import { api, type BinderResponse, type ProgressionResponse, type PullRecord } from "../services/api";
+import { CardSlab } from "./CardArtwork";
+import { CardDetailModal } from "./CardDetailModal";
+import { ProgressionView } from "./ProgressionView";
+import { SetBinderView } from "./SetBinderView";
+import { friendlyError } from "../utils/errors";
+
+interface CollectionViewProps {
+  walletAddress: string;
+  items: PullRecord[];
+  totalOwned: number;
+  totalFmv: number;
+  totalBuyback: number;
+  onBuyback: (pullId: string) => Promise<void>;
+  onOpenProof: (pullId: string) => void;
+  onPortfolioChanged?: () => void;
+}
+
+export function CollectionView({
+  walletAddress,
+  items,
+  totalOwned,
+  totalFmv,
+  totalBuyback,
+  onBuyback,
+  onOpenProof,
+  onPortfolioChanged,
+}: CollectionViewProps) {
+  const [subTab, setSubTab] = useState<"inventory" | "binder" | "missions">("inventory");
+  const [filter, setFilter] = useState<"ALL" | "OWNED" | "BOUGHT_BACK">("ALL");
+  const [setFilterId, setSetFilterId] = useState<"all" | "spark" | "nova" | "sovereign">("all");
+  const [rarityFilter, setRarityFilter] = useState<"all" | PullRecord["card"]["rarity"]>("all");
+  const [sortBy, setSortBy] = useState<"newest" | "fmv-desc" | "fmv-asc">("newest");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [err, setErr] = useState("");
+
+  const [binder, setBinder] = useState<BinderResponse | null>(null);
+  const [progression, setProgression] = useState<ProgressionResponse | null>(null);
+  const [p0Loading, setP0Loading] = useState(false);
+  const [detailCardId, setDetailCardId] = useState<string | null>(null);
+
+  const hasValidWallet = /^0x[0-9a-fA-F]{40}$/.test(walletAddress);
+
+  const loadP0Data = useCallback(async () => {
+    if (!hasValidWallet) return;
+    setP0Loading(true);
+    try {
+      const [binderRes, progRes] = await Promise.all([
+        api.getBinder(walletAddress),
+        api.getProgression(walletAddress),
+      ]);
+      setBinder(binderRes);
+      setProgression(progRes);
+    } catch {
+      // Leave fallback state if wallet not yet initialized
+    } finally {
+      setP0Loading(false);
+    }
+  }, [hasValidWallet, walletAddress]);
+
+  useEffect(() => {
+    void loadP0Data();
+  }, [loadP0Data, items.length, totalOwned]);
+
+  const equippedFrameClass = progression?.equippedFrame?.cssClass || null;
+
+  const SET_TABS = [
+    { id: "all", label: "All Sets" },
+    { id: "spark", label: "Spark · Cyber Relics" },
+    { id: "nova", label: "Nova · Mecha Guardians" },
+    { id: "sovereign", label: "Sovereign · Grails" },
+  ] as const;
+  const RARITY_TABS = ["all", "common", "uncommon", "rare", "epic", "mythic"] as const;
+
+  const visible = items
+    .filter((i) => (filter === "ALL" ? true : i.status === filter))
+    .filter((i) => (setFilterId === "all" ? true : i.machineId === setFilterId))
+    .filter((i) => (rarityFilter === "all" ? true : i.card.rarity === rarityFilter))
+    .sort((a, b) =>
+      sortBy === "fmv-desc"
+        ? b.card.fmvUsdc - a.card.fmvUsdc
+        : sortBy === "fmv-asc"
+          ? a.card.fmvUsdc - b.card.fmvUsdc
+          : Date.parse(b.createdAt) - Date.parse(a.createdAt),
+    );
+  const countBySet = (id: string) => items.filter((i) => id === "all" || i.machineId === id).length;
+
+  const triggerBuyback = async (pullId: string) => {
+    setBusyId(pullId);
+    setErr("");
+    try {
+      await onBuyback(pullId);
+      await loadP0Data();
+    } catch (e) {
+      setErr(friendlyError(e, "Buyback failed"));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClaimMission = async (missionId: string) => {
+    if (!hasValidWallet) return;
+    const res = await api.claimMission(missionId, walletAddress);
+    setProgression(res.progression);
+    onPortfolioChanged?.();
+  };
+
+  const handleEquipCosmetic = async (cosmeticId: string) => {
+    if (!hasValidWallet) return;
+    const res = await api.equipCosmetic(cosmeticId, walletAddress);
+    setProgression(res);
+  };
+
+  return (
+    <div style={{ display: "grid", gap: 18 }}>
+      {/* Header Summary */}
+      <div className="panel" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 14 }}>
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <h2 style={{ margin: 0, fontSize: 19, fontWeight: 800 }}>My Collector Vault</h2>
+            {progression && (
+              <>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 10.5,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background: "rgba(199, 242, 132, 0.14)",
+                    border: "1px solid rgba(199, 242, 132, 0.35)",
+                    color: "var(--primary)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  <Flame size={11} /> LVL {progression.xp.level} ({progression.xp.totalXp} XP)
+                </span>
+                {progression.equippedBadge && (
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 10.5,
+                      padding: "2px 8px",
+                      borderRadius: 999,
+                      background: "rgba(56, 189, 248, 0.14)",
+                      border: "1px solid rgba(56, 189, 248, 0.35)",
+                      color: "#38bdf8",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <Award size={11} /> {progression.equippedBadge.name}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+          <div className="mono" style={{ fontSize: 12, color: "var(--t3)", marginTop: 4 }}>
+            Wallet: {walletAddress}
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 18, flexWrap: "wrap" }}>
+          <div>
+            <div style={{ fontSize: 11, color: "var(--t3)" }}>Held Slabs</div>
+            <strong className="mono" style={{ fontSize: 17 }}>{totalOwned}</strong>
+          </div>
+          <div>
+            <div style={{ fontSize: 11, color: "var(--t3)" }}>Collection Score v1</div>
+            <strong className="mono" style={{ fontSize: 17, color: "var(--primary)" }} data-testid="header-collection-score">
+              {progression?.score.totalScore ?? binder?.score.totalScore ?? 0} pts
+            </strong>
+          </div>
+          <div>
+            <div style={{ fontSize: 11, color: "var(--t3)" }}>Portfolio FMV</div>
+            <strong className="mono" style={{ fontSize: 17, color: "var(--accent-2)" }}>${totalFmv.toFixed(4)}</strong>
+          </div>
+          <div>
+            <div style={{ fontSize: 11, color: "var(--t3)" }}>Instant Buyback Liquid</div>
+            <strong className="mono" style={{ fontSize: 17, color: "var(--gold)" }}>${totalBuyback.toFixed(4)}</strong>
+          </div>
+        </div>
+      </div>
+
+      {/* P0 Sub-Navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Collector Vault sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "inventory"}
+          data-testid="collection-subtab-inventory"
+          className={`nav-tab ${subTab === "inventory" ? "is-active" : ""}`}
+          onClick={() => setSubTab("inventory")}
+        >
+          <Grid size={14} />
+          <span>Inventory ({items.length})</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "binder"}
+          data-testid="collection-subtab-binder"
+          className={`nav-tab ${subTab === "binder" ? "is-active" : ""}`}
+          onClick={() => setSubTab("binder")}
+        >
+          <BookOpen size={14} />
+          <span>Set Binder</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === "missions"}
+          data-testid="collection-subtab-missions"
+          className={`nav-tab ${subTab === "missions" ? "is-active" : ""}`}
+          onClick={() => setSubTab("missions")}
+        >
+          <Trophy size={14} />
+          <span>
+            Missions &amp; Rewards
+            {progression && progression.missions.some((m) => m.claimable)
+              ? ` (${progression.missions.filter((m) => m.claimable).length} Ready)`
+              : ""}
+          </span>
+        </button>
+      </div>
+
+      {subTab === "inventory" && (
+        <>
+          <div className="collection-filter-bar" data-testid="collection-filter-bar">
+            {/* Set / collection nav */}
+            <div className="flex items-center gap-1 overflow-x-auto pb-1" role="tablist" aria-label="Collection sets">
+              {SET_TABS.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={setFilterId === t.id}
+                  data-testid={`collection-set-${t.id}`}
+                  onClick={() => setSetFilterId(t.id)}
+                  className={`nav-tab whitespace-nowrap ${setFilterId === t.id ? "is-active" : ""}`}
+                >
+                  <span>{t.label}</span>
+                  <span className="mono text-[10.5px] opacity-70">{countBySet(t.id)}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {/* Rarity chips */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {RARITY_TABS.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    data-testid={`collection-rarity-${r}`}
+                    onClick={() => setRarityFilter(r)}
+                    className={`btn btn-sm capitalize ${rarityFilter === r ? "btn-primary" : ""}`}
+                  >
+                    {r === "all" ? "All Rarities" : r}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Status */}
+                {(["ALL", "OWNED", "BOUGHT_BACK"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    className={`btn btn-sm ${filter === tab ? "btn-primary" : ""}`}
+                    onClick={() => setFilter(tab)}
+                  >
+                    {tab === "ALL" ? `All (${items.length})` : tab === "OWNED" ? `Held (${totalOwned})` : "Sold Back"}
+                  </button>
+                ))}
+                {/* Sort */}
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                  data-testid="collection-sort"
+                  aria-label="Sort collection"
+                  className="btn btn-sm"
+                  style={{ appearance: "auto" }}
+                >
+                  <option value="newest">Newest</option>
+                  <option value="fmv-desc">FMV: High to Low</option>
+                  <option value="fmv-asc">FMV: Low to High</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {err ? <div style={{ color: "#fda4af", fontSize: 13 }}>{err}</div> : null}
+
+          {visible.length === 0 ? (
+            <div className="panel" style={{ textAlign: "center", color: "var(--t2)", padding: 40 }}>
+              No slabs here yet. Open a Spark, Nova, or Sovereign pack to start your collection!
+            </div>
+          ) : (
+            <div className="collection-grid">
+              {visible.map((pull) => (
+                <div
+                  key={pull.pullId}
+                  data-testid={`inventory-card-${pull.pullId}`}
+                  className="panel"
+                  style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div
+                    className="max-w-[200px] w-full mx-auto"
+                    style={{ cursor: "pointer" }}
+                    onClick={() => setDetailCardId(pull.pullId)}
+                    title="Inspect Card Provenance & Timeline"
+                  >
+                    <CardSlab
+                      card={pull.card}
+                      slotIndex={pull.slotIndex}
+                      compact
+                      interactive={pull.status === "OWNED"}
+                      cosmeticFrame={pull.status === "OWNED" ? equippedFrameClass : null}
+                      silhouette={pull.status !== "OWNED"}
+                    />
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }} className="mono">
+                    <span style={{ color: pull.status === "OWNED" ? "#34d399" : "var(--t3)" }}>
+                      {pull.status === "OWNED" ? "HELD IN VAULT" : "BOUGHT BACK"}
+                    </span>
+                    <span>Buyback ${pull.buybackValueUsdc.toFixed(4)}</span>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8 }}>
+                    {pull.status === "OWNED" ? (
+                      <button
+                        type="button"
+                        className="btn btn-gold btn-sm"
+                        style={{ flex: 1 }}
+                        disabled={busyId === pull.pullId}
+                        onClick={() => triggerBuyback(pull.pullId)}
+                      >
+                        <Coins size={13} />
+                        <span>{busyId === pull.pullId ? "Paying..." : "Instant Sell"}</span>
+                      </button>
+                    ) : pull.arcBuyback ? (
+                      <a
+                        href={pull.arcBuyback.explorerUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-sm"
+                        style={{ flex: 1, textDecoration: "none" }}
+                      >
+                        Arc Payout <ExternalLink size={12} />
+                      </a>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setDetailCardId(pull.pullId)}
+                      title="Card Detail, Provenance & Walrus Verify"
+                    >
+                      <ShieldCheck size={13} style={{ color: "var(--accent-2)" }} />
+                      <span>Detail</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onOpenProof(pull.pullId)}
+                      title="Open Legacy Proof Modal"
+                    >
+                      <span>Proof</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {subTab === "binder" && (
+        <SetBinderView
+          binder={binder}
+          loading={p0Loading}
+          equippedFrameClass={equippedFrameClass}
+          onSelectCardInstance={(id) => setDetailCardId(id)}
+        />
+      )}
+
+      {subTab === "missions" && (
+        <ProgressionView
+          progression={progression}
+          loading={p0Loading}
+          onClaimMission={handleClaimMission}
+          onEquipCosmetic={handleEquipCosmetic}
+        />
+      )}
+
+      {detailCardId && (
+        <CardDetailModal
+          cardInstanceId={detailCardId}
+          viewerWallet={hasValidWallet ? walletAddress : undefined}
+          equippedFrameClass={equippedFrameClass}
+          onClose={() => setDetailCardId(null)}
+          onBuyback={triggerBuyback}
+          onUpdated={() => {
+            void loadP0Data();
+            onPortfolioChanged?.();
+          }}
+        />
+      )}
+    </div>
+  );
+}

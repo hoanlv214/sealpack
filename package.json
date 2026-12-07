@@ -1,0 +1,23 @@
+{
+  "name": "sealpack",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Provably fair sealed gacha packs & crowd-funded grail vault on Arc Testnet + Walrus (Morse)",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev:server": "bun --filter @sealpack/server dev",
+    "dev:web": "bun --filter @sealpack/web dev",
+    "bootstrap:morse": "bun --filter @sealpack/server bootstrap:morse",
+    "migrate:pg": "bun --filter @sealpack/server build && bun --filter @sealpack/server migrate:pg",
+    "test": "bun test server/tests/sealpack.test.ts",
+    "typecheck": "bun --filter @sealpack/server typecheck && bun --filter @sealpack/web typecheck",
+    "build": "bun --filter @sealpack/server build && bun --filter @sealpack/web build"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.17",
+    "@neon/env": "^2.1.20"
+  }
+}

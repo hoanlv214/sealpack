@@ -1,0 +1,1101 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
+import { Pool, type PoolClient } from "pg";
+import type { MachineId } from "../catalog/cards.js";
+import type { MachinePool, WalrusSealAnchor } from "../services/poolEngine.js";
+import type { GrailVaultState, PersistedState, PullRecord } from "../services/store.js";
+import { ensureSchemaAndSeedFast } from "./migrations/index.js";
+import { JsonP0StoreHelper } from "./p0JsonRepo.js";
+import {
+  claimMissionAtomicSql,
+  claimNextOutboxJobSql,
+  completeOutboxJobSql,
+  dualWriteRevealedPullsTx,
+  equipCosmeticSql,
+  finalizePayoutConfirmedSql,
+  finalizePayoutFailedSql,
+  getBinderDataSql,
+  getCardDetailSql,
+  getPayoutSummarySql,
+  getProgressionDataSql,
+  markPayoutBroadcastSql,
+  markPayoutUnknownSql,
+  recordPayoutSignedSql,
+  recordVerificationResultSql,
+  recordWalrusProofAnchoredSql,
+  reserveBuybackBatchSql,
+  retryOrFailOutboxJobSql,
+} from "./p0SqlRepo.js";
+import type {
+  BattleDetailDTO,
+  BattleMode,
+  BattleWinRule,
+  BinderResponseDTO,
+  CardInstanceDetailDTO,
+  LeaderboardResponseDTO,
+  LeaderboardSortBy,
+  OutboxJobRecord,
+  PayoutRecordSummary,
+  ProgressionResponseDTO,
+  ReservedBuybackBatch,
+  StagedBuybackAnchorPayload,
+} from "./p0Types.js";
+import {
+  createBattleSql,
+  fillBotsAndResolveSql,
+  getBattleDetailSql,
+  getLeaderboardSql,
+  joinBattleSql,
+  listBattlesSql,
+  recordWalrusBattleAnchoredSql,
+} from "./p1SqlRepo.js";
+import type { ArcPaymentProof } from "../services/arcUsdc.js";
+
+export interface StorageHealth {
+  backend: "postgres" | "json_file";
+  connected: boolean;
+  target: string;
+  branch?: string | null;
+}
+
+export interface TableCounts {
+  pools: number;
+  pulls: number;
+  usedTxHashes: number;
+  vaults: number;
+}
+
+export interface RevealOutboxInput {
+  jobId: string;
+  idempotencyKey: string;
+  collection: string;
+  entryName: string;
+  receiptContentSha256: string;
+  receiptPayload: Record<string, unknown>;
+}
+
+export interface IStateRepository {
+  readonly kind: "postgres" | "json_file";
+  init(): Promise<void>;
+  loadState(): Promise<PersistedState | null>;
+  saveFullState(state: PersistedState): Promise<void>;
+  savePool(pool: MachinePool, stateSnapshot?: PersistedState): Promise<void>;
+  saveRipResult(params: {
+    pool: MachinePool;
+    pulls: PullRecord[];
+    txHash: string;
+    consumedFor: string;
+    stateSnapshot?: PersistedState;
+    revealOutbox?: RevealOutboxInput;
+  }): Promise<void>;
+  updatePulls(pulls: PullRecord[], stateSnapshot?: PersistedState): Promise<void>;
+  saveVaultContribution(params: {
+    vault: GrailVaultState;
+    txHash: string;
+    consumedFor: string;
+    prizePull?: PullRecord;
+    stateSnapshot?: PersistedState;
+  }): Promise<void>;
+  rotateVault(params: {
+    archivedVault: GrailVaultState;
+    nextActiveVault: GrailVaultState;
+    stateSnapshot?: PersistedState;
+  }): Promise<void>;
+  getHealth(): Promise<StorageHealth>;
+  close(): Promise<void>;
+
+  // P0 Hardened Settlement, Outbox, Binder, Card Detail & Progression (optional on test mocks)
+  reserveBuybackBatch?(params: {
+    pullIds: string[];
+    playerWallet: string;
+    idempotencyKey: string;
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+    stateSnapshot?: PersistedState;
+  }): Promise<ReservedBuybackBatch>;
+  recordPayoutSigned?(params: {
+    payoutId: string;
+    txHash: string;
+    txFingerprint: string;
+    rawSignedTx: string;
+    explorerUrl: string;
+  }): Promise<void>;
+  markPayoutBroadcast?(payoutId: string, txHash?: string): Promise<void>;
+  markPayoutUnknown?(payoutId: string, reason: string): Promise<void>;
+  finalizePayoutConfirmed?(params: {
+    payoutId: string;
+    txHash: string;
+    blockNumber: number;
+    explorerUrl: string;
+    boughtBackAt: string;
+    stateSnapshot?: PersistedState;
+    buildBuybackPayload: (ctx: {
+      payoutId: string;
+      recipientWallet: string;
+      totalAmountUsdc: number;
+      txHash: string;
+      blockNumber: number;
+      boughtBackAt: string;
+      pulls: PullRecord[];
+    }) => StagedBuybackAnchorPayload;
+  }): Promise<{ updatedPulls: PullRecord[]; stagedAnchor: StagedBuybackAnchorPayload }>;
+  finalizePayoutFailed?(params: { payoutId: string; reason: string }): Promise<{ restoredCardInstanceIds: string[] }>;
+  getPayoutById?(payoutId: string): Promise<PayoutRecordSummary | null>;
+  claimNextOutboxJob?(workerId: string, specificJobId?: string): Promise<OutboxJobRecord | null>;
+  completeOutboxJob?(jobId: string): Promise<void>;
+  retryOrFailOutboxJob?(jobId: string, errorMsg: string): Promise<void>;
+  recordWalrusProofAnchored?(params: {
+    cardInstanceIds: string[];
+    proofKind: "REVEAL_RECEIPT" | "BUYBACK_RECEIPT";
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+    stateSnapshot?: PersistedState;
+  }): Promise<PullRecord[]>;
+  recordVerificationResult?(params: {
+    cardInstanceId: string;
+    verified: boolean;
+    actualWalrusSha256: string | null;
+    viewerWallet?: string;
+    stateSnapshot?: PersistedState;
+  }): Promise<{ progressionUpdated: boolean }>;
+  getBinderData?(wallet: string, stateSnapshot?: PersistedState): Promise<BinderResponseDTO>;
+  getCardDetail?(cardInstanceId: string, stateSnapshot?: PersistedState): Promise<CardInstanceDetailDTO | null>;
+  getProgressionData?(wallet: string, stateSnapshot?: PersistedState): Promise<ProgressionResponseDTO>;
+  claimMission?(params: {
+    wallet: string;
+    missionId: string;
+    stateSnapshot?: PersistedState;
+  }): Promise<{
+    missionId: string;
+    periodKey: string;
+    xpAwarded: number;
+    cosmeticUnlocked: string | null;
+    progression: ProgressionResponseDTO;
+  }>;
+  equipCosmetic?(params: {
+    wallet: string;
+    cosmeticId: string;
+    stateSnapshot?: PersistedState;
+  }): Promise<ProgressionResponseDTO>;
+
+  // P1 Pack Battles & Collector Leaderboard (optional on test mocks)
+  createBattle?(params: {
+    battleId: string;
+    machineId: MachineId;
+    mode: BattleMode;
+    winRule: BattleWinRule;
+    packsPerPlayer: number;
+    entryCostUsdc: number;
+    creatorWallet: string;
+    payment: ArcPaymentProof;
+    fillWithBot: boolean;
+    activePool: MachinePool;
+  }): Promise<{
+    settled: boolean;
+    updatedPool: MachinePool | null;
+    createdPulls: PullRecord[];
+    battleOutboxJobId: string | null;
+  }>;
+  joinBattle?(params: {
+    battleId: string;
+    playerWallet: string;
+    payment: ArcPaymentProof;
+    activePool: MachinePool;
+  }): Promise<{
+    settled: boolean;
+    updatedPool: MachinePool | null;
+    createdPulls: PullRecord[];
+    battleOutboxJobId: string | null;
+  }>;
+  fillBattleBots?(params: {
+    battleId: string;
+    activePool: MachinePool;
+  }): Promise<{
+    updatedPool: MachinePool;
+    createdPulls: PullRecord[];
+    battleOutboxJobId: string;
+  }>;
+  recordWalrusBattleAnchored?(params: {
+    battleId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<PullRecord[]>;
+  listBattles?(limit?: number): Promise<BattleDetailDTO[]>;
+  getBattleDetail?(battleId: string): Promise<BattleDetailDTO | null>;
+  getLeaderboard?(params: {
+    sortBy?: LeaderboardSortBy;
+    limit?: number;
+    viewerWallet?: string;
+  }): Promise<LeaderboardResponseDTO>;
+}
+
+export function extractMaskedDbHost(connectionString: string): string | null {
+  try {
+    const parsed = new URL(connectionString.trim());
+    return parsed.hostname || null;
+  } catch {
+    return null;
+  }
+}
+
+export class JsonFileRepository implements IStateRepository {
+  readonly kind = "json_file" as const;
+  private readonly filePath: string;
+  private readonly p0 = new JsonP0StoreHelper();
+  private lastState: PersistedState | null = null;
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
+
+  async init(): Promise<void> {
+    const dir = dirname(this.filePath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+  }
+
+  async loadState(): Promise<PersistedState | null> {
+    if (!existsSync(this.filePath)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as PersistedState;
+      if (parsed && parsed.pools && parsed.pools.spark && parsed.pools.nova && parsed.pools.sovereign) {
+        this.lastState = parsed;
+        return parsed;
+      }
+      return null;
+    } catch (err) {
+      console.warn("[JsonFileRepository] Corrupt state file, ignoring:", err);
+      return null;
+    }
+  }
+
+  private writeSnapshot(state?: PersistedState) {
+    if (!state) return;
+    this.lastState = state;
+    const dir = dirname(this.filePath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+    const tmp = `${this.filePath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+    renameSync(tmp, this.filePath);
+  }
+
+  async saveFullState(state: PersistedState): Promise<void> {
+    this.writeSnapshot(state);
+  }
+
+  async savePool(_pool: MachinePool, stateSnapshot?: PersistedState): Promise<void> {
+    this.writeSnapshot(stateSnapshot);
+  }
+
+  async saveRipResult(params: {
+    pool: MachinePool;
+    pulls: PullRecord[];
+    txHash: string;
+    consumedFor: string;
+    stateSnapshot?: PersistedState;
+    revealOutbox?: RevealOutboxInput;
+  }): Promise<void> {
+    this.writeSnapshot(params.stateSnapshot);
+    this.p0.recordPullsRevealed(params.pulls, "PACK_PULL", params.pulls.length > 1);
+    if (params.revealOutbox) {
+      this.p0.enqueueJob({
+        jobId: params.revealOutbox.jobId,
+        jobType: "ANCHOR_WALRUS_REVEAL",
+        idempotencyKey: params.revealOutbox.idempotencyKey,
+        status: "PENDING",
+        payload: {
+          cardInstanceIds: params.pulls.map((p) => p.pullId),
+          collection: params.revealOutbox.collection,
+          entryName: params.revealOutbox.entryName,
+          receiptContentSha256: params.revealOutbox.receiptContentSha256,
+          receiptPayload: params.revealOutbox.receiptPayload,
+        },
+        attempts: 0,
+        maxAttempts: 12,
+        lastError: null,
+      });
+    }
+  }
+
+  async updatePulls(_pulls: PullRecord[], stateSnapshot?: PersistedState): Promise<void> {
+    this.writeSnapshot(stateSnapshot);
+  }
+
+  async saveVaultContribution(params: {
+    vault: GrailVaultState;
+    txHash: string;
+    consumedFor: string;
+    prizePull?: PullRecord;
+    stateSnapshot?: PersistedState;
+  }): Promise<void> {
+    this.writeSnapshot(params.stateSnapshot);
+    if (params.prizePull) {
+      this.p0.recordPullsRevealed([params.prizePull], "VAULT_GRAIL", false);
+    }
+  }
+
+  async rotateVault(params: {
+    archivedVault: GrailVaultState;
+    nextActiveVault: GrailVaultState;
+    stateSnapshot?: PersistedState;
+  }): Promise<void> {
+    this.writeSnapshot(params.stateSnapshot);
+  }
+
+  async getHealth(): Promise<StorageHealth> {
+    return {
+      backend: "json_file",
+      connected: true,
+      target: basename(this.filePath),
+      branch: null,
+    };
+  }
+
+  async reserveBuybackBatch(params: {
+    pullIds: string[];
+    playerWallet: string;
+    idempotencyKey: string;
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+    stateSnapshot?: PersistedState;
+  }): Promise<ReservedBuybackBatch> {
+    if (params.stateSnapshot) this.lastState = params.stateSnapshot;
+    return this.p0.reserveBuybackBatch(this.lastState, params);
+  }
+
+  async recordPayoutSigned(params: {
+    payoutId: string;
+    txHash: string;
+    txFingerprint: string;
+    rawSignedTx: string;
+    explorerUrl: string;
+  }): Promise<void> {
+    this.p0.recordPayoutSigned(params);
+  }
+
+  async markPayoutBroadcast(payoutId: string, txHash?: string): Promise<void> {
+    this.p0.markPayoutBroadcast(payoutId, txHash);
+  }
+
+  async markPayoutUnknown(payoutId: string, reason: string): Promise<void> {
+    this.p0.markPayoutUnknown(payoutId, reason);
+  }
+
+  async finalizePayoutConfirmed(params: {
+    payoutId: string;
+    txHash: string;
+    blockNumber: number;
+    explorerUrl: string;
+    boughtBackAt: string;
+    stateSnapshot?: PersistedState;
+    buildBuybackPayload: (ctx: {
+      payoutId: string;
+      recipientWallet: string;
+      totalAmountUsdc: number;
+      txHash: string;
+      blockNumber: number;
+      boughtBackAt: string;
+      pulls: PullRecord[];
+    }) => StagedBuybackAnchorPayload;
+  }): Promise<{ updatedPulls: PullRecord[]; stagedAnchor: StagedBuybackAnchorPayload }> {
+    const res = this.p0.finalizePayoutConfirmed(params.stateSnapshot || this.lastState, params);
+    this.writeSnapshot(params.stateSnapshot || this.lastState || undefined);
+    return res;
+  }
+
+  async finalizePayoutFailed(params: { payoutId: string; reason: string }) {
+    return this.p0.finalizePayoutFailed(params);
+  }
+
+  async getPayoutById(payoutId: string) {
+    return this.p0.getPayoutById(payoutId);
+  }
+
+  async claimNextOutboxJob(workerId: string, specificJobId?: string) {
+    return this.p0.claimNextJob(workerId, specificJobId);
+  }
+
+  async completeOutboxJob(jobId: string) {
+    this.p0.completeJob(jobId);
+  }
+
+  async retryOrFailOutboxJob(jobId: string, errorMsg: string) {
+    this.p0.retryOrFailJob(jobId, errorMsg);
+  }
+
+  async recordWalrusProofAnchored(params: {
+    cardInstanceIds: string[];
+    proofKind: "REVEAL_RECEIPT" | "BUYBACK_RECEIPT";
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+    stateSnapshot?: PersistedState;
+  }) {
+    const updated = this.p0.recordWalrusAnchored(params.stateSnapshot || this.lastState, params);
+    this.writeSnapshot(params.stateSnapshot || this.lastState || undefined);
+    return updated;
+  }
+
+  async recordVerificationResult(params: {
+    cardInstanceId: string;
+    verified: boolean;
+    actualWalrusSha256: string | null;
+    viewerWallet?: string;
+    stateSnapshot?: PersistedState;
+  }) {
+    return this.p0.recordVerificationResult(params.stateSnapshot || this.lastState, params);
+  }
+
+  async getBinderData(wallet: string, stateSnapshot?: PersistedState) {
+    return this.p0.getBinderData(stateSnapshot || this.lastState, wallet);
+  }
+
+  async getCardDetail(cardInstanceId: string, stateSnapshot?: PersistedState) {
+    return this.p0.getCardDetail(stateSnapshot || this.lastState, cardInstanceId);
+  }
+
+  async getProgressionData(wallet: string, stateSnapshot?: PersistedState) {
+    return this.p0.getProgressionData(stateSnapshot || this.lastState, wallet);
+  }
+
+  async claimMission(params: { wallet: string; missionId: string; stateSnapshot?: PersistedState }) {
+    return this.p0.claimMission(params.stateSnapshot || this.lastState, params.wallet, params.missionId);
+  }
+
+  async equipCosmetic(params: { wallet: string; cosmeticId: string; stateSnapshot?: PersistedState }) {
+    return this.p0.equipCosmetic(params.stateSnapshot || this.lastState, params.wallet, params.cosmeticId);
+  }
+
+  async close(): Promise<void> {
+    // No persistent connection to close
+  }
+}
+
+export class PostgresRepository implements IStateRepository {
+  readonly kind = "postgres" as const;
+  private readonly pool: Pool;
+  private readonly hostLabel: string;
+  private initialized = false;
+
+  constructor(connectionString: string) {
+    const cleanUrl = connectionString.trim();
+    const needsSsl =
+      cleanUrl.includes("neon.tech") ||
+      cleanUrl.includes("sslmode=require") ||
+      cleanUrl.includes("supabase");
+
+    this.hostLabel = extractMaskedDbHost(cleanUrl) || "postgres";
+    this.pool = new Pool({
+      connectionString: cleanUrl,
+      max: 10,
+      idleTimeoutMillis: 20_000,
+      connectionTimeoutMillis: 10_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
+      query_timeout: 20_000,
+      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+    });
+
+    this.pool.on("error", (err) => {
+      console.warn("[PostgresRepository] Pool background client error:", err.message);
+    });
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    await ensureSchemaAndSeedFast(this.pool);
+    this.initialized = true;
+  }
+
+  private withTxBound = <T>(fn: (client: PoolClient) => Promise<T>): Promise<T> => this.withTx(fn);
+
+  private async withTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async upsertPool(client: PoolClient, pool: MachinePool): Promise<void> {
+    await client.query(
+      `
+      INSERT INTO sealpack_pools (
+        machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at, updated_at
+      )
+      VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::timestamptz, NOW())
+      ON CONFLICT (machine_id) DO UPDATE SET
+        pool_id = EXCLUDED.pool_id,
+        batch_number = EXCLUDED.batch_number,
+        merkle_root = EXCLUDED.merkle_root,
+        walrus_seal = EXCLUDED.walrus_seal,
+        slots = EXCLUDED.slots,
+        created_at = EXCLUDED.created_at,
+        updated_at = NOW()
+      `,
+      [
+        pool.machineId,
+        pool.poolId,
+        pool.batchNumber,
+        pool.merkleRoot,
+        pool.walrusSeal ? JSON.stringify(pool.walrusSeal) : null,
+        JSON.stringify(pool.slots),
+        pool.createdAt,
+      ],
+    );
+  }
+
+  private async upsertPull(client: PoolClient, pull: PullRecord): Promise<void> {
+    await client.query(
+      `
+      INSERT INTO sealpack_pulls (
+        pull_id, machine_id, pool_id, batch_number, slot_index,
+        card_id, card_rarity, card_fmv_usdc,
+        owner_wallet, payer_wallet, status, buyback_value_usdc,
+        arc_tx_hash, record, created_at, bought_back_at
+      )
+      VALUES (
+        $1, $2, $3, $4, $5,
+        $6, $7, $8,
+        $9, $10, $11, $12,
+        $13, $14::jsonb, $15::timestamptz, $16::timestamptz
+      )
+      ON CONFLICT (pull_id) DO UPDATE SET
+        owner_wallet = EXCLUDED.owner_wallet,
+        status = EXCLUDED.status,
+        buyback_value_usdc = EXCLUDED.buyback_value_usdc,
+        record = EXCLUDED.record,
+        bought_back_at = EXCLUDED.bought_back_at
+      `,
+      [
+        pull.pullId,
+        pull.machineId,
+        pull.poolId,
+        pull.batchNumber,
+        pull.slotIndex,
+        pull.card.id,
+        pull.card.rarity,
+        pull.card.fmvUsdc,
+        pull.ownerWallet.toLowerCase(),
+        pull.payerWallet.toLowerCase(),
+        pull.status,
+        pull.buybackValueUsdc,
+        pull.arcPayment.txHash.toLowerCase(),
+        JSON.stringify(pull),
+        pull.createdAt,
+        pull.boughtBackAt || null,
+      ],
+    );
+  }
+
+  private async insertUsedTxHash(client: PoolClient, txHash: string, consumedFor: string, throwOnReplay: boolean): Promise<void> {
+    const cleanTx = txHash.trim().toLowerCase();
+    try {
+      await client.query(
+        `INSERT INTO sealpack_used_tx_hashes (tx_hash, consumed_for) VALUES ($1, $2)` +
+          (throwOnReplay ? "" : " ON CONFLICT (tx_hash) DO UPDATE SET consumed_for = EXCLUDED.consumed_for"),
+        [cleanTx, consumedFor],
+      );
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code;
+      if (throwOnReplay && code === "23505") {
+        throw new Error(`Replay rejected: Arc transaction ${cleanTx} already consumed.`);
+      }
+      throw err;
+    }
+  }
+
+  private async upsertVault(client: PoolClient, vault: GrailVaultState, isActive: boolean): Promise<void> {
+    if (isActive) {
+      await client.query(
+        `UPDATE sealpack_vaults SET is_active = FALSE WHERE is_active = TRUE AND vault_id <> $1`,
+        [vault.vaultId],
+      );
+    }
+    await client.query(
+      `
+      INSERT INTO sealpack_vaults (
+        vault_id, is_active, status, target_usdc, funded_usdc, record, created_at, revealed_at
+      )
+      VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::timestamptz, $8::timestamptz)
+      ON CONFLICT (vault_id) DO UPDATE SET
+        is_active = EXCLUDED.is_active,
+        status = EXCLUDED.status,
+        target_usdc = EXCLUDED.target_usdc,
+        funded_usdc = EXCLUDED.funded_usdc,
+        record = EXCLUDED.record,
+        revealed_at = EXCLUDED.revealed_at
+      `,
+      [
+        vault.vaultId,
+        isActive,
+        vault.status,
+        vault.targetUsdc,
+        vault.fundedUsdc,
+        JSON.stringify(vault),
+        vault.createdAt,
+        vault.revealedAt || null,
+      ],
+    );
+  }
+
+  async loadState(): Promise<PersistedState | null> {
+    await this.init();
+    const [poolsRes, pullsRes, txRes, vaultsRes] = await Promise.all([
+      this.pool.query<{
+        machine_id: MachineId;
+        pool_id: string;
+        batch_number: number;
+        merkle_root: string;
+        walrus_seal: MachinePool["walrusSeal"];
+        slots: MachinePool["slots"];
+        created_at: Date | string;
+      }>(`SELECT machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at FROM sealpack_pools`),
+      this.pool.query<{ record: PullRecord }>(`SELECT record FROM sealpack_pulls ORDER BY created_at DESC`),
+      this.pool.query<{ tx_hash: string; consumed_for: string }>(
+        `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes`,
+      ),
+      this.pool.query<{ is_active: boolean; record: GrailVaultState }>(
+        `SELECT is_active, record FROM sealpack_vaults ORDER BY created_at DESC`,
+      ),
+    ]);
+
+    const pools: Partial<Record<MachineId, MachinePool>> = {};
+    const batchCounters: Record<MachineId, number> = { spark: 1, nova: 1, sovereign: 1 };
+
+    for (const row of poolsRes.rows) {
+      pools[row.machine_id] = {
+        poolId: row.pool_id,
+        machineId: row.machine_id,
+        batchNumber: row.batch_number,
+        merkleRoot: row.merkle_root,
+        walrusSeal: row.walrus_seal || undefined,
+        slots: row.slots,
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+      };
+      batchCounters[row.machine_id] = row.batch_number;
+    }
+
+    if (!pools.spark || !pools.nova || !pools.sovereign) {
+      return null;
+    }
+
+    let activeVault: GrailVaultState | null = null;
+    const archivedVaults: GrailVaultState[] = [];
+    for (const row of vaultsRes.rows) {
+      if (row.is_active && !activeVault) {
+        activeVault = row.record;
+      } else {
+        archivedVaults.push(row.record);
+      }
+    }
+
+    if (!activeVault) {
+      return null;
+    }
+
+    const usedTxHashes: Record<string, string> = {};
+    for (const row of txRes.rows) {
+      usedTxHashes[row.tx_hash] = row.consumed_for;
+    }
+
+    const pulls = pullsRes.rows.map((r) => r.record);
+    // Defensively reconcile any already-committed pull slots against the active pool snapshot
+    for (const pull of pulls) {
+      const pool = pools[pull.machineId];
+      if (pool && pool.poolId === pull.poolId) {
+        const slot = pool.slots[pull.slotIndex];
+        if (slot && !slot.opened) {
+          slot.opened = true;
+          slot.openedAt = pull.createdAt;
+          slot.pullId = pull.pullId;
+        }
+      }
+    }
+
+    return {
+      version: 1,
+      pools: {
+        spark: pools.spark,
+        nova: pools.nova,
+        sovereign: pools.sovereign,
+      },
+      batchCounters,
+      usedTxHashes,
+      pulls,
+      activeVault,
+      archivedVaults,
+    };
+  }
+
+  async saveFullState(state: PersistedState): Promise<void> {
+    await this.importFullState(state);
+  }
+
+  async importFullState(state: PersistedState): Promise<TableCounts> {
+    await this.init();
+    await this.withTx(async (client) => {
+      for (const machineId of ["spark", "nova", "sovereign"] as const) {
+        const pool = state.pools[machineId];
+        if (pool) {
+          await this.upsertPool(client, pool);
+        }
+      }
+
+      for (const [txHash, consumedFor] of Object.entries(state.usedTxHashes || {})) {
+        await this.insertUsedTxHash(client, txHash, consumedFor, false);
+      }
+
+      for (const pull of state.pulls || []) {
+        await this.upsertPull(client, pull);
+      }
+
+      for (const archived of state.archivedVaults || []) {
+        await this.upsertVault(client, archived, false);
+      }
+
+      if (state.activeVault) {
+        await this.upsertVault(client, state.activeVault, true);
+      }
+    });
+
+    return this.getCounts();
+  }
+
+  async getCounts(): Promise<TableCounts> {
+    await this.init();
+    const res = await this.pool.query<{
+      pools: number;
+      pulls: number;
+      used_tx_hashes: number;
+      vaults: number;
+    }>(`
+      SELECT
+        (SELECT COUNT(*)::int FROM sealpack_pools) AS pools,
+        (SELECT COUNT(*)::int FROM sealpack_pulls) AS pulls,
+        (SELECT COUNT(*)::int FROM sealpack_used_tx_hashes) AS used_tx_hashes,
+        (SELECT COUNT(*)::int FROM sealpack_vaults) AS vaults
+    `);
+    const row = res.rows[0];
+    return {
+      pools: row?.pools ?? 0,
+      pulls: row?.pulls ?? 0,
+      usedTxHashes: row?.used_tx_hashes ?? 0,
+      vaults: row?.vaults ?? 0,
+    };
+  }
+
+  async savePool(pool: MachinePool): Promise<void> {
+    await this.init();
+    await this.withTx(async (client) => {
+      await this.upsertPool(client, pool);
+    });
+  }
+
+  async saveRipResult(params: {
+    pool: MachinePool;
+    pulls: PullRecord[];
+    txHash: string;
+    consumedFor: string;
+    stateSnapshot?: PersistedState;
+    revealOutbox?: RevealOutboxInput;
+  }): Promise<void> {
+    await this.init();
+    await this.withTx(async (client) => {
+      await this.insertUsedTxHash(client, params.txHash, params.consumedFor, true);
+      await this.upsertPool(client, params.pool);
+      for (const pull of params.pulls) {
+        await this.upsertPull(client, pull);
+      }
+      await dualWriteRevealedPullsTx(client, {
+        originType: "PACK_PULL",
+        poolId: params.pool.poolId,
+        walrusPoolSeal: params.pool.walrusSeal,
+        pulls: params.pulls,
+        isCombo: params.pulls.length > 1,
+        revealOutbox: params.revealOutbox,
+      });
+    });
+  }
+
+  async updatePulls(pulls: PullRecord[]): Promise<void> {
+    if (pulls.length === 0) return;
+    await this.init();
+    await this.withTx(async (client) => {
+      for (const pull of pulls) {
+        await this.upsertPull(client, pull);
+      }
+    });
+  }
+
+  async saveVaultContribution(params: {
+    vault: GrailVaultState;
+    txHash: string;
+    consumedFor: string;
+    prizePull?: PullRecord;
+  }): Promise<void> {
+    await this.init();
+    await this.withTx(async (client) => {
+      await this.insertUsedTxHash(client, params.txHash, params.consumedFor, true);
+      await this.upsertVault(client, params.vault, true);
+      if (params.prizePull) {
+        await this.upsertPull(client, params.prizePull);
+        await dualWriteRevealedPullsTx(client, {
+          originType: "VAULT_GRAIL",
+          poolId: params.vault.vaultId,
+          walrusPoolSeal: params.vault.walrusSeal,
+          pulls: [params.prizePull],
+          isCombo: false,
+        });
+      }
+    });
+  }
+
+  async rotateVault(params: {
+    archivedVault: GrailVaultState;
+    nextActiveVault: GrailVaultState;
+  }): Promise<void> {
+    await this.init();
+    await this.withTx(async (client) => {
+      await this.upsertVault(client, params.archivedVault, false);
+      await this.upsertVault(client, params.nextActiveVault, true);
+    });
+  }
+
+  async getHealth(): Promise<StorageHealth> {
+    const branch = process.env.NEON_BRANCH || null;
+    try {
+      await this.pool.query("SELECT 1");
+      return {
+        backend: "postgres",
+        connected: true,
+        target: this.hostLabel,
+        branch,
+      };
+    } catch {
+      return {
+        backend: "postgres",
+        connected: false,
+        target: this.hostLabel,
+        branch,
+      };
+    }
+  }
+
+  getRawPool(): Pool {
+    return this.pool;
+  }
+
+  async reserveBuybackBatch(params: {
+    pullIds: string[];
+    playerWallet: string;
+    idempotencyKey: string;
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+  }): Promise<ReservedBuybackBatch> {
+    await this.init();
+    return this.withTx((client) => reserveBuybackBatchSql(client, params));
+  }
+
+  async recordPayoutSigned(params: {
+    payoutId: string;
+    txHash: string;
+    txFingerprint: string;
+    rawSignedTx: string;
+    explorerUrl: string;
+  }): Promise<void> {
+    await this.init();
+    await this.withTx((client) => recordPayoutSignedSql(client, params));
+  }
+
+  async markPayoutBroadcast(payoutId: string, txHash?: string): Promise<void> {
+    await this.init();
+    await this.withTx((client) => markPayoutBroadcastSql(client, payoutId, txHash));
+  }
+
+  async markPayoutUnknown(payoutId: string, reason: string): Promise<void> {
+    await this.init();
+    await this.withTx((client) => markPayoutUnknownSql(client, { payoutId, reason }));
+  }
+
+  async finalizePayoutConfirmed(params: {
+    payoutId: string;
+    txHash: string;
+    blockNumber: number;
+    explorerUrl: string;
+    boughtBackAt: string;
+    buildBuybackPayload: (ctx: {
+      payoutId: string;
+      recipientWallet: string;
+      totalAmountUsdc: number;
+      txHash: string;
+      blockNumber: number;
+      boughtBackAt: string;
+      pulls: PullRecord[];
+    }) => StagedBuybackAnchorPayload;
+  }): Promise<{ updatedPulls: PullRecord[]; stagedAnchor: StagedBuybackAnchorPayload }> {
+    await this.init();
+    return this.withTx((client) => finalizePayoutConfirmedSql(client, params));
+  }
+
+  async finalizePayoutFailed(params: { payoutId: string; reason: string }) {
+    await this.init();
+    return this.withTx((client) => finalizePayoutFailedSql(client, params));
+  }
+
+  async getPayoutById(payoutId: string): Promise<PayoutRecordSummary | null> {
+    await this.init();
+    return getPayoutSummarySql(this.pool, payoutId);
+  }
+
+  async claimNextOutboxJob(workerId: string, specificJobId?: string): Promise<OutboxJobRecord | null> {
+    await this.init();
+    return this.withTx((client) => claimNextOutboxJobSql(client, workerId, specificJobId));
+  }
+
+  async completeOutboxJob(jobId: string): Promise<void> {
+    await this.init();
+    await this.withTx((client) => completeOutboxJobSql(client, jobId));
+  }
+
+  async retryOrFailOutboxJob(jobId: string, errorMsg: string): Promise<void> {
+    await this.init();
+    await this.withTx((client) => retryOrFailOutboxJobSql(client, jobId, errorMsg));
+  }
+
+  async recordWalrusProofAnchored(params: {
+    cardInstanceIds: string[];
+    proofKind: "REVEAL_RECEIPT" | "BUYBACK_RECEIPT";
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<PullRecord[]> {
+    await this.init();
+    return this.withTx((client) => recordWalrusProofAnchoredSql(client, params));
+  }
+
+  async recordVerificationResult(params: {
+    cardInstanceId: string;
+    verified: boolean;
+    actualWalrusSha256: string | null;
+    viewerWallet?: string;
+  }): Promise<{ progressionUpdated: boolean }> {
+    await this.init();
+    return recordVerificationResultSql(this.pool, this.withTxBound, params);
+  }
+
+  async getBinderData(wallet: string): Promise<BinderResponseDTO> {
+    await this.init();
+    return getBinderDataSql(this.pool, wallet);
+  }
+
+  async getCardDetail(cardInstanceId: string): Promise<CardInstanceDetailDTO | null> {
+    await this.init();
+    return getCardDetailSql(this.pool, cardInstanceId);
+  }
+
+  async getProgressionData(wallet: string): Promise<ProgressionResponseDTO> {
+    await this.init();
+    return getProgressionDataSql(this.pool, this.withTxBound, wallet);
+  }
+
+  async claimMission(params: { wallet: string; missionId: string }) {
+    await this.init();
+    return claimMissionAtomicSql(this.pool, this.withTxBound, params);
+  }
+
+  async equipCosmetic(params: { wallet: string; cosmeticId: string }): Promise<ProgressionResponseDTO> {
+    await this.init();
+    return equipCosmeticSql(this.pool, this.withTxBound, params);
+  }
+
+  async createBattle(params: {
+    battleId: string;
+    machineId: MachineId;
+    mode: BattleMode;
+    winRule: BattleWinRule;
+    packsPerPlayer: number;
+    entryCostUsdc: number;
+    creatorWallet: string;
+    payment: ArcPaymentProof;
+    fillWithBot: boolean;
+    activePool: MachinePool;
+  }) {
+    await this.init();
+    return this.withTx((client) => createBattleSql(client, params));
+  }
+
+  async joinBattle(params: {
+    battleId: string;
+    playerWallet: string;
+    payment: ArcPaymentProof;
+    activePool: MachinePool;
+  }) {
+    await this.init();
+    return this.withTx((client) => joinBattleSql(client, params));
+  }
+
+  async fillBattleBots(params: { battleId: string; activePool: MachinePool }) {
+    await this.init();
+    return this.withTx((client) => fillBotsAndResolveSql(client, params));
+  }
+
+  async recordWalrusBattleAnchored(params: {
+    battleId: string;
+    cardInstanceIds: string[];
+    receiptContentSha256: string;
+    walrusBlobId: string | null;
+    walrusBlobSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<PullRecord[]> {
+    await this.init();
+    return this.withTx((client) => recordWalrusBattleAnchoredSql(client, params));
+  }
+
+  async listBattles(limit = 30): Promise<BattleDetailDTO[]> {
+    await this.init();
+    return listBattlesSql(this.pool, limit);
+  }
+
+  async getBattleDetail(battleId: string): Promise<BattleDetailDTO | null> {
+    await this.init();
+    return getBattleDetailSql(this.pool, battleId);
+  }
+
+  async getLeaderboard(params: {
+    sortBy?: LeaderboardSortBy;
+    limit?: number;
+    viewerWallet?: string;
+  }): Promise<LeaderboardResponseDTO> {
+    await this.init();
+    return getLeaderboardSql(this.pool, params);
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+}
