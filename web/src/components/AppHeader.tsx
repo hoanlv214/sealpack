@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Copy,
   ExternalLink,
+  Gift,
   Layers,
   LogOut,
   PackageOpen,
@@ -20,7 +21,7 @@ import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
 import { cn } from "../utils/cn";
 
-export type TabId = "packs" | "vault" | "battles" | "collection" | "leaderboard" | "feed";
+export type TabId = "packs" | "battles" | "social" | "vault" | "collection" | "leaderboard" | "feed";
 
 interface AppHeaderProps {
   tab: TabId;
@@ -62,11 +63,12 @@ export function AppHeader({
   const [copied, setCopied] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const tabs: Array<{ id: TabId; label: string; icon: typeof PackageOpen; badge?: string }> = [
+  const tabs: Array<{ id: TabId; label: string; icon: typeof PackageOpen; badge?: string; count?: number }> = [
     { id: "packs", label: "Packs", icon: PackageOpen },
     { id: "battles", label: "Battles", icon: Swords, badge: "P1" },
+    { id: "social", label: "Social", icon: Gift, badge: "P2" },
     { id: "vault", label: "Grail Vault", icon: Archive },
-    { id: "collection", label: `Collection (${collectionCount})`, icon: Layers },
+    { id: "collection", label: "Collection", icon: Layers, count: collectionCount },
     { id: "leaderboard", label: "Leaderboard", icon: Trophy },
     { id: "feed", label: "Live Feed", icon: Activity },
   ];
@@ -139,7 +141,7 @@ export function AppHeader({
         </a>
 
         <nav className="nav-tabs app-header-nav" aria-label="Main navigation">
-          {tabs.map(({ id, label, icon: Icon, badge }) => (
+          {tabs.map(({ id, label, icon: Icon, badge, count }) => (
             <button
               key={id}
               type="button"
@@ -150,11 +152,14 @@ export function AppHeader({
               }}
               data-testid={`tab-${id}`}
               aria-current={tab === id ? "page" : undefined}
+              aria-label={count !== undefined ? `${label} (${count})` : label}
+              title={count !== undefined ? `${label} (${count})` : label}
             >
               <Icon size={15} />
-              <span>{label}</span>
+              <span className="nav-tab-label">{label}</span>
+              {count !== undefined && <span className="nav-tab-count">{count}</span>}
               {badge && (
-                <span className="rounded-full bg-[#C7F284]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#C7F284]">
+                <span className="nav-tab-badge rounded-full bg-[#C7F284]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#C7F284]">
                   {badge}
                 </span>
               )}

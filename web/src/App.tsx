@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AppHeader, type TabId } from "./components/AppHeader";
 import { BattlesView } from "./components/BattlesView";
 import { CardDetailModal } from "./components/CardDetailModal";
+import { CardItemPage } from "./components/CardItemPage";
 import { CollectionView } from "./components/CollectionView";
 import { GachaReelMachine, type ReelPhase } from "./components/GachaReelMachine";
 import { GrailVaultView } from "./components/GrailVaultView";
@@ -10,15 +11,20 @@ import { LeaderboardView } from "./components/LeaderboardView";
 import { LiveFeedView } from "./components/LiveFeedView";
 import { PackControlSidebar, PackStrip } from "./components/PackShelf";
 import { ProofModal } from "./components/ProofModal";
+import { SocialHubView } from "./components/SocialHubView";
 import { WhatsInsideSection } from "./components/WhatsInsideSection";
 import { useSealPackWallet } from "./hooks/useSealPackWallet";
 import {
   api,
+  type ActivityCategory,
+  type ActivityEventDTO,
   type BattleDetail,
   type BattleMode,
   type BattleWinRule,
+  type GiftPackDTO,
   type MachineSummary,
   type PullRecord,
+  type TradeOfferDTO,
   type TreasuryStatus,
   type VaultState,
 } from "./services/api";
@@ -33,10 +39,44 @@ export function App() {
   const [selectedMachineId, setSelectedMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
   const [treasury, setTreasury] = useState<TreasuryStatus | null>(null);
   const [vault, setVault] = useState<VaultState | null>(null);
+  const [archivedVaults, setArchivedVaults] = useState<VaultState[]>([]);
   const [feed, setFeed] = useState<PullRecord[]>([]);
   const [battles, setBattles] = useState<BattleDetail[]>([]);
+  const [gifts, setGifts] = useState<GiftPackDTO[]>([]);
+  const [trades, setTrades] = useState<TradeOfferDTO[]>([]);
+  const [activityEvents, setActivityEvents] = useState<ActivityEventDTO[]>([]);
+  const [activityCategory, setActivityCategory] = useState<ActivityCategory>("all");
+  const activityCategoryRef = useRef<ActivityCategory>(activityCategory);
+  activityCategoryRef.current = activityCategory;
+  const activityReqIdRef = useRef(0);
   const [battleCardId, setBattleCardId] = useState<string | null>(null);
+  const [itemPageId, setItemPageId] = useState<string | null>(() => {
+    const m = window.location.hash.match(/^#\/items\/([^/?#]+)/);
+    return m ? decodeURIComponent(m[1]) : null;
+  });
   const [leaderboardTick, setLeaderboardTick] = useState(0);
+
+  useEffect(() => {
+    const syncHash = () => {
+      const m = window.location.hash.match(/^#\/items\/([^/?#]+)/);
+      setItemPageId(m ? decodeURIComponent(m[1]) : null);
+    };
+    window.addEventListener("hashchange", syncHash);
+    return () => window.removeEventListener("hashchange", syncHash);
+  }, []);
+
+  const openFullItemPage = useCallback((id: string) => {
+    setBattleCardId(null);
+    window.location.hash = `#/items/${encodeURIComponent(id)}`;
+    setItemPageId(id);
+  }, []);
+
+  const closeFullItemPage = useCallback(() => {
+    if (window.location.hash.startsWith("#/items/")) {
+      window.location.hash = "";
+    }
+    setItemPageId(null);
+  }, []);
 
   const {
     address: walletAddress,
@@ -48,6 +88,7 @@ export function App() {
     openAccountModal,
     switchToArc,
     disconnectWallet,
+    ensureWalletSession,
     sendArcUsdc,
   } = useSealPackWallet();
 
@@ -68,21 +109,39 @@ export function App() {
   const effectiveWallet = walletAddress || treasury?.treasuryAddress || "";
   const ripBusy = reelPhase === "spinning" || reelPhase === "landing";
 
+  const refreshActivity = useCallback(async (category: ActivityCategory) => {
+    const reqId = ++activityReqIdRef.current;
+    try {
+      const actRes = await api.fetchActivityFeed({ category, limit: 50 });
+      if (reqId === activityReqIdRef.current) {
+        setActivityEvents(actRes.events || []);
+      }
+    } catch (err) {
+      console.warn("Activity refresh error:", err);
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [healthRes, machRes, feedRes, vaultRes, battlesRes] = await Promise.all([
+      const [healthRes, machRes, feedRes, vaultRes, battlesRes, giftsRes, tradesRes] = await Promise.all([
         api.getHealth(),
         api.getMachines(),
         api.getFeed(),
         api.getVaults(),
         api.getBattles(30).catch(() => ({ ok: true, battles: [] as BattleDetail[] })),
+        api.fetchGifts({ limit: 40 }).catch(() => ({ ok: true, gifts: [] as GiftPackDTO[] })),
+        api.fetchTrades({ limit: 40 }).catch(() => ({ ok: true, trades: [] as TradeOfferDTO[] })),
       ]);
       setTreasury(healthRes.treasury);
       setMachines(machRes.machines);
       setFeed(feedRes.items);
       setVault(vaultRes.activeVault);
+      setArchivedVaults(vaultRes.archivedVaults || []);
       setBattles(battlesRes.battles || []);
+      setGifts(giftsRes.gifts || []);
+      setTrades(tradesRes.trades || []);
       setLeaderboardTick((n) => n + 1);
+      void refreshActivity(activityCategoryRef.current);
 
       const owner = walletAddress || healthRes.treasury.treasuryAddress;
       if (owner) {
@@ -95,11 +154,15 @@ export function App() {
     } catch (err) {
       console.warn("Refresh error:", err);
     }
-  }, [refetchBalance, walletAddress]);
+  }, [refetchBalance, refreshActivity, walletAddress]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    void refreshActivity(activityCategory);
+  }, [activityCategory, refreshActivity]);
 
   const handleOpenConnect = async () => {
     setRipError("");
@@ -227,6 +290,140 @@ export function App() {
     }
   };
 
+  const handleCreateGift = async (params: {
+    machineId: "spark" | "nova" | "sovereign";
+    quantity: 1 | 3 | 5;
+    recipientWallet: string;
+    message?: string;
+    totalCostUsdc: number;
+    useSponsored: boolean;
+  }): Promise<GiftPackDTO> => {
+    if (!effectiveWallet) {
+      throw new Error("Connect a wallet or enable sponsored demo first.");
+    }
+    soundEngine.playPackTear();
+    const toastId = toast.loading(
+      params.useSponsored ? "Sponsoring sealed Gift Pack on Arc..." : "Confirm Gift Pack USDC payment...",
+    );
+    try {
+      let res: { ok: boolean; gift: GiftPackDTO };
+      if (!params.useSponsored && isConnected && walletAddress && treasury) {
+        const txHash = await sendArcUsdc(treasury.treasuryAddress, params.totalCostUsdc);
+        res = await api.createGiftPack({
+          machineId: params.machineId,
+          quantity: params.quantity,
+          senderWallet: walletAddress,
+          recipientWallet: params.recipientWallet,
+          message: params.message,
+          txHash,
+        });
+      } else {
+        res = await api.createGiftPack({
+          machineId: params.machineId,
+          quantity: params.quantity,
+          senderWallet: effectiveWallet,
+          recipientWallet: params.recipientWallet,
+          message: params.message,
+          demoSponsored: true,
+        });
+      }
+      toast.success(`Gift Pack sent to ${shortAddr(res.gift.recipientWallet)} (+30 XP)!`, { id: toastId });
+      void refreshAll();
+      return res.gift;
+    } catch (err) {
+      toast.error(friendlyError(err, "Gift creation failed"), { id: toastId });
+      throw err;
+    }
+  };
+
+  const handleClaimGift = async (giftId: string): Promise<GiftPackDTO> => {
+    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    const toastId = toast.loading("Claiming & opening sealed Gift Pack...");
+    try {
+      await ensureWalletSession();
+      const res = await api.claimGiftPack(giftId, effectiveWallet);
+      soundEngine.playCardFlip();
+      toast.success(`Gift Pack opened (${res.gift.revealedCards.length} cards, +25 XP)!`, { id: toastId });
+      void refreshAll();
+      return res.gift;
+    } catch (err) {
+      toast.error(friendlyError(err, "Gift claim failed"), { id: toastId });
+      throw err;
+    }
+  };
+
+  const handleCancelGift = async (giftId: string): Promise<GiftPackDTO> => {
+    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    const toastId = toast.loading("Cancelling unclaimed Gift Pack...");
+    try {
+      await ensureWalletSession();
+      const res = await api.cancelGiftPack(giftId, effectiveWallet);
+      toast.success("Gift Pack cancelled.", { id: toastId });
+      void refreshAll();
+      return res.gift;
+    } catch (err) {
+      toast.error(friendlyError(err, "Failed to cancel gift"), { id: toastId });
+      throw err;
+    }
+  };
+
+  const handleCreateTrade = async (params: {
+    counterpartyWallet: string;
+    offeredCardIds: string[];
+    requestedCardIds: string[];
+    note?: string;
+  }): Promise<TradeOfferDTO> => {
+    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    const toastId = toast.loading("Escrowing offered cards & creating P2P trade...");
+    try {
+      await ensureWalletSession();
+      const res = await api.createTradeOffer({
+        proposerWallet: effectiveWallet,
+        counterpartyWallet: params.counterpartyWallet,
+        offeredCardIds: params.offeredCardIds,
+        requestedCardIds: params.requestedCardIds,
+        note: params.note,
+      });
+      toast.success(`Trade offer sent to ${shortAddr(params.counterpartyWallet)}!`, { id: toastId });
+      void refreshAll();
+      return res.trade;
+    } catch (err) {
+      toast.error(friendlyError(err, "Failed to propose trade"), { id: toastId });
+      throw err;
+    }
+  };
+
+  const handleAcceptTrade = async (tradeId: string): Promise<TradeOfferDTO> => {
+    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    const toastId = toast.loading("Settling atomic P2P card swap & anchoring to Walrus...");
+    try {
+      await ensureWalletSession();
+      const res = await api.acceptTradeOffer(tradeId, effectiveWallet);
+      soundEngine.playBuybackCoin();
+      toast.success("P2P swap settled (+50 XP)!", { id: toastId });
+      void refreshAll();
+      return res.trade;
+    } catch (err) {
+      toast.error(friendlyError(err, "Failed to accept trade"), { id: toastId });
+      throw err;
+    }
+  };
+
+  const handleCancelTrade = async (tradeId: string): Promise<TradeOfferDTO> => {
+    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    const toastId = toast.loading("Cancelling trade offer & unlocking escrowed cards...");
+    try {
+      await ensureWalletSession();
+      const res = await api.cancelTradeOffer(tradeId, effectiveWallet);
+      toast.success("Trade offer cancelled and cards returned to OWNED.", { id: toastId });
+      void refreshAll();
+      return res.trade;
+    } catch (err) {
+      toast.error(friendlyError(err, "Failed to cancel trade"), { id: toastId });
+      throw err;
+    }
+  };
+
   const handleRipWithWallet = async () => {
     if (!selectedMachine || !treasury) return;
     setRipError("");
@@ -338,6 +535,7 @@ export function App() {
     }
     const toastId = toast.loading("Executing Instant Buyback on Arc Testnet...");
     try {
+      await ensureWalletSession();
       const res = await api.buybackPull(pullId, owner);
       setLandedPulls((prev) => prev.map((p) => (p.pullId === pullId ? res.pull : p)));
       const payout = res.pull.arcBuyback?.amountUsdc ?? res.pull.buybackValueUsdc;
@@ -371,6 +569,7 @@ export function App() {
     }
     const toastId = toast.loading(`Settling ${pullIds.length}x Combo Buyback on Arc Testnet...`);
     try {
+      await ensureWalletSession();
       const res = await api.buybackBatch(pullIds, owner);
       const updatedMap = new Map(res.pulls.map((p) => [p.pullId, p]));
       setLandedPulls((prev) => prev.map((p) => updatedMap.get(p.pullId) || p));
@@ -468,6 +667,7 @@ export function App() {
   const handleResetVault = async () => {
     const toastId = toast.loading("Sealing fresh Mystery Grail crate on Walrus...");
     try {
+      await ensureWalletSession();
       const res = await api.resetVault();
       setVault(res.vault);
       toast.success("Fresh Mystery Grail Vault pre-sealed on Walrus rev 0", { id: toastId });
@@ -483,7 +683,10 @@ export function App() {
     <>
       <AppHeader
         tab={tab}
-        onTabChange={setTab}
+        onTabChange={(nextTab) => {
+          closeFullItemPage();
+          setTab(nextTab);
+        }}
         collectionCount={collection.totalOwned}
         isWrongNetwork={isWrongNetwork}
         onSwitchArc={handleSwitchArc}
@@ -497,6 +700,17 @@ export function App() {
       />
       <div className="app-shell">
 
+      {itemPageId ? (
+        <CardItemPage
+          cardInstanceId={itemPageId}
+          viewerWallet={effectiveWallet}
+          onBack={closeFullItemPage}
+          onBuyback={handleBuyback}
+          onUpdated={() => void refreshAll()}
+          onEnsureSession={ensureWalletSession}
+        />
+      ) : (
+      <>
       {tab === "packs" && selectedMachine && (
         <div className="flex flex-col gap-5">
           {/* Top Compact Booster Pack Selector Row */}
@@ -583,6 +797,7 @@ export function App() {
       {tab === "vault" && (
         <GrailVaultView
           vault={vault}
+          archivedVaults={archivedVaults}
           treasury={treasury}
           walletAddress={walletAddress}
           onContributeWallet={handleContributeWallet}
@@ -601,6 +816,7 @@ export function App() {
           onBuyback={handleBuyback}
           onOpenProof={(id) => setProofPullId(id)}
           onPortfolioChanged={() => void refreshAll()}
+          onEnsureSession={ensureWalletSession}
         />
       )}
 
@@ -618,12 +834,42 @@ export function App() {
         />
       )}
 
+      {tab === "social" && (
+        <SocialHubView
+          machines={machines}
+          gifts={gifts}
+          trades={trades}
+          ownedItems={collection.items}
+          walletAddress={effectiveWallet}
+          treasury={treasury}
+          isConnected={isConnected}
+          onCreateGift={handleCreateGift}
+          onClaimGift={handleClaimGift}
+          onCancelGift={handleCancelGift}
+          onCreateTrade={handleCreateTrade}
+          onAcceptTrade={handleAcceptTrade}
+          onCancelTrade={handleCancelTrade}
+          onSelectCard={(id) => setBattleCardId(id)}
+          onRefresh={() => void refreshAll()}
+        />
+      )}
+
       {tab === "leaderboard" && (
         <LeaderboardView viewerWallet={effectiveWallet} refreshKey={leaderboardTick} />
       )}
 
       {tab === "feed" && (
-        <LiveFeedView items={feed} onOpenProof={(id) => setProofPullId(id)} />
+        <LiveFeedView
+          items={feed}
+          activityEvents={activityEvents}
+          activeCategory={activityCategory}
+          onCategoryChange={(cat) => setActivityCategory(cat)}
+          onRefreshActivity={() => void refreshActivity(activityCategory)}
+          onOpenProof={(id) => setProofPullId(id)}
+          onSelectCard={(id) => setBattleCardId(id)}
+        />
+      )}
+      </>
       )}
 
       {battleCardId && (
@@ -636,6 +882,7 @@ export function App() {
           }}
           onBuyback={handleBuyback}
           onUpdated={() => void refreshAll()}
+          onOpenFullPage={openFullItemPage}
         />
       )}
 

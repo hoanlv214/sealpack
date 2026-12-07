@@ -1,0 +1,749 @@
+import { useEffect, useMemo, useState } from "react";
+import { ArrowLeftRight, CheckCircle2, ExternalLink, Gift, Lock, RefreshCw, Send, Sparkles, XCircle } from "lucide-react";
+import { toast } from "sonner";
+import {
+  api,
+  type GiftPackDTO,
+  type MachineSummary,
+  type PullRecord,
+  type TradeOfferDTO,
+  type TreasuryStatus,
+} from "../services/api";
+import { soundEngine } from "../services/sound";
+import { shortAddr } from "../services/wallet";
+import { friendlyError } from "../utils/errors";
+
+interface SocialHubViewProps {
+  machines: MachineSummary[];
+  gifts: GiftPackDTO[];
+  trades: TradeOfferDTO[];
+  ownedItems: PullRecord[];
+  walletAddress: string;
+  treasury: TreasuryStatus | null;
+  isConnected: boolean;
+  onCreateGift: (params: {
+    machineId: "spark" | "nova" | "sovereign";
+    quantity: 1 | 3 | 5;
+    recipientWallet: string;
+    message?: string;
+    totalCostUsdc: number;
+    useSponsored: boolean;
+  }) => Promise<GiftPackDTO>;
+  onClaimGift: (giftId: string) => Promise<GiftPackDTO>;
+  onCancelGift: (giftId: string) => Promise<GiftPackDTO>;
+  onCreateTrade: (params: {
+    counterpartyWallet: string;
+    offeredCardIds: string[];
+    requestedCardIds: string[];
+    note?: string;
+  }) => Promise<TradeOfferDTO>;
+  onAcceptTrade: (tradeId: string) => Promise<TradeOfferDTO>;
+  onCancelTrade: (tradeId: string) => Promise<TradeOfferDTO>;
+  onSelectCard: (cardInstanceId: string) => void;
+  onRefresh: () => void;
+}
+
+function giftStatusClass(status: GiftPackDTO["status"]): string {
+  if (status === "OPENED" || status === "CLAIMED") return "is-opened";
+  if (status === "CANCELLED" || status === "EXPIRED" || status === "REFUNDED") return "is-cancelled";
+  return "is-pending";
+}
+
+function tradeStatusClass(status: TradeOfferDTO["status"]): string {
+  if (status === "ACCEPTED") return "is-accepted";
+  if (status === "CANCELLED" || status === "EXPIRED") return "is-cancelled";
+  return "is-open";
+}
+
+export function SocialHubView({
+  machines,
+  gifts,
+  trades,
+  ownedItems,
+  walletAddress,
+  treasury,
+  isConnected,
+  onCreateGift,
+  onClaimGift,
+  onCancelGift,
+  onCreateTrade,
+  onAcceptTrade,
+  onCancelTrade,
+  onSelectCard,
+  onRefresh,
+}: SocialHubViewProps) {
+  const [subTab, setSubTab] = useState<"gifts" | "trades">("gifts");
+
+  // Gift Pack composer state
+  const [machineId, setMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
+  const [quantity, setQuantity] = useState<1 | 3 | 5>(1);
+  const [recipientWallet, setRecipientWallet] = useState("0x000000000000000000000000000000000000b071");
+  const [giftMessage, setGiftMessage] = useState("");
+  const [giftBusy, setGiftBusy] = useState(false);
+  const [giftActionId, setGiftActionId] = useState<string | null>(null);
+
+  // P2P Trading composer state
+  const [counterpartyWallet, setCounterpartyWallet] = useState("0x000000000000000000000000000000000000b071");
+  const [counterpartyItems, setCounterpartyItems] = useState<PullRecord[]>([]);
+  const [loadingCounterparty, setLoadingCounterparty] = useState(false);
+  const [offeredIds, setOfferedIds] = useState<string[]>([]);
+  const [requestedIds, setRequestedIds] = useState<string[]>([]);
+  const [tradeNote, setTradeNote] = useState("");
+  const [tradeBusy, setTradeBusy] = useState(false);
+  const [tradeActionId, setTradeActionId] = useState<string | null>(null);
+
+  const selectedMachine = useMemo(
+    () => machines.find((m) => m.config.id === machineId) || machines[0],
+    [machines, machineId],
+  );
+  const giftCostUsdc = useMemo(() => {
+    const unit = selectedMachine?.config.packPriceUsdc ?? 0.5;
+    return Math.round(unit * quantity * 1e6) / 1e6;
+  }, [selectedMachine, quantity]);
+
+  const myOwnedForTrade = useMemo(
+    () => ownedItems.filter((item) => item.status === "OWNED"),
+    [ownedItems],
+  );
+
+  const loadCounterpartyCollection = async (targetWallet: string) => {
+    const clean = targetWallet.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(clean)) {
+      toast.error("Enter a valid counterparty EVM wallet (0x...)");
+      return;
+    }
+    setLoadingCounterparty(true);
+    try {
+      const res = await api.getCollection(clean);
+      setCounterpartyItems((res.items || []).filter((i) => i.status === "OWNED"));
+      setRequestedIds([]);
+    } catch (err) {
+      toast.error(friendlyError(err, "Failed to load counterparty cards"));
+      setCounterpartyItems([]);
+    } finally {
+      setLoadingCounterparty(false);
+    }
+  };
+
+  useEffect(() => {
+    if (subTab === "trades" && /^0x[0-9a-fA-F]{40}$/.test(counterpartyWallet.trim()) && counterpartyItems.length === 0) {
+      void loadCounterpartyCollection(counterpartyWallet);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subTab]);
+
+  const toggleId = (list: string[], id: string, setter: (next: string[]) => void) => {
+    soundEngine.playClick();
+    if (list.includes(id)) {
+      setter(list.filter((x) => x !== id));
+    } else if (list.length >= 10) {
+      toast.info("Maximum 10 cards per trade side.");
+    } else {
+      setter([...list, id]);
+    }
+  };
+
+  const handleGiftSubmit = async (useSponsored: boolean) => {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(recipientWallet.trim())) {
+      toast.error("Valid recipient wallet (0x...) is required.");
+      return;
+    }
+    if (walletAddress && recipientWallet.trim().toLowerCase() === walletAddress.toLowerCase()) {
+      toast.error("Recipient must differ from your active wallet.");
+      return;
+    }
+    setGiftBusy(true);
+    try {
+      await onCreateGift({
+        machineId,
+        quantity,
+        recipientWallet: recipientWallet.trim(),
+        message: giftMessage.trim() || undefined,
+        totalCostUsdc: giftCostUsdc,
+        useSponsored,
+      });
+      setGiftMessage("");
+    } finally {
+      setGiftBusy(false);
+    }
+  };
+
+  const handleTradeSubmit = async () => {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(counterpartyWallet.trim())) {
+      toast.error("Valid counterparty wallet (0x...) is required.");
+      return;
+    }
+    if (walletAddress && counterpartyWallet.trim().toLowerCase() === walletAddress.toLowerCase()) {
+      toast.error("Counterparty must differ from your active wallet.");
+      return;
+    }
+    if (offeredIds.length === 0 || requestedIds.length === 0) {
+      toast.error("Select at least 1 card to offer and 1 card to request.");
+      return;
+    }
+    setTradeBusy(true);
+    try {
+      await onCreateTrade({
+        counterpartyWallet: counterpartyWallet.trim(),
+        offeredCardIds: offeredIds,
+        requestedCardIds: requestedIds,
+        note: tradeNote.trim() || undefined,
+      });
+      setOfferedIds([]);
+      setRequestedIds([]);
+      setTradeNote("");
+    } finally {
+      setTradeBusy(false);
+    }
+  };
+
+  const walletLower = walletAddress.toLowerCase();
+
+  return (
+    <div className="ax-social-shell" data-testid="social-hub-view">
+      {/* Header panel */}
+      <div className="panel ax-toolbar-card">
+        <div className="ax-toolbar-head">
+          <div style={{ minWidth: 0 }}>
+            <h2 className="ax-title" style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
+              <Sparkles size={18} style={{ color: "var(--primary)", flexShrink: 0 }} />
+              <span>Social Exchange Hub</span>
+            </h2>
+            <p className="ax-subtitle" style={{ margin: "4px 0 0" }}>
+              Send Arc-settled Gift Packs (+30/+25 XP) or propose atomic P2P Card Swaps sealed on Walrus (+50 XP).
+            </p>
+          </div>
+          <div className="ax-social-tabs">
+            <button
+              type="button"
+              data-testid="social-subtab-gifts"
+              className={`btn btn-sm ${subTab === "gifts" ? "btn-primary" : ""}`}
+              onClick={() => {
+                soundEngine.playClick();
+                setSubTab("gifts");
+              }}
+            >
+              <Gift size={14} />
+              <span>Gift Packs ({gifts.length})</span>
+            </button>
+            <button
+              type="button"
+              data-testid="social-subtab-trades"
+              className={`btn btn-sm ${subTab === "trades" ? "btn-primary" : ""}`}
+              onClick={() => {
+                soundEngine.playClick();
+                setSubTab("trades");
+              }}
+            >
+              <ArrowLeftRight size={14} />
+              <span>P2P Trading ({trades.length})</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                soundEngine.playClick();
+                onRefresh();
+              }}
+              aria-label="Refresh social hub"
+            >
+              <RefreshCw size={14} />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {subTab === "gifts" && (
+        <div className="ax-social-grid">
+          {/* Gift Composer */}
+          <div className="panel" style={{ padding: 16, display: "grid", gap: 14, minWidth: 0 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>Send a Sealed Gift Pack</h3>
+              <p style={{ margin: "4px 0 0", fontSize: 12, color: "var(--t2)" }}>
+                Recipient opens the committed pack slot later with zero gas friction.
+              </p>
+            </div>
+
+            <div style={{ display: "grid", gap: 6 }}>
+              <label style={{ fontSize: 11.5, color: "var(--t2)", fontWeight: 600 }}>Machine</label>
+              <div className="ax-social-tabs">
+                {machines.map((m) => (
+                  <button
+                    key={m.config.id}
+                    type="button"
+                    className={`btn btn-sm ${machineId === m.config.id ? "btn-primary" : ""}`}
+                    onClick={() => {
+                      soundEngine.playClick();
+                      setMachineId(m.config.id);
+                    }}
+                  >
+                    <span>{m.config.name}</span>
+                    <span className="mono" style={{ opacity: 0.8 }}>${m.config.packPriceUsdc.toFixed(2)}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gap: 6 }}>
+              <label style={{ fontSize: 11.5, color: "var(--t2)", fontWeight: 600 }}>Pack Count</label>
+              <div className="ax-social-tabs">
+                {([1, 3, 5] as const).map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className={`btn btn-sm ${quantity === q ? "btn-primary" : ""}`}
+                    onClick={() => {
+                      soundEngine.playClick();
+                      setQuantity(q);
+                    }}
+                  >
+                    {q}x Pack{q > 1 ? "s" : ""}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gap: 6 }}>
+              <label htmlFor="gift-recipient-input" style={{ fontSize: 11.5, color: "var(--t2)", fontWeight: 600 }}>
+                Recipient Wallet (Arc / EVM)
+              </label>
+              <input
+                id="gift-recipient-input"
+                data-testid="gift-recipient-input"
+                className="ax-input mono"
+                value={recipientWallet}
+                onChange={(e) => setRecipientWallet(e.target.value)}
+                placeholder="0x..."
+              />
+            </div>
+
+            <div style={{ display: "grid", gap: 6 }}>
+              <label htmlFor="gift-note-input" style={{ fontSize: 11.5, color: "var(--t2)", fontWeight: 600 }}>
+                Note (optional)
+              </label>
+              <input
+                id="gift-note-input"
+                className="ax-input"
+                maxLength={180}
+                value={giftMessage}
+                onChange={(e) => setGiftMessage(e.target.value)}
+                placeholder="Good luck pulling a Mythic Grail!"
+              />
+            </div>
+
+            <div className="ax-social-actions">
+              {isConnected && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={giftBusy}
+                  onClick={() => void handleGiftSubmit(false)}
+                  style={{ flex: "1 1 160px" }}
+                >
+                  <Send size={14} />
+                  <span>{giftBusy ? "Sending..." : `Pay $${giftCostUsdc.toFixed(2)} USDC`}</span>
+                </button>
+              )}
+              {treasury?.sponsoredDemoAvailable && (
+                <button
+                  type="button"
+                  data-testid="gift-send-sponsored-btn"
+                  className="btn btn-gold"
+                  disabled={giftBusy}
+                  onClick={() => void handleGiftSubmit(true)}
+                  style={{ flex: "1 1 160px" }}
+                >
+                  <Gift size={14} />
+                  <span>{giftBusy ? "Sponsoring..." : `Sponsored Gift ($${giftCostUsdc.toFixed(2)})`}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Gift List */}
+          <div className="ax-social-card-list" data-testid="gift-list">
+            {gifts.length === 0 ? (
+              <div className="panel" style={{ padding: 24, textAlign: "center", color: "var(--t3)" }}>
+                No Gift Packs yet. Send one to kick off +30 XP and unlock the Emerald Exchange frame.
+              </div>
+            ) : (
+              gifts.map((gift) => {
+                const isRecipient = Boolean(walletLower) && gift.recipientWallet.toLowerCase() === walletLower;
+                const isSender = Boolean(walletLower) && gift.senderWallet.toLowerCase() === walletLower;
+                const busyThis = giftActionId === gift.giftId;
+
+                return (
+                  <div key={gift.giftId} className="ax-social-card" data-testid={`gift-card-${gift.giftId}`}>
+                    <div className="ax-social-card-head">
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 800, fontSize: 14, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ textTransform: "uppercase" }}>{gift.machineId}</span>
+                          <span>· {gift.quantity}x Pack{gift.quantity > 1 ? "s" : ""}</span>
+                          <span className="mono" style={{ color: "var(--gold)" }}>${gift.totalCostUsdc.toFixed(2)}</span>
+                        </div>
+                        <div className="ax-social-meta-row" style={{ marginTop: 4 }}>
+                          <span className="mono">From: {shortAddr(gift.senderWallet)}</span>
+                          <span className="mono">To: {shortAddr(gift.recipientWallet)}</span>
+                          <span>{new Date(gift.createdAt).toLocaleString()}</span>
+                        </div>
+                      </div>
+                      <span className={`ax-status-pill mono ${giftStatusClass(gift.status)}`}>
+                        {gift.status}
+                      </span>
+                    </div>
+
+                    {gift.message && (
+                      <div style={{ fontSize: 12.5, color: "var(--t2)", fontStyle: "italic" }}>
+                        “{gift.message}”
+                      </div>
+                    )}
+
+                    {gift.revealedCards.length > 0 && (
+                      <div className="ax-social-actions">
+                        {gift.revealedCards.map((rc) => (
+                          <button
+                            key={rc.cardInstanceId}
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onSelectCard(rc.cardInstanceId)}
+                          >
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                              {rc.card.name} (${rc.card.fmvUsdc.toFixed(2)})
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="ax-social-actions">
+                      {gift.status === "PENDING" && isRecipient && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busyThis}
+                          onClick={async () => {
+                            setGiftActionId(gift.giftId);
+                            try {
+                              await onClaimGift(gift.giftId);
+                            } finally {
+                              setGiftActionId(null);
+                            }
+                          }}
+                        >
+                          <Gift size={13} />
+                          <span>{busyThis ? "Opening..." : "Claim & Open Gift (+25 XP)"}</span>
+                        </button>
+                      )}
+
+                      {gift.status === "PENDING" && isSender && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busyThis}
+                          onClick={async () => {
+                            setGiftActionId(gift.giftId);
+                            try {
+                              await onCancelGift(gift.giftId);
+                            } finally {
+                              setGiftActionId(null);
+                            }
+                          }}
+                        >
+                          <XCircle size={13} />
+                          <span>{busyThis ? "Cancelling..." : "Cancel Gift"}</span>
+                        </button>
+                      )}
+
+                      {gift.arcExplorerUrl && (
+                        <a
+                          href={gift.arcExplorerUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-sm"
+                          style={{ textDecoration: "none" }}
+                        >
+                          <span>Arc Tx</span>
+                          <ExternalLink size={12} />
+                        </a>
+                      )}
+                      {gift.walrusUrl && (
+                        <a
+                          href={gift.walrusUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-sm"
+                          style={{ textDecoration: "none" }}
+                        >
+                          <span>Walrus Receipt</span>
+                          <ExternalLink size={12} />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {subTab === "trades" && (
+        <div className="ax-social-grid">
+          {/* Trade Composer */}
+          <div className="panel" style={{ padding: 16, display: "grid", gap: 14, minWidth: 0 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>Propose P2P Card Swap</h3>
+              <p style={{ margin: "4px 0 0", fontSize: 12, color: "var(--t2)" }}>
+                Offered cards enter escrow (<span className="mono">TRADE_PENDING</span>) until settled or cancelled.
+              </p>
+            </div>
+
+            <div style={{ display: "grid", gap: 6 }}>
+              <label htmlFor="trade-counterparty-input" style={{ fontSize: 11.5, color: "var(--t2)", fontWeight: 600 }}>
+                Counterparty Wallet
+              </label>
+              <div style={{ display: "flex", gap: 8, minWidth: 0 }}>
+                <input
+                  id="trade-counterparty-input"
+                  data-testid="trade-counterparty-input"
+                  className="ax-input mono"
+                  value={counterpartyWallet}
+                  onChange={(e) => setCounterpartyWallet(e.target.value)}
+                  placeholder="0x..."
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={loadingCounterparty}
+                  onClick={() => void loadCounterpartyCollection(counterpartyWallet)}
+                  style={{ flexShrink: 0 }}
+                >
+                  {loadingCounterparty ? "..." : "Load"}
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--t2)" }}>
+                <span>Your Owned Cards ({offeredIds.length} selected)</span>
+                <span className="mono">{myOwnedForTrade.length} available</span>
+              </div>
+              {myOwnedForTrade.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--t3)", padding: "8px 0" }}>
+                  Rip a pack first to hold tradable OWNED cards.
+                </div>
+              ) : (
+                <div className="ax-picker-grid">
+                  {myOwnedForTrade.slice(0, 24).map((item) => (
+                    <button
+                      key={item.pullId}
+                      type="button"
+                      className={`ax-picker-chip ${offeredIds.includes(item.pullId) ? "is-selected" : ""}`}
+                      onClick={() => toggleId(offeredIds, item.pullId, setOfferedIds)}
+                    >
+                      <span className="ax-picker-chip-text">{item.card.name}</span>
+                      <span className="mono" style={{ color: "var(--gold)", flexShrink: 0 }}>
+                        ${item.card.fmvUsdc.toFixed(2)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: "grid", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--t2)" }}>
+                <span>Requested Counterparty Cards ({requestedIds.length} selected)</span>
+                <span className="mono">{counterpartyItems.length} available</span>
+              </div>
+              {counterpartyItems.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--t3)", padding: "8px 0" }}>
+                  Click Load to inspect counterparty&apos;s tradable cards.
+                </div>
+              ) : (
+                <div className="ax-picker-grid">
+                  {counterpartyItems.slice(0, 24).map((item) => (
+                    <button
+                      key={item.pullId}
+                      type="button"
+                      className={`ax-picker-chip ${requestedIds.includes(item.pullId) ? "is-selected" : ""}`}
+                      onClick={() => toggleId(requestedIds, item.pullId, setRequestedIds)}
+                    >
+                      <span className="ax-picker-chip-text">{item.card.name}</span>
+                      <span className="mono" style={{ color: "var(--gold)", flexShrink: 0 }}>
+                        ${item.card.fmvUsdc.toFixed(2)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: "grid", gap: 6 }}>
+              <label htmlFor="trade-note-input" style={{ fontSize: 11.5, color: "var(--t2)", fontWeight: 600 }}>
+                Trade Note (optional)
+              </label>
+              <input
+                id="trade-note-input"
+                className="ax-input"
+                maxLength={180}
+                value={tradeNote}
+                onChange={(e) => setTradeNote(e.target.value)}
+                placeholder="1-for-1 Sovereign swap for Binder set completion"
+              />
+            </div>
+
+            <button
+              type="button"
+              data-testid="trade-propose-btn"
+              className="btn btn-primary"
+              disabled={tradeBusy || offeredIds.length === 0 || requestedIds.length === 0}
+              onClick={() => void handleTradeSubmit()}
+            >
+              <ArrowLeftRight size={14} />
+              <span>{tradeBusy ? "Escrowing Cards..." : "Propose P2P Swap"}</span>
+            </button>
+          </div>
+
+          {/* Trade Offers List */}
+          <div className="ax-social-card-list" data-testid="trade-list">
+            {trades.length === 0 ? (
+              <div className="panel" style={{ padding: 24, textAlign: "center", color: "var(--t3)" }}>
+                No P2P trades recorded yet. Propose an atomic swap to exchange duplicate pulls.
+              </div>
+            ) : (
+              trades.map((trade) => {
+                const isCounterparty = Boolean(walletLower) && trade.counterpartyWallet.toLowerCase() === walletLower;
+                const isProposer = Boolean(walletLower) && trade.proposerWallet.toLowerCase() === walletLower;
+                const busyThis = tradeActionId === trade.tradeId;
+
+                return (
+                  <div key={trade.tradeId} className="ax-social-card" data-testid={`trade-card-${trade.tradeId}`}>
+                    <div className="ax-social-card-head">
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 800, fontSize: 14, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span className="mono">{shortAddr(trade.proposerWallet)}</span>
+                          <ArrowLeftRight size={13} style={{ color: "var(--primary)" }} />
+                          <span className="mono">{shortAddr(trade.counterpartyWallet)}</span>
+                        </div>
+                        <div className="ax-social-meta-row" style={{ marginTop: 4 }}>
+                          <span className="mono">{trade.tradeId}</span>
+                          <span>{new Date(trade.createdAt).toLocaleString()}</span>
+                        </div>
+                      </div>
+                      <span className={`ax-status-pill mono ${tradeStatusClass(trade.status)}`}>
+                        {trade.status}
+                      </span>
+                    </div>
+
+                    {trade.note && (
+                      <div style={{ fontSize: 12.5, color: "var(--t2)", fontStyle: "italic" }}>
+                        “{trade.note}”
+                      </div>
+                    )}
+
+                    <div className="ax-trade-sides">
+                      <div className="ax-trade-side-box">
+                        <div style={{ fontSize: 11, fontWeight: 700, color: "var(--t2)", textTransform: "uppercase", display: "flex", alignItems: "center", gap: 6 }}>
+                          <span>Offered ({trade.offeredItems.length})</span>
+                          {trade.status === "OPEN" && <Lock size={11} style={{ color: "#38bdf8" }} />}
+                        </div>
+                        <div className="ax-social-actions">
+                          {trade.offeredItems.map((it) => (
+                            <button
+                              key={`${trade.tradeId}-off-${it.cardInstanceId}`}
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => onSelectCard(it.cardInstanceId)}
+                            >
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                {it.card.name} (${it.card.fmvUsdc.toFixed(2)})
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="ax-trade-side-box">
+                        <div style={{ fontSize: 11, fontWeight: 700, color: "var(--t2)", textTransform: "uppercase" }}>
+                          Requested ({trade.requestedItems.length})
+                        </div>
+                        <div className="ax-social-actions">
+                          {trade.requestedItems.map((it) => (
+                            <button
+                              key={`${trade.tradeId}-req-${it.cardInstanceId}`}
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => onSelectCard(it.cardInstanceId)}
+                            >
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                {it.card.name} (${it.card.fmvUsdc.toFixed(2)})
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="ax-social-actions">
+                      {trade.status === "OPEN" && isCounterparty && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busyThis}
+                          onClick={async () => {
+                            setTradeActionId(trade.tradeId);
+                            try {
+                              await onAcceptTrade(trade.tradeId);
+                            } finally {
+                              setTradeActionId(null);
+                            }
+                          }}
+                        >
+                          <CheckCircle2 size={13} />
+                          <span>{busyThis ? "Swapping..." : "Accept Swap (+50 XP)"}</span>
+                        </button>
+                      )}
+
+                      {trade.status === "OPEN" && (isProposer || isCounterparty) && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busyThis}
+                          onClick={async () => {
+                            setTradeActionId(trade.tradeId);
+                            try {
+                              await onCancelTrade(trade.tradeId);
+                            } finally {
+                              setTradeActionId(null);
+                            }
+                          }}
+                        >
+                          <XCircle size={13} />
+                          <span>{busyThis ? "..." : isProposer ? "Cancel Offer" : "Decline"}</span>
+                        </button>
+                      )}
+
+                      {trade.walrusUrl && (
+                        <a
+                          href={trade.walrusUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-sm"
+                          style={{ textDecoration: "none" }}
+                        >
+                          <span>Walrus Receipt</span>
+                          <ExternalLink size={12} />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

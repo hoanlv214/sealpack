@@ -88,6 +88,7 @@ export interface PullRecord {
   buybackValueUsdc: number;
   buybackExpiresAt: string;
   status: "OWNED" | "BOUGHT_BACK";
+  isDemoSponsored?: boolean;
   arcPayment: {
     payer: string;
     recipient: string;
@@ -125,12 +126,16 @@ export interface TreasuryStatus {
 
 export interface VaultState {
   vaultId: string;
+  crateNumber?: number;
   title: string;
   subtitle: string;
   targetUsdc: number;
   fundedUsdc: number;
+  remainingUsdc?: number;
   progressPct: number;
   status: "SEALED" | "REVEALED";
+  hasSponsoredContributions?: boolean;
+  hasRealContributions?: boolean;
   secretCommitment: string;
   walrusSeal?: WalrusAnchor;
   walrusReveal?: WalrusAnchor;
@@ -149,19 +154,92 @@ export interface VaultState {
   maskedPrize: { rarity: string; grade: string; estimatedFmvUsdc: number } | null;
 }
 
+const AUTH_SESSION_STORAGE_KEY = "sealpack_wallet_session_v1";
+
+interface StoredAuthSession {
+  wallet: string;
+  token: string;
+  expiresAt?: string;
+}
+
+export function getStoredAuthSession(): StoredAuthSession | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredAuthSession;
+    if (!parsed?.wallet || !parsed?.token) return null;
+    if (parsed.expiresAt && Date.parse(parsed.expiresAt) <= Date.now()) {
+      window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAuthSession(session: StoredAuthSession): void {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(
+      AUTH_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        wallet: session.wallet.toLowerCase(),
+        token: session.token,
+        expiresAt: session.expiresAt,
+      }),
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearStoredAuthSession(): void {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const session = getStoredAuthSession();
+  const authHeader: Record<string, string> = session?.token
+    ? { Authorization: `Bearer ${session.token}` }
+    : {};
   const res = await fetch(url, {
     ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeader,
+      ...(init?.headers || {}),
+    },
   });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
   if (!res.ok) {
+    if (res.status === 401) {
+      clearStoredAuthSession();
+    }
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
 }
 
 export const api = {
+  requestAuthNonce: (wallet: string) =>
+    reqJson<{ ok: boolean; nonce: string; wallet: string; message: string; expiresAt: string }>("/api/auth/nonce", {
+      method: "POST",
+      body: JSON.stringify({ wallet }),
+    }),
+  verifyAuthSignature: (wallet: string, nonce: string, signature: string) =>
+    reqJson<{ ok: boolean; token: string; wallet: string; expiresAt: string }>("/api/auth/verify", {
+      method: "POST",
+      body: JSON.stringify({ wallet, nonce, signature }),
+    }),
+  logoutAuth: () => reqJson<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  getAuthMe: () => reqJson<{ ok: boolean; authenticated: boolean; wallet: string | null }>("/api/auth/me"),
   getHealth: () =>
     reqJson<{ ok: boolean; treasury: TreasuryStatus; morse: Record<string, unknown> }>("/api/health"),
   getMachines: () => reqJson<{ ok: boolean; machines: MachineSummary[] }>("/api/machines"),
@@ -259,8 +337,10 @@ export const api = {
     }>(`/api/verify/${encodeURIComponent(pullId)}${wallet ? `?wallet=${encodeURIComponent(wallet)}` : ""}`),
   getBinder: (wallet: string) =>
     reqJson<{ ok: boolean } & BinderResponse>(`/api/collection/${encodeURIComponent(wallet)}/binder`),
-  getCardDetail: (cardInstanceId: string) =>
-    reqJson<{ ok: boolean; card: CardInstanceDetail }>(`/api/cards/${encodeURIComponent(cardInstanceId)}`),
+  getCardDetail: (cardInstanceId: string, wallet?: string) =>
+    reqJson<{ ok: boolean; card: CardInstanceDetail; viewerVerifyXpClaimed?: boolean }>(
+      `/api/cards/${encodeURIComponent(cardInstanceId)}${wallet ? `?wallet=${encodeURIComponent(wallet)}` : ""}`,
+    ),
   getProgression: (wallet: string) =>
     reqJson<{ ok: boolean } & ProgressionResponse>(`/api/progression/${encodeURIComponent(wallet)}`),
   claimMission: (missionId: string, playerWallet: string) =>
@@ -330,6 +410,86 @@ export const api = {
     const qs = q.toString();
     return reqJson<{ ok: boolean } & LeaderboardResponse>(`/api/leaderboard${qs ? `?${qs}` : ""}`);
   },
+  fetchGifts: (params?: { wallet?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.wallet) q.set("wallet", params.wallet);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return reqJson<{ ok: boolean; gifts: GiftPackDTO[] }>(`/api/gifts${qs ? `?${qs}` : ""}`);
+  },
+  createGiftPack: (body: {
+    machineId: "spark" | "nova" | "sovereign";
+    quantity: 1 | 3 | 5;
+    senderWallet: string;
+    recipientWallet: string;
+    message?: string;
+    txHash?: string;
+    demoSponsored?: boolean;
+  }) =>
+    reqJson<{ ok: boolean; gift: GiftPackDTO }>("/api/gifts", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  claimGiftPack: (giftId: string, claimerWallet: string) =>
+    reqJson<{ ok: boolean; gift: GiftPackDTO }>(`/api/gifts/${encodeURIComponent(giftId)}/claim`, {
+      method: "POST",
+      body: JSON.stringify({ claimerWallet }),
+    }),
+  cancelGiftPack: (giftId: string, senderWallet: string) =>
+    reqJson<{ ok: boolean; gift: GiftPackDTO }>(`/api/gifts/${encodeURIComponent(giftId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ senderWallet }),
+    }),
+  fetchTrades: (params?: { wallet?: string; status?: TradeStatus; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.wallet) q.set("wallet", params.wallet);
+    if (params?.status) q.set("status", params.status);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return reqJson<{ ok: boolean; trades: TradeOfferDTO[] }>(`/api/trades${qs ? `?${qs}` : ""}`);
+  },
+  createTradeOffer: (body: {
+    proposerWallet: string;
+    counterpartyWallet: string;
+    offeredCardIds: string[];
+    requestedCardIds: string[];
+    note?: string;
+  }) =>
+    reqJson<{ ok: boolean; trade: TradeOfferDTO }>("/api/trades", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  acceptTradeOffer: (tradeId: string, counterpartyWallet: string) =>
+    reqJson<{ ok: boolean; trade: TradeOfferDTO }>(`/api/trades/${encodeURIComponent(tradeId)}/accept`, {
+      method: "POST",
+      body: JSON.stringify({ counterpartyWallet }),
+    }),
+  cancelTradeOffer: (tradeId: string, actorWallet: string) =>
+    reqJson<{ ok: boolean; trade: TradeOfferDTO }>(`/api/trades/${encodeURIComponent(tradeId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ actorWallet }),
+    }),
+  fetchActivityFeed: (params?: { category?: ActivityCategory; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.category) q.set("category", params.category);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return reqJson<{ ok: boolean; events: ActivityEventDTO[] }>(`/api/activity${qs ? `?${qs}` : ""}`);
+  },
+  getSlabContract: () =>
+    reqJson<{ ok: boolean; contract: SlabContractInfo }>("/api/nft/contract"),
+  mintCardOnChain: (cardInstanceId: string) =>
+    reqJson<{ ok: boolean; card: CardInstanceDetail }>(`/api/cards/${encodeURIComponent(cardInstanceId)}/mint`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  withdrawCardOnChain: (cardInstanceId: string, body: { ownerWallet: string; recipientWallet?: string }) =>
+    reqJson<{ ok: boolean; card: CardInstanceDetail }>(`/api/cards/${encodeURIComponent(cardInstanceId)}/withdraw`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  verifyCardOnChain: (cardInstanceId: string) =>
+    reqJson<{ ok: boolean; verification: OnChainVerificationResult }>(`/api/cards/${encodeURIComponent(cardInstanceId)}/onchain`),
 };
 
 export interface SetScoreBreakdown {
@@ -398,7 +558,7 @@ export interface BinderResponse {
 export interface CardInstanceDetail {
   cardInstanceId: string;
   legacyPullId: string;
-  originType: "PACK_PULL" | "VAULT_GRAIL";
+  originType: "PACK_PULL" | "VAULT_GRAIL" | "GIFT_PULL";
   collectionId: string;
   cardDefinitionId: string;
   machineId: string;
@@ -412,11 +572,29 @@ export interface CardInstanceDetail {
   buybackExpiresAt: string;
   initialOwnerWallet: string;
   currentOwnerWallet: string | null;
-  ownershipState: "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" | "WITHDRAW_PENDING" | "WITHDRAWN";
+  ownershipState: "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" | "WITHDRAW_PENDING" | "WITHDRAWN" | "TRADE_PENDING";
+  isDemoSponsored?: boolean;
   mintStatus: "NONE" | "MINT_PENDING" | "MINTED_ONCHAIN";
   erc721Contract: string | null;
   erc721TokenId: string | null;
   mintTxHash: string | null;
+  vaultId: string;
+  gradingCompany: string;
+  gradingId: string;
+  genericGrade: number;
+  parallelLabel: string;
+  releaseYear: number;
+  nftStandard: string;
+  blockchainName: string;
+  chainId: number;
+  tokenUri: string | null;
+  mintExplorerUrl: string | null;
+  tokenExplorerUrl: string | null;
+  contractExplorerUrl: string | null;
+  withdrawTxHash: string | null;
+  withdrawExplorerUrl: string | null;
+  burnTxHash: string | null;
+  custodyMode: "VAULT_CUSTODY" | "EXTERNAL_WALLET" | "BURNED_RECLAIMED";
   arcRevealTxHash: string;
   slotCommitment: string;
   entropyDigest: string;
@@ -449,7 +627,7 @@ export interface CardInstanceDetail {
   }>;
   proofs: Array<{
     proofId: string;
-    proofKind: "POOL_SEAL" | "REVEAL_RECEIPT" | "BUYBACK_RECEIPT" | "BATTLE_RECEIPT";
+    proofKind: "POOL_SEAL" | "REVEAL_RECEIPT" | "BUYBACK_RECEIPT" | "BATTLE_RECEIPT" | "GIFT_RECEIPT" | "TRADE_RECEIPT";
     proofStatus: "STAGED" | "ANCHORED" | "VERIFIED" | "FAILED";
     receiptContentSha256: string;
     walrusBlobId: string | null;
@@ -586,4 +764,108 @@ export interface LeaderboardResponse {
   totalCollectors: number;
   entries: LeaderboardEntry[];
   viewerEntry: LeaderboardEntry | null;
+}
+
+export type GiftStatus = "PENDING" | "CLAIMED" | "OPENED" | "CANCELLED" | "EXPIRED" | "REFUNDED";
+
+export interface GiftPackDTO {
+  giftId: string;
+  machineId: "spark" | "nova" | "sovereign";
+  quantity: 1 | 3 | 5;
+  totalCostUsdc: number;
+  senderWallet: string;
+  recipientWallet: string;
+  message: string | null;
+  arcTxHash: string;
+  arcBlockNumber: number;
+  arcExplorerUrl: string;
+  sponsored: boolean;
+  status: GiftStatus;
+  claimedByWallet: string | null;
+  expiresAt: string;
+  claimedAt: string | null;
+  openedAt: string | null;
+  cancelledAt: string | null;
+  revealedCards: Array<{
+    cardInstanceId: string;
+    card: CardTemplate;
+    slotIndex: number;
+    poolId: string;
+  }>;
+  receiptContentSha256: string | null;
+  walrusBlobId: string | null;
+  walrusBlobSha256: string | null;
+  walrusUrl: string | null;
+  createdAt: string;
+}
+
+export type TradeStatus = "OPEN" | "ACCEPTED" | "CANCELLED" | "EXPIRED";
+
+export interface TradeItemDTO {
+  cardInstanceId: string;
+  side: "OFFERED" | "REQUESTED";
+  isActive: boolean;
+  ownershipState: CardInstanceDetail["ownershipState"];
+  currentOwnerWallet: string | null;
+  card: CardTemplate;
+  slotIndex: number;
+  poolId: string;
+}
+
+export interface TradeOfferDTO {
+  tradeId: string;
+  proposerWallet: string;
+  counterpartyWallet: string;
+  status: TradeStatus;
+  note: string | null;
+  expiresAt: string;
+  receiptContentSha256: string | null;
+  walrusBlobId: string | null;
+  walrusBlobSha256: string | null;
+  walrusUrl: string | null;
+  createdAt: string;
+  settledAt: string | null;
+  offeredItems: TradeItemDTO[];
+  requestedItems: TradeItemDTO[];
+}
+
+export type ActivityCategory = "all" | "pulls" | "battles" | "gifts" | "trades";
+
+export interface ActivityEventDTO {
+  activityId: string;
+  kind: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_SETTLED" | "GIFT_SENT" | "GIFT_OPENED" | "TRADE_SETTLED";
+  category: Exclude<ActivityCategory, "all">;
+  actorWallet: string;
+  counterpartyWallet: string | null;
+  title: string;
+  subtitle: string;
+  amountUsdc: number | null;
+  primaryCardInstanceId: string | null;
+  referenceId: string;
+  walrusBlobId: string | null;
+  createdAt: string;
+}
+
+export interface SlabContractInfo {
+  enabled: boolean;
+  contractAddress: string | null;
+  standard: "ERC-721";
+  blockchainName: string;
+  chainId: number;
+  vaultCustodian: string | null;
+  contractExplorerUrl: string | null;
+}
+
+export interface OnChainVerificationResult {
+  verified: boolean;
+  contractAddress: string;
+  tokenId: string;
+  onChainOwner: string | null;
+  burned: boolean;
+  tokenUri: string | null;
+  vaultId: string | null;
+  gradingId: string | null;
+  walrusSealSha256: string | null;
+  contractExplorerUrl: string;
+  tokenExplorerUrl: string;
 }

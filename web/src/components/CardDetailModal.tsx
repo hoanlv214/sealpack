@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Clock, Coins, ExternalLink, ShieldAlert, ShieldCheck, Sparkles, X } from "lucide-react";
+import { CheckCircle2, Clock, Coins, ExternalLink, ShieldAlert, Sparkles, X } from "lucide-react";
 import { toast } from "sonner";
 import { api, type CardInstanceDetail } from "../services/api";
 import { CardSlab } from "./CardArtwork";
+import { VerifyPanel } from "./VerifyPanel";
 import { friendlyError } from "../utils/errors";
 
 interface CardDetailModalProps {
@@ -12,6 +13,7 @@ interface CardDetailModalProps {
   onClose: () => void;
   onBuyback?: (pullId: string) => Promise<void>;
   onUpdated?: () => void;
+  onOpenFullPage?: (cardInstanceId: string) => void;
 }
 
 export function CardDetailModal({
@@ -21,56 +23,31 @@ export function CardDetailModal({
   onClose,
   onBuyback,
   onUpdated,
+  onOpenFullPage,
 }: CardDetailModalProps) {
   const [loading, setLoading] = useState(true);
-  const [verifying, setVerifying] = useState(false);
   const [buyingBack, setBuyingBack] = useState(false);
   const [detail, setDetail] = useState<CardInstanceDetail | null>(null);
-  const [verifyMessage, setVerifyMessage] = useState<string>("");
+  const [xpClaimed, setXpClaimed] = useState(false);
   const [error, setError] = useState("");
 
   const loadDetail = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const res = await api.getCardDetail(cardInstanceId);
+      const res = await api.getCardDetail(cardInstanceId, viewerWallet);
       setDetail(res.card);
+      setXpClaimed(Boolean(res.viewerVerifyXpClaimed));
     } catch (e) {
       setError(friendlyError(e, "Failed to load card provenance details"));
     } finally {
       setLoading(false);
     }
-  }, [cardInstanceId]);
+  }, [cardInstanceId, viewerWallet]);
 
   useEffect(() => {
     void loadDetail();
   }, [loadDetail]);
-
-  const handleVerifyProof = async () => {
-    if (!detail) return;
-    setVerifying(true);
-    setVerifyMessage("");
-    try {
-      const res = await api.verifyPull(detail.cardInstanceId, viewerWallet);
-      const statusTxt = res.verified
-        ? `Proof verified!${res.progressionUpdated ? " (+15 XP awarded)" : " (already verified by this wallet)"}`
-        : "Staged or partial proof: commitment matched, awaiting Walrus blob anchor.";
-      setVerifyMessage(statusTxt);
-      if (res.verified) {
-        toast.success(statusTxt);
-      } else {
-        toast.info(statusTxt);
-      }
-      await loadDetail();
-      onUpdated?.();
-    } catch (e) {
-      const msg = friendlyError(e, "Proof verification failed");
-      setVerifyMessage(msg);
-      toast.error(msg);
-    } finally {
-      setVerifying(false);
-    }
-  };
 
   const handleTriggerBuyback = async () => {
     if (!detail || !onBuyback) return;
@@ -135,13 +112,17 @@ export function CardDetailModal({
                             ? "rgba(16, 185, 129, 0.14)"
                             : detail.ownershipState === "BUYBACK_PENDING"
                               ? "rgba(245, 158, 11, 0.16)"
-                              : "rgba(148, 163, 184, 0.12)",
+                              : detail.ownershipState === "TRADE_PENDING"
+                                ? "rgba(56, 189, 248, 0.16)"
+                                : "rgba(148, 163, 184, 0.12)",
                         color:
                           detail.ownershipState === "OWNED"
                             ? "#34d399"
                             : detail.ownershipState === "BUYBACK_PENDING"
                               ? "#fbbf24"
-                              : "var(--t2)",
+                              : detail.ownershipState === "TRADE_PENDING"
+                                ? "#38bdf8"
+                                : "var(--t2)",
                       }}
                     >
                       Ownership: {detail.ownershipState}
@@ -153,11 +134,26 @@ export function CardDetailModal({
                         padding: "3px 8px",
                         borderRadius: 999,
                         border: "1px solid var(--bdr)",
-                        background: "rgba(255,255,255,0.04)",
-                        color: "var(--t2)",
+                        background: detail.mintStatus === "MINTED_ONCHAIN" ? "rgba(199, 242, 132, 0.14)" : "rgba(255,255,255,0.04)",
+                        color: detail.mintStatus === "MINTED_ONCHAIN" ? "var(--primary)" : "var(--t2)",
                       }}
                     >
-                      Mint: {detail.mintStatus === "NONE" ? "Vaulted (Off-chain)" : detail.mintStatus}
+                      {detail.mintStatus === "MINTED_ONCHAIN" && detail.erc721TokenId
+                        ? `ERC-721 #${detail.erc721TokenId}`
+                        : `Mint: ${detail.mintStatus === "NONE" ? "Vaulted (Pre-Mint)" : detail.mintStatus}`}
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        padding: "3px 8px",
+                        borderRadius: 999,
+                        border: "1px solid var(--bdr)",
+                        background: "rgba(255,255,255,0.04)",
+                        color: "var(--t3)",
+                      }}
+                    >
+                      Vault: {detail.vaultId}
                     </span>
                   </div>
                   <h4 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>{detail.card.name}</h4>
@@ -187,16 +183,22 @@ export function CardDetailModal({
 
                 {/* Action buttons */}
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    data-testid="detail-verify-btn"
-                    className="btn btn-primary btn-sm"
-                    disabled={verifying}
-                    onClick={handleVerifyProof}
-                  >
-                    <ShieldCheck size={14} />
-                    <span>{verifying ? "Verifying..." : "Verify Proof (+15 XP)"}</span>
-                  </button>
+                  {detail.ownershipState === "TRADE_PENDING" && (
+                    <div
+                      className="mono"
+                      data-testid="detail-trade-lock-note"
+                      style={{
+                        fontSize: 11.5,
+                        padding: "6px 10px",
+                        borderRadius: 10,
+                        border: "1px solid rgba(56, 189, 248, 0.35)",
+                        background: "rgba(56, 189, 248, 0.08)",
+                        color: "#7dd3fc",
+                      }}
+                    >
+                      Escrowed in an open P2P trade offer. Instant buyback is locked until the swap settles or cancels.
+                    </div>
+                  )}
 
                   {detail.ownershipState === "OWNED" && onBuyback && (
                     <button
@@ -221,13 +223,45 @@ export function CardDetailModal({
                       Arc Reveal Tx <ExternalLink size={12} />
                     </a>
                   )}
+
+                  {detail.tokenExplorerUrl && (
+                    <a
+                      href={detail.tokenExplorerUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-sm"
+                      style={{ textDecoration: "none" }}
+                    >
+                      ArcScan NFT #{detail.erc721TokenId} <ExternalLink size={12} />
+                    </a>
+                  )}
+
+                  <button
+                    type="button"
+                    data-testid="detail-view-full-page-btn"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      onClose();
+                      if (onOpenFullPage) {
+                        onOpenFullPage(detail.cardInstanceId);
+                      } else {
+                        window.location.hash = `#/items/${encodeURIComponent(detail.cardInstanceId)}`;
+                      }
+                    }}
+                  >
+                    View full page <ExternalLink size={12} />
+                  </button>
                 </div>
 
-                {verifyMessage && (
-                  <div className="mono" style={{ fontSize: 11.5, color: "var(--primary)" }}>
-                    {verifyMessage}
-                  </div>
-                )}
+                <VerifyPanel
+                  detail={detail}
+                  viewerWallet={viewerWallet}
+                  xpClaimed={xpClaimed}
+                  onVerified={async () => {
+                    await loadDetail();
+                    onUpdated?.();
+                  }}
+                />
               </div>
             </div>
 

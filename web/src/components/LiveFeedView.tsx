@@ -1,94 +1,230 @@
-import { ExternalLink, ShieldCheck } from "lucide-react";
-import type { PullRecord } from "../services/api";
+import { Activity, ArrowLeftRight, ExternalLink, Gift, Layers, PackageOpen, RefreshCw, Swords } from "lucide-react";
+import type { ActivityCategory, ActivityEventDTO, PullRecord } from "../services/api";
+import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
 
-const RARITY_COLOR: Record<string, string> = {
-  common: "#94a3b8",
-  uncommon: "#10b981",
-  rare: "#3b82f6",
-  epic: "#a855f7",
-  mythic: "#f59e0b",
-};
+interface LiveFeedViewProps {
+  items: PullRecord[];
+  activityEvents?: ActivityEventDTO[];
+  activeCategory?: ActivityCategory;
+  onCategoryChange?: (category: ActivityCategory) => void;
+  onRefreshActivity?: () => void;
+  onOpenProof: (pullId: string) => void;
+  onSelectCard?: (cardInstanceId: string) => void;
+}
+
+const CATEGORIES: Array<{ id: ActivityCategory; label: string }> = [
+  { id: "all", label: "All Events" },
+  { id: "pulls", label: "Packs & Vault" },
+  { id: "battles", label: "Battles" },
+  { id: "gifts", label: "Gifts" },
+  { id: "trades", label: "Trades" },
+];
+
+function CategoryIcon({ category }: { category: ActivityEventDTO["category"] }) {
+  if (category === "battles") return <Swords size={15} style={{ color: "#fb7185", flexShrink: 0 }} />;
+  if (category === "gifts") return <Gift size={15} style={{ color: "#38bdf8", flexShrink: 0 }} />;
+  if (category === "trades") return <ArrowLeftRight size={15} style={{ color: "#34d399", flexShrink: 0 }} />;
+  return <PackageOpen size={15} style={{ color: "var(--primary)", flexShrink: 0 }} />;
+}
 
 export function LiveFeedView({
   items,
+  activityEvents = [],
+  activeCategory = "all",
+  onCategoryChange,
+  onRefreshActivity,
   onOpenProof,
-}: {
-  items: PullRecord[];
-  onOpenProof: (pullId: string) => void;
-}) {
+  onSelectCard,
+}: LiveFeedViewProps) {
+  const showUnified = activityEvents.length > 0 || activeCategory !== "all";
+
   return (
-    <div className="panel">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-        <div>
-          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>Live Global Pull Feed</h2>
-          <p style={{ margin: "3px 0 0", fontSize: 12.5, color: "var(--t2)" }}>
-            Every rip is verified against pre-sealed Walrus pool commitments and Arc block entropy.
-          </p>
+    <div className="ax-social-shell" data-testid="activity-feed-view">
+      <div className="panel ax-toolbar-card">
+        <div className="ax-toolbar-head">
+          <div style={{ minWidth: 0 }}>
+            <h2 className="ax-title" style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
+              <Activity size={18} style={{ color: "var(--primary)", flexShrink: 0 }} />
+              <span>Unified Activity Feed</span>
+            </h2>
+            <p className="ax-subtitle" style={{ margin: "4px 0 0" }}>
+              Live on-chain Arc settlements + Walrus verification trail across Packs, Grail Vault, Battles, Gift Packs, and P2P Swaps.
+            </p>
+          </div>
+
+          <div className="ax-social-tabs">
+            {CATEGORIES.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                data-testid={`activity-filter-${cat.id}`}
+                className={`btn btn-sm ${activeCategory === cat.id ? "btn-primary" : ""}`}
+                onClick={() => {
+                  soundEngine.playClick();
+                  onCategoryChange?.(cat.id);
+                }}
+              >
+                {cat.label}
+              </button>
+            ))}
+            {onRefreshActivity && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  soundEngine.playClick();
+                  onRefreshActivity();
+                }}
+                aria-label="Refresh activity feed"
+              >
+                <RefreshCw size={14} />
+              </button>
+            )}
+          </div>
         </div>
-        <span className="mono" style={{ fontSize: 12, color: "var(--t3)" }}>{items.length} recent pulls</span>
       </div>
 
-      {items.length === 0 ? (
-        <div style={{ padding: 32, textAlign: "center", color: "var(--t2)" }}>
-          No pulls recorded yet. Rip the first pack!
+      {showUnified ? (
+        <div className="ax-activity-list" data-testid="unified-activity-list">
+          {activityEvents.length === 0 ? (
+            <div className="panel" style={{ padding: 28, textAlign: "center", color: "var(--t3)" }}>
+              No activity events found for this category yet.
+            </div>
+          ) : (
+            activityEvents.map((ev) => (
+              <div key={ev.activityId} className="ax-activity-row" data-testid={`activity-row-${ev.category}`}>
+                <div className="ax-activity-main">
+                  <CategoryIcon category={ev.category} />
+                  <div className="ax-activity-text">
+                    <div className="ax-activity-summary" title={`${ev.title} — ${ev.subtitle}`}>
+                      {ev.title} · <span style={{ fontWeight: 400, color: "var(--t2)" }}>{ev.subtitle}</span>
+                    </div>
+                    <div className="ax-social-meta-row">
+                      <span className="mono" style={{ textTransform: "uppercase", color: "var(--t3)" }}>
+                        {ev.kind}
+                      </span>
+                      <span className="mono">{shortAddr(ev.actorWallet)}</span>
+                      {ev.counterpartyWallet && (
+                        <span className="mono">→ {shortAddr(ev.counterpartyWallet)}</span>
+                      )}
+                      <span>{new Date(ev.createdAt).toLocaleString()}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="ax-activity-right">
+                  {typeof ev.amountUsdc === "number" && ev.amountUsdc > 0 && (
+                    <span className="mono" style={{ fontSize: 12, fontWeight: 700, color: "var(--gold)" }}>
+                      ${ev.amountUsdc.toFixed(2)} USDC
+                    </span>
+                  )}
+
+                  {ev.primaryCardInstanceId && onSelectCard && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onSelectCard(ev.primaryCardInstanceId!)}
+                    >
+                      <Layers size={12} />
+                      <span>Inspect Card</span>
+                    </button>
+                  )}
+
+                  {ev.walrusBlobId && (
+                    <a
+                      href={`https://aggregator.walrus-testnet.walrus.space/v1/blobs/${encodeURIComponent(ev.walrusBlobId)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-sm"
+                      style={{ textDecoration: "none" }}
+                    >
+                      <span>Walrus</span>
+                      <ExternalLink size={12} />
+                    </a>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
         </div>
       ) : (
-        <div style={{ overflowX: "auto" }}>
-          <table className="odds-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Collector</th>
-                <th>Slab Pulled</th>
-                <th>Rarity</th>
-                <th>FMV</th>
-                <th>Settlement</th>
-                <th>Audit</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((p) => (
-                <tr key={p.pullId}>
-                  <td className="mono" style={{ fontSize: 11.5, color: "var(--t3)" }}>
-                    {new Date(p.createdAt).toLocaleTimeString()}
-                  </td>
-                  <td className="mono">{shortAddr(p.ownerWallet)}</td>
-                  <td>
-                    <div style={{ fontWeight: 700 }}>{p.card.name}</div>
-                    <div className="mono" style={{ fontSize: 11, color: "var(--t3)" }}>
-                      {p.machineId.toUpperCase()} · Slot #{p.slotIndex + 1}
-                    </div>
-                  </td>
-                  <td>
-                    <span className="mono" style={{ fontWeight: 700, color: RARITY_COLOR[p.card.rarity] || "#fff" }}>
-                      {p.card.rarity.toUpperCase()}
-                    </span>
-                  </td>
-                  <td className="mono" style={{ fontWeight: 700 }}>${p.card.fmvUsdc.toFixed(2)}</td>
-                  <td className="mono" style={{ fontSize: 11.5 }}>
-                    <a href={p.arcPayment.explorerUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
-                      Arc Pay <ExternalLink size={10} style={{ display: "inline" }} />
-                    </a>
-                    {p.arcBuyback && (
-                      <>
-                        {" · "}
-                        <a href={p.arcBuyback.explorerUrl} target="_blank" rel="noopener noreferrer" className="tx-link" style={{ color: "#fbbf24" }}>
-                          Buyback <ExternalLink size={10} style={{ display: "inline" }} />
-                        </a>
-                      </>
-                    )}
-                  </td>
-                  <td>
-                    <button type="button" className="btn btn-sm" onClick={() => onOpenProof(p.pullId)}>
-                      <ShieldCheck size={12} style={{ color: "var(--accent-2)" }} />
-                      <span>Verify</span>
-                    </button>
-                  </td>
+        <div className="panel" style={{ padding: 20 }}>
+          <h3 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 700 }}>Global Pulls & Instant Buybacks</h3>
+          <div style={{ overflowX: "auto" }}>
+            <table className="odds-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Machine / Slot</th>
+                  <th>Card</th>
+                  <th>FMV</th>
+                  <th>Owner</th>
+                  <th>Status</th>
+                  <th>Arc / Walrus</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {items.map((p) => (
+                  <tr key={p.pullId}>
+                    <td style={{ fontSize: 11, color: "var(--t3)" }}>
+                      {new Date(p.createdAt).toLocaleTimeString()}
+                    </td>
+                    <td>
+                      <strong style={{ textTransform: "uppercase" }}>{p.machineId}</strong>
+                      <div style={{ fontSize: 10, color: "var(--t3)" }}>Slot #{p.slotIndex + 1}</div>
+                    </td>
+                    <td>
+                      <strong>{p.card.name}</strong>
+                      <div style={{ fontSize: 11, color: "var(--t3)" }}>
+                        {p.card.rarity.toUpperCase()} · {p.card.grade}
+                      </div>
+                    </td>
+                    <td className="mono" style={{ fontWeight: 700 }}>${p.card.fmvUsdc.toFixed(2)}</td>
+                    <td className="mono">{shortAddr(p.ownerWallet)}</td>
+                    <td>
+                      <span
+                        className="mono"
+                        style={{
+                          color: p.status === "OWNED" ? "var(--primary)" : "var(--gold)",
+                          fontWeight: 700,
+                        }}
+                      >
+                        {p.status}
+                      </span>
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <a
+                          className="tx-link"
+                          href={p.arcPayment.explorerUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          Arc
+                        </a>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ padding: "3px 8px", fontSize: 10 }}
+                          onClick={() => onOpenProof(p.pullId)}
+                        >
+                          Proof
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {items.length === 0 && (
+                  <tr>
+                    <td colSpan={7} style={{ textAlign: "center", padding: 28, color: "var(--t3)" }}>
+                      No activity recorded yet. Rip a pack to see live verification telemetry.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>

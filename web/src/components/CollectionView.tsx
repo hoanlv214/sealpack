@@ -16,6 +16,7 @@ interface CollectionViewProps {
   onBuyback: (pullId: string) => Promise<void>;
   onOpenProof: (pullId: string) => void;
   onPortfolioChanged?: () => void;
+  onEnsureSession?: () => Promise<string | void>;
 }
 
 export function CollectionView({
@@ -27,6 +28,7 @@ export function CollectionView({
   onBuyback,
   onOpenProof,
   onPortfolioChanged,
+  onEnsureSession,
 }: CollectionViewProps) {
   const [subTab, setSubTab] = useState<"inventory" | "binder" | "missions">("inventory");
   const [filter, setFilter] = useState<"ALL" | "OWNED" | "BOUGHT_BACK">("ALL");
@@ -102,6 +104,7 @@ export function CollectionView({
 
   const handleClaimMission = async (missionId: string) => {
     if (!hasValidWallet) return;
+    if (onEnsureSession) await onEnsureSession();
     const res = await api.claimMission(missionId, walletAddress);
     setProgression(res.progression);
     onPortfolioChanged?.();
@@ -109,6 +112,7 @@ export function CollectionView({
 
   const handleEquipCosmetic = async (cosmeticId: string) => {
     if (!hasValidWallet) return;
+    if (onEnsureSession) await onEnsureSession();
     const res = await api.equipCosmetic(cosmeticId, walletAddress);
     setProgression(res);
   };
@@ -328,21 +332,42 @@ export function CollectionView({
                     <span style={{ color: pull.status === "OWNED" ? "#34d399" : "var(--t3)" }}>
                       {pull.status === "OWNED" ? "HELD IN VAULT" : "BOUGHT BACK"}
                     </span>
-                    <span>Buyback ${pull.buybackValueUsdc.toFixed(4)}</span>
+                    <span>
+                      {pull.buybackValueUsdc > 0 && !(pull.isDemoSponsored && pull.poolId.startsWith("vault_"))
+                        ? `Buyback $${pull.buybackValueUsdc.toFixed(4)}`
+                        : "Collectible Only"}
+                    </span>
                   </div>
 
                   <div style={{ display: "flex", gap: 8 }}>
                     {pull.status === "OWNED" ? (
-                      <button
-                        type="button"
-                        className="btn btn-gold btn-sm"
-                        style={{ flex: 1 }}
-                        disabled={busyId === pull.pullId}
-                        onClick={() => triggerBuyback(pull.pullId)}
-                      >
-                        <Coins size={13} />
-                        <span>{busyId === pull.pullId ? "Paying..." : "Instant Sell"}</span>
-                      </button>
+                      pull.buybackValueUsdc > 0 && !(pull.isDemoSponsored && pull.poolId.startsWith("vault_")) ? (
+                        <button
+                          type="button"
+                          className="btn btn-gold btn-sm"
+                          style={{ flex: 1 }}
+                          disabled={busyId === pull.pullId}
+                          onClick={() => triggerBuyback(pull.pullId)}
+                        >
+                          <Coins size={13} />
+                          <span>{busyId === pull.pullId ? "Paying..." : "Instant Sell"}</span>
+                        </button>
+                      ) : (
+                        <span
+                          className="mono"
+                          style={{
+                            flex: 1,
+                            fontSize: 10.5,
+                            padding: "5px 8px",
+                            borderRadius: 8,
+                            border: "1px solid var(--bdr)",
+                            color: "var(--t3)",
+                            textAlign: "center",
+                          }}
+                        >
+                          Buyback N/A (Sponsored)
+                        </span>
+                      )
                     ) : pull.arcBuyback ? (
                       <a
                         href={pull.arcBuyback.explorerUrl}

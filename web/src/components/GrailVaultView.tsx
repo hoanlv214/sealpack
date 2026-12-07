@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CheckCircle2, ExternalLink, Lock, RefreshCw, Sparkles, Unlock, Users } from "lucide-react";
+import { CheckCircle2, ExternalLink, History, Lock, RefreshCw, ShieldAlert, Sparkles, Unlock, Users } from "lucide-react";
 import type { TreasuryStatus, VaultState } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
@@ -7,6 +7,7 @@ import { friendlyError } from "../utils/errors";
 
 interface GrailVaultViewProps {
   vault: VaultState | null;
+  archivedVaults?: VaultState[];
   treasury: TreasuryStatus | null;
   walletAddress: string;
   onContributeWallet: (vaultId: string, amountUsdc: number) => Promise<void>;
@@ -16,6 +17,7 @@ interface GrailVaultViewProps {
 
 export function GrailVaultView({
   vault,
+  archivedVaults = [],
   treasury,
   walletAddress,
   onContributeWallet,
@@ -24,6 +26,7 @@ export function GrailVaultView({
 }: GrailVaultViewProps) {
   const [amount, setAmount] = useState(0.5);
   const [busy, setBusy] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
   const [err, setErr] = useState("");
 
   if (!vault) {
@@ -31,8 +34,11 @@ export function GrailVaultView({
   }
 
   const isRevealed = vault.status === "REVEALED";
+  const crateNum = vault.crateNumber || 1;
   const remaining = Math.max(0, Math.round((vault.targetUsdc - vault.fundedUsdc) * 1000) / 1000);
   const sealThresholds = [25, 50, 75, 100];
+  const hasSponsored = Boolean(vault.hasSponsoredContributions || vault.contributions.some((c) => c.arcPayment?.sponsored));
+  const hasReal = Boolean(vault.hasRealContributions || vault.contributions.some((c) => !c.arcPayment?.sponsored));
 
   const handleAction = async (sponsored: boolean) => {
     setBusy(true);
@@ -51,225 +57,365 @@ export function GrailVaultView({
     }
   };
 
+  const handleReset = async () => {
+    if (resetBusy || busy) return;
+    setResetBusy(true);
+    setErr("");
+    try {
+      await onResetVault();
+    } catch (e) {
+      setErr(friendlyError(e, "Failed to rotate Grail Crate"));
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-      <section className="panel">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-          <span
-            className="mono"
-            style={{
-              fontSize: 11,
-              padding: "4px 9px",
-              borderRadius: 999,
-              background: isRevealed ? "rgba(16,185,129,0.14)" : "rgba(245,158,11,0.14)",
-              color: isRevealed ? "#34d399" : "#fbbf24",
-              border: `1px solid ${isRevealed ? "rgba(16,185,129,0.35)" : "rgba(245,158,11,0.35)"}`,
-            }}
-          >
-            {isRevealed ? "UNSEALED · WALRUS REV 1" : "LOCKED · MORSE SEAL REV 0"}
-          </span>
-          <span className="mono" style={{ fontSize: 12, color: "var(--t3)" }}>
-            Goal: ${vault.targetUsdc.toFixed(2)} USDC
-          </span>
-        </div>
-
-        <h2 style={{ margin: "12px 0 4px", fontSize: 22, fontWeight: 800 }}>{vault.title}</h2>
-        <p style={{ margin: 0, fontSize: 13, color: "var(--t2)" }}>{vault.subtitle}</p>
-
-        {/* Progress & 4 Seal Locks */}
-        <div style={{ marginTop: 18 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }} className="mono">
-            <span>
-              Funded: <strong style={{ color: "var(--accent-2)" }}>${vault.fundedUsdc.toFixed(2)}</strong> / $
-              {vault.targetUsdc.toFixed(2)} USDC
-            </span>
-            <strong>{vault.progressPct.toFixed(1)}%</strong>
-          </div>
-          <div className="vault-progress-track">
-            <div className="vault-progress-fill" style={{ width: `${vault.progressPct}%` }} />
-          </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
-            {sealThresholds.map((pct, i) => {
-              const broken = vault.progressPct >= pct;
-              return (
-                <div
-                  key={pct}
-                  style={{
-                    padding: "8px 6px",
-                    borderRadius: 10,
-                    border: `1px solid ${broken ? "rgba(16,185,129,0.4)" : "var(--bdr)"}`,
-                    background: broken ? "rgba(16,185,129,0.1)" : "rgba(255,255,255,0.02)",
-                    textAlign: "center",
-                    fontSize: 11,
-                  }}
-                  className="mono"
-                >
-                  {broken ? (
-                    <Unlock size={13} style={{ color: "#34d399", marginBottom: 3 }} />
-                  ) : (
-                    <Lock size={13} style={{ color: "var(--t3)", marginBottom: 3 }} />
-                  )}
-                  <div>Seal {i + 1} ({pct}%)</div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {!isRevealed ? (
-          <div style={{ marginTop: 18 }}>
-            <div style={{ fontSize: 12, color: "var(--t2)", marginBottom: 8 }}>Choose Arc USDC Contribution</div>
-            <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-              {[0.25, 0.5, 1.0].map((val) => (
-                <button
-                  key={val}
-                  type="button"
-                  className={`btn btn-sm ${amount === val ? "btn-primary" : ""}`}
-                  onClick={() => setAmount(val)}
-                >
-                  ${val.toFixed(2)} USDC
-                </button>
-              ))}
-            </div>
-
-            {err ? <div style={{ color: "#fda4af", fontSize: 12.5, marginBottom: 10 }}>{err}</div> : null}
-
-            <div style={{ display: "grid", gap: 10 }}>
-              <button
-                type="button"
-                className="btn btn-gold"
-                disabled={busy}
-                onClick={() => handleAction(false)}
+    <div style={{ display: "grid", gap: 20 }}>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        <section className="panel">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 11,
+                  padding: "4px 9px",
+                  borderRadius: 999,
+                  background: isRevealed ? "rgba(16,185,129,0.14)" : "rgba(245,158,11,0.14)",
+                  color: isRevealed ? "#34d399" : "#fbbf24",
+                  border: `1px solid ${isRevealed ? "rgba(16,185,129,0.35)" : "rgba(245,158,11,0.35)"}`,
+                }}
               >
-                <Sparkles size={15} />
-                <span>
-                  {busy
-                    ? "Settling Arc Contribution..."
-                    : walletAddress
-                      ? `Contribute $${Math.min(amount, Math.max(0.05, remaining)).toFixed(2)} USDC (Arc Wallet)`
-                      : `Connect Wallet & Fund Vault`}
+                CRATE #{crateNum} · {isRevealed ? "UNSEALED · WALRUS REV 1" : "LOCKED · MORSE SEAL REV 0"}
+              </span>
+              {hasSponsored ? (
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 10.5,
+                    padding: "3px 8px",
+                    borderRadius: 999,
+                    background: "rgba(56,189,248,0.12)",
+                    color: "#7dd3fc",
+                    border: "1px solid rgba(56,189,248,0.3)",
+                  }}
+                >
+                  Testnet Sponsored · Collectible Only
                 </span>
-              </button>
-
-              {treasury?.sponsoredDemoAvailable ? (
-                <button type="button" className="btn" disabled={busy} onClick={() => handleAction(true)}>
-                  <CheckCircle2 size={15} style={{ color: "var(--accent-2)" }} />
-                  <span>
-                    Quick Testnet Fund (${Math.min(0.5, Math.max(0.05, remaining)).toFixed(2)} Sponsored Arc Tx)
-                  </span>
-                </button>
+              ) : hasReal ? (
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 10.5,
+                    padding: "3px 8px",
+                    borderRadius: 999,
+                    background: "rgba(16,185,129,0.12)",
+                    color: "#6ee7b7",
+                    border: "1px solid rgba(16,185,129,0.3)",
+                  }}
+                >
+                  Real Arc USDC Pool
+                </span>
               ) : null}
             </div>
+            <span className="mono" style={{ fontSize: 12, color: "var(--t3)" }}>
+              Goal: ${vault.targetUsdc.toFixed(2)} USDC
+            </span>
           </div>
-        ) : (
-          <div style={{ marginTop: 18, display: "grid", gap: 10 }}>
+
+          <h2 style={{ margin: "12px 0 4px", fontSize: 22, fontWeight: 800 }}>
+            {vault.title}
+          </h2>
+          <p style={{ margin: 0, fontSize: 13, color: "var(--t2)" }}>{vault.subtitle}</p>
+          <div className="mono" style={{ fontSize: 10.5, color: "var(--t3)", marginTop: 4 }}>
+            Vault ID: {vault.vaultId}
+          </div>
+
+          {/* Progress & 4 Seal Locks */}
+          <div style={{ marginTop: 18 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }} className="mono">
+              <span>
+                Funded: <strong style={{ color: "var(--accent-2)" }}>${vault.fundedUsdc.toFixed(2)}</strong> / $
+                {vault.targetUsdc.toFixed(2)} USDC
+              </span>
+              <strong>{vault.progressPct.toFixed(1)}%</strong>
+            </div>
+            <div className="vault-progress-track">
+              <div className="vault-progress-fill" style={{ width: `${vault.progressPct}%` }} />
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
+              {sealThresholds.map((pct, i) => {
+                const broken = vault.progressPct >= pct;
+                return (
+                  <div
+                    key={pct}
+                    style={{
+                      padding: "8px 6px",
+                      borderRadius: 10,
+                      border: `1px solid ${broken ? "rgba(16,185,129,0.4)" : "var(--bdr)"}`,
+                      background: broken ? "rgba(16,185,129,0.1)" : "rgba(255,255,255,0.02)",
+                      textAlign: "center",
+                      fontSize: 11,
+                    }}
+                    className="mono"
+                  >
+                    {broken ? (
+                      <Unlock size={13} style={{ color: "#34d399", marginBottom: 3 }} />
+                    ) : (
+                      <Lock size={13} style={{ color: "var(--t3)", marginBottom: 3 }} />
+                    )}
+                    <div>Seal {i + 1} ({pct}%)</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {!isRevealed ? (
+            <div style={{ marginTop: 18 }}>
+              <div style={{ fontSize: 12, color: "var(--t2)", marginBottom: 8 }}>Choose Arc USDC Contribution</div>
+              <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+                {[0.25, 0.5, 1.0].map((val) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={`btn btn-sm ${amount === val ? "btn-primary" : ""}`}
+                    onClick={() => setAmount(val)}
+                  >
+                    ${val.toFixed(2)} USDC
+                  </button>
+                ))}
+              </div>
+
+              {err ? <div style={{ color: "#fda4af", fontSize: 12.5, marginBottom: 10 }}>{err}</div> : null}
+
+              <div style={{ display: "grid", gap: 10 }}>
+                <button
+                  type="button"
+                  className="btn btn-gold"
+                  disabled={busy || resetBusy || hasSponsored}
+                  title={hasSponsored ? "Wait for next real USDC crate" : undefined}
+                  onClick={() => handleAction(false)}
+                >
+                  <Sparkles size={15} />
+                  <span>
+                    {hasSponsored
+                      ? "Real USDC Disabled (Sponsored Testnet Crate)"
+                      : busy
+                        ? "Settling Arc Contribution..."
+                        : walletAddress
+                          ? `Contribute $${Math.min(amount, Math.max(0.05, remaining)).toFixed(2)} USDC (Arc Wallet)`
+                          : `Connect Wallet & Fund Vault`}
+                  </span>
+                </button>
+
+                {treasury?.sponsoredDemoAvailable ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy || resetBusy || hasReal}
+                    title={hasReal ? "Cannot mix sponsored testnet tx into a real USDC crate" : undefined}
+                    onClick={() => handleAction(true)}
+                  >
+                    {hasReal ? (
+                      <ShieldAlert size={15} style={{ color: "var(--t3)" }} />
+                    ) : (
+                      <CheckCircle2 size={15} style={{ color: "var(--accent-2)" }} />
+                    )}
+                    <span>
+                      {hasReal
+                        ? "Sponsored Demo Locked (Real USDC Active)"
+                        : `Quick Testnet Fund ($${Math.min(0.5, Math.max(0.05, remaining)).toFixed(2)} Sponsored · No USDC Buyback)`}
+                    </span>
+                  </button>
+                ) : null}
+              </div>
+
+              <div style={{ marginTop: 10, fontSize: 11.5, color: "var(--t3)" }}>
+                Weighted draw uses final Arc tx + blockHash entropy — higher USDC share = higher win chance.
+                Sponsored crates cannot mix with real USDC and award collectible slabs without USDC buyback.
+              </div>
+            </div>
+          ) : (
+            <div style={{ marginTop: 18, display: "grid", gap: 10 }}>
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: 12,
+                  background: "rgba(16,185,129,0.12)",
+                  border: "1px solid rgba(16,185,129,0.35)",
+                  fontSize: 13,
+                }}
+              >
+                <strong>Crate #{crateNum} Unsealed!</strong> Winner:{" "}
+                <span className="mono">{shortAddr(vault.winnerWallet)}</span> · Added to winner&apos;s Collection!
+              </div>
+              {err ? <div style={{ color: "#fda4af", fontSize: 12.5 }}>{err}</div> : null}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={resetBusy || busy}
+                data-testid="vault-reset-btn"
+                onClick={handleReset}
+              >
+                <RefreshCw size={15} className={resetBusy ? "animate-spin" : ""} />
+                <span>{resetBusy ? "Sealing Fresh Crate on Walrus..." : `Seal Fresh Crate #${crateNum + 1}`}</span>
+              </button>
+            </div>
+          )}
+
+          <div className="mono" style={{ marginTop: 14, fontSize: 11, color: "var(--t3)", display: "flex", gap: 14, flexWrap: "wrap" }}>
+            {vault.walrusSeal?.suiTxUrl && (
+              <a href={vault.walrusSeal.suiTxUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
+                Vault Seal rev 0 <ExternalLink size={11} style={{ display: "inline" }} />
+              </a>
+            )}
+            {vault.walrusReveal?.suiTxUrl && (
+              <a href={vault.walrusReveal.suiTxUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
+                Vault Reveal rev 1 <ExternalLink size={11} style={{ display: "inline" }} />
+              </a>
+            )}
+            {vault.walrusReveal?.walrusUrl && (
+              <a href={vault.walrusReveal.walrusUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
+                Walrus Reveal Blob <ExternalLink size={11} style={{ display: "inline" }} />
+              </a>
+            )}
+          </div>
+        </section>
+
+        {/* Right column: Mystery/Revealed Card + Contributors */}
+        <section className="panel">
+          <h3 style={{ margin: "0 0 12px", fontSize: 16, fontWeight: 800 }}>
+            {isRevealed ? `Revealed Crate #${crateNum} Grail Slab` : "Locked Mystery Grail Inside"}
+          </h3>
+
+          {isRevealed && vault.prizeCard ? (
+            <div className="reveal-flip" style={{ maxWidth: 232, margin: "0 auto 18px" }}>
+              <CardSlab card={vault.prizeCard} interactive />
+            </div>
+          ) : (
             <div
               style={{
-                padding: 12,
-                borderRadius: 12,
-                background: "rgba(16,185,129,0.12)",
-                border: "1px solid rgba(16,185,129,0.35)",
-                fontSize: 13,
+                padding: "28px 18px",
+                borderRadius: 16,
+                border: "1.5px dashed rgba(245,158,11,0.45)",
+                background: "radial-gradient(circle at 50% 45%, rgba(245,158,11,0.14), rgba(7,9,15,0.85))",
+                textAlign: "center",
+                marginBottom: 18,
               }}
             >
-              <strong>Crate Unsealed!</strong> Winner:{" "}
-              <span className="mono">{shortAddr(vault.winnerWallet)}</span> · Added to winner&apos;s Collection!
+              <Lock size={34} style={{ color: "var(--gold)", marginBottom: 8 }} />
+              <div style={{ fontWeight: 800, fontSize: 16 }}>Encrypted with Morse Seal</div>
+              <div className="mono" style={{ fontSize: 12, color: "var(--t2)", marginTop: 4 }}>
+                Est. Value: ${(vault.maskedPrize?.estimatedFmvUsdc ?? 5.0).toFixed(2)} USDC ·{" "}
+                {vault.maskedPrize?.grade || "SEALED · GRADE 10 MYTHIC"}
+              </div>
+              <div className="mono" style={{ fontSize: 10.5, color: "var(--t3)", marginTop: 8 }}>
+                Commitment: {vault.secretCommitment.slice(0, 24)}…
+              </div>
             </div>
-            <button type="button" className="btn btn-primary" onClick={onResetVault}>
-              <RefreshCw size={15} />
-              <span>Seal Fresh Mythic Crate</span>
-            </button>
-          </div>
-        )}
-
-        <div className="mono" style={{ marginTop: 14, fontSize: 11, color: "var(--t3)", display: "flex", gap: 14, flexWrap: "wrap" }}>
-          {vault.walrusSeal?.suiTxUrl && (
-            <a href={vault.walrusSeal.suiTxUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
-              Vault Seal rev 0 <ExternalLink size={11} style={{ display: "inline" }} />
-            </a>
           )}
-          {vault.walrusReveal?.suiTxUrl && (
-            <a href={vault.walrusReveal.suiTxUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
-              Vault Reveal rev 1 <ExternalLink size={11} style={{ display: "inline" }} />
-            </a>
-          )}
-          {vault.walrusReveal?.walrusUrl && (
-            <a href={vault.walrusReveal.walrusUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
-              Walrus Reveal Blob <ExternalLink size={11} style={{ display: "inline" }} />
-            </a>
-          )}
-        </div>
-      </section>
 
-      {/* Right column: Mystery/Revealed Card + Contributors */}
-      <section className="panel">
-        <h3 style={{ margin: "0 0 12px", fontSize: 16, fontWeight: 800 }}>
-          {isRevealed ? "Revealed Vault Grail Slab" : "Locked Mystery Grail Inside"}
-        </h3>
-
-        {isRevealed && vault.prizeCard ? (
-          <div className="reveal-flip" style={{ maxWidth: 232, margin: "0 auto 18px" }}>
-            <CardSlab card={vault.prizeCard} interactive />
-          </div>
-        ) : (
-          <div
-            style={{
-              padding: "28px 18px",
-              borderRadius: 16,
-              border: "1.5px dashed rgba(245,158,11,0.45)",
-              background: "radial-gradient(circle at 50% 45%, rgba(245,158,11,0.14), rgba(7,9,15,0.85))",
-              textAlign: "center",
-              marginBottom: 18,
-            }}
-          >
-            <Lock size={34} style={{ color: "var(--gold)", marginBottom: 8 }} />
-            <div style={{ fontWeight: 800, fontSize: 16 }}>Encrypted with Morse Seal</div>
-            <div className="mono" style={{ fontSize: 12, color: "var(--t2)", marginTop: 4 }}>
-              Est. Value: ${(vault.maskedPrize?.estimatedFmvUsdc ?? 5.0).toFixed(2)} USDC ·{" "}
-              {vault.maskedPrize?.grade || "BGS 10 BLACK"}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 7, marginBottom: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+              <Users size={15} style={{ color: "var(--accent)" }} />
+              <strong style={{ fontSize: 13 }}>Contributors ({vault.contributions.length})</strong>
             </div>
-            <div className="mono" style={{ fontSize: 10.5, color: "var(--t3)", marginTop: 8 }}>
-              Commitment: {vault.secretCommitment.slice(0, 24)}…
+            {vault.fundedUsdc > 0 && (
+              <span className="mono" style={{ fontSize: 10.5, color: "var(--t3)" }}>Share / Win Odds</span>
+            )}
+          </div>
+
+          {vault.contributions.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: "var(--t3)" }}>
+              Be the first to fund this Grail Vault on Arc Testnet.
             </div>
-          </div>
-        )}
+          ) : (
+            <div style={{ display: "grid", gap: 6, maxHeight: 220, overflowY: "auto" }}>
+              {vault.contributions.map((c) => {
+                const winOddsPct = vault.fundedUsdc > 0 ? (c.amountUsdc / vault.fundedUsdc) * 100 : 0;
+                return (
+                  <div
+                    key={c.contributionId}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "8px 10px",
+                      borderRadius: 9,
+                      background: "rgba(255,255,255,0.025)",
+                      fontSize: 12,
+                      gap: 8,
+                    }}
+                  >
+                    <span className="mono">{shortAddr(c.contributorWallet)}</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <span className="mono" style={{ fontSize: 11, color: "var(--t3)" }}>
+                        {winOddsPct.toFixed(1)}%
+                      </span>
+                      <strong className="mono" style={{ color: "var(--accent-2)" }}>
+                        +${c.amountUsdc.toFixed(2)}
+                      </strong>
+                      <a href={c.arcPayment.explorerUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
+                        Arc Tx ↗
+                      </a>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 7, marginBottom: 10 }}>
-          <Users size={15} style={{ color: "var(--accent)" }} />
-          <strong style={{ fontSize: 13 }}>Contributors ({vault.contributions.length})</strong>
-        </div>
-
-        {vault.contributions.length === 0 ? (
-          <div style={{ fontSize: 12.5, color: "var(--t3)" }}>
-            Be the first to fund this Grail Vault on Arc Testnet.
+      {archivedVaults.length > 0 && (
+        <section className="panel" data-testid="archived-vaults-panel">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
+            <History size={16} style={{ color: "var(--gold)" }} />
+            <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>
+              Recent Unsealed Crates ({archivedVaults.length})
+            </h3>
           </div>
-        ) : (
-          <div style={{ display: "grid", gap: 6, maxHeight: 200, overflowY: "auto" }}>
-            {vault.contributions.map((c) => (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {archivedVaults.map((arch) => (
               <div
-                key={c.contributionId}
+                key={arch.vaultId}
                 style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  padding: "8px 10px",
-                  borderRadius: 9,
-                  background: "rgba(255,255,255,0.025)",
+                  padding: "12px 14px",
+                  borderRadius: 12,
+                  border: "1px solid var(--bdr)",
+                  background: "rgba(255,255,255,0.02)",
+                  display: "grid",
+                  gap: 6,
                   fontSize: 12,
                 }}
               >
-                <span className="mono">{shortAddr(c.contributorWallet)}</span>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <strong className="mono" style={{ color: "var(--accent-2)" }}>+${c.amountUsdc.toFixed(2)}</strong>
-                  <a href={c.arcPayment.explorerUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
-                    Arc Tx ↗
-                  </a>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }} className="mono">
+                  <span style={{ color: "var(--gold)", fontWeight: 700 }}>Crate #{arch.crateNumber || "?"}</span>
+                  <span style={{ color: "var(--t3)", fontSize: 10.5 }}>
+                    ${arch.fundedUsdc.toFixed(2)} / ${arch.targetUsdc.toFixed(2)}
+                  </span>
+                </div>
+                <div style={{ fontWeight: 700, color: "var(--t1)" }}>
+                  {arch.prizeCard?.name || "Unsealed Grail"}
+                </div>
+                <div className="mono" style={{ fontSize: 11, color: "var(--t2)" }}>
+                  FMV ${(arch.prizeCard?.fmvUsdc ?? 0).toFixed(2)} · {arch.prizeCard?.grade || "MYTHIC"}
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }} className="mono">
+                  <span style={{ color: "var(--t3)" }}>Winner: {shortAddr(arch.winnerWallet)}</span>
+                  {arch.walrusReveal?.walrusUrl && (
+                    <a href={arch.walrusReveal.walrusUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
+                      Walrus ↗
+                    </a>
+                  )}
                 </div>
               </div>
             ))}
           </div>
-        )}
-      </section>
+        </section>
+      )}
     </div>
   );
 }
