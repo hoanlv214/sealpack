@@ -26,6 +26,7 @@
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.2",
     "@types/pg": "^8.23.1",
+    "solc": "^0.8.39",
     "typescript": "^5.7.2"
   }
 }
