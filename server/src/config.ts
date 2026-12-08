@@ -86,12 +86,9 @@ export const CONFIG = {
     packPulls: "pack-pulls",
     grailVaults: "grail-vaults",
   },
-  allowSponsoredBuyback:
-    String(process.env.ALLOW_SPONSORED_BUYBACK ?? (process.env.NODE_ENV === "production" ? "false" : "true"))
-      .trim()
-      .toLowerCase() === "true",
   adminApiKey: String(process.env.SEALPACK_ADMIN_KEY || "").trim(),
   requireWalletAuth: String(process.env.REQUIRE_WALLET_AUTH ?? "true").trim().toLowerCase() !== "false",
+  allowPublicSponsoredDemo: String(process.env.ALLOW_PUBLIC_SPONSORED_DEMO ?? "false").trim().toLowerCase() === "true",
   trustProxy: String(process.env.TRUST_PROXY ?? "1").trim(),
   geminiApiKey: String(process.env.GEMINI_API_KEY || "").trim(),
   geminiModel: resolveGeminiModel(process.env.GEMINI_MODEL),

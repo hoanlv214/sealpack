@@ -11,6 +11,9 @@ export type OwnershipState =
   | "WITHDRAWN"
   | "TRADE_PENDING";
 
+export type BattleFundingMode = "REAL_USDC" | "SPONSORED_DEMO" | "UNKNOWN_LEGACY";
+export type CardFundingSource = "REAL_USDC" | "SPONSORED_DEMO" | "HOUSE_BOT" | "UNKNOWN_LEGACY";
+
 export type MintStatus = "NONE" | "MINT_PENDING" | "MINTED_ONCHAIN";
 
 export type PayoutStatus = "PENDING" | "BROADCAST" | "CONFIRMED" | "FAILED" | "UNKNOWN";
@@ -120,6 +123,7 @@ export interface CardInstanceDetailDTO {
   currentOwnerWallet: string | null;
   ownershipState: OwnershipState;
   isDemoSponsored?: boolean;
+  fundingSource?: CardFundingSource;
   mintStatus: MintStatus;
   erc721Contract: string | null;
   erc721TokenId: string | null;
@@ -259,6 +263,8 @@ export interface BattleParticipantDTO {
   seatIndex: number;
   wallet: string;
   isBot: boolean;
+  fundingSource?: CardFundingSource;
+  isSponsored?: boolean;
   arcTxHash: string;
   arcBlockHash: string;
   arcBlockNumber: number;
@@ -272,6 +278,7 @@ export interface BattleRoundPullDTO {
   seatIndex: number;
   cardInstanceId: string;
   cardFmvUsdc: number;
+  fundingSource?: CardFundingSource;
   card: CardTemplate;
   slotIndex: number;
   poolId: string;
@@ -283,6 +290,7 @@ export interface BattleDetailDTO {
   machineId: "spark" | "nova" | "sovereign";
   mode: BattleMode;
   winRule: BattleWinRule;
+  fundingMode?: BattleFundingMode;
   maxPlayers: number;
   packsPerPlayer: number;
   entryCostUsdc: number;

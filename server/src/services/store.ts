@@ -1,10 +1,8 @@
-import { randomBytes, randomInt } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import {
-  computeVaultTargetUsdc,
   MACHINE_MAP,
   MACHINES,
-  VAULT_GRAIL_CARDS,
   type CardTemplate,
   type MachineConfig,
   type MachineId,
@@ -15,17 +13,18 @@ import type {
   ActivityCategory,
   ActivityEventDTO,
   BattleDetailDTO,
+  BattleFundingMode,
   BattleMode,
   BattleWinRule,
+  CardFundingSource,
   GiftPackDTO,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
   OnChainVerificationDTO,
   SlabContractInfoDTO,
-  StagedBuybackAnchorPayload,
   TradeOfferDTO,
   TradeStatus,
-} from "../db/p0Types.js";
+} from "../db/types.js";
 import {
   JsonFileRepository,
   PostgresRepository,
@@ -36,6 +35,15 @@ import type { ArcPaymentProof, ArcPayoutReceipt, IArcUsdcService } from "./arcUs
 import { ArcSlabNftService, type IArcSlabNftService } from "./arcSlabNft.js";
 import type { IMorseWalrusService, WalrusReadVerification } from "./morseWalrus.js";
 import { OutboxWorker } from "./outboxWorker.js";
+import {
+  assertNoMixedFundingFlags,
+  assertPaymentPayerMatches,
+  isValidEvmAddress,
+  normalizeEvmAddress,
+} from "./paymentGuards.js";
+import { resolvePullFundingSource } from "./provenance.js";
+import { buildBuybackAnchorPayload, buildStagedWalrusAnchor } from "./receiptPayloads.js";
+import { createGrailVaultState, redactGrailVault } from "./vaultHelpers.js";
 import {
   canonicalJson,
   computeLiveMachineStats,
@@ -68,6 +76,7 @@ export interface PullRecord {
   buybackExpiresAt: string;
   status: "OWNED" | "BOUGHT_BACK";
   isDemoSponsored?: boolean;
+  fundingSource?: CardFundingSource;
   arcPayment: ArcPaymentProof;
   arcBuyback?: ArcPayoutReceipt;
   walrusPoolSeal?: WalrusSealAnchor;
@@ -162,7 +171,7 @@ export class SealPackStore {
       {
         onPullsUpdated: (pulls) => this.syncPullsIntoMemory(pulls),
         onVaultUpdated: (vault) => this.syncVaultIntoMemory(vault),
-        buildBuybackPayload: (ctx) => this.buildBuybackAnchorPayload(ctx),
+        buildBuybackPayload: (ctx) => buildBuybackAnchorPayload(ctx),
       },
       undefined,
       this.slabNft,
@@ -181,15 +190,6 @@ export class SealPackStore {
     }
   }
 
-  private assertPaymentPayerMatches(payment: ArcPaymentProof, expectedWallet: string): void {
-    if (payment.sponsored) return;
-    if (payment.payer.toLowerCase() !== expectedWallet.trim().toLowerCase()) {
-      throw new Error(
-        `Arc payment sender (${payment.payer}) does not match claiming wallet (${expectedWallet}).`,
-      );
-    }
-  }
-
   private syncPullsIntoMemory(pulls: PullRecord[]): void {
     if (!this.state || pulls.length === 0) return;
     for (const updated of pulls) {
@@ -200,64 +200,6 @@ export class SealPackStore {
         this.state.pulls.unshift(updated);
       }
     }
-  }
-
-  private buildBuybackAnchorPayload(ctx: {
-    payoutId: string;
-    recipientWallet: string;
-    totalAmountUsdc: number;
-    txHash: string;
-    blockNumber: number;
-    boughtBackAt: string;
-    pulls: PullRecord[];
-  }): StagedBuybackAnchorPayload {
-    const entryName =
-      ctx.pulls.length === 1
-        ? `${ctx.pulls[0].pullId}-buyback`
-        : `buyback-batch-${ctx.payoutId}`;
-    const receiptPayload: Record<string, unknown> =
-      ctx.pulls.length === 1
-        ? {
-            schema: "sealpack.buyback-receipt.v1",
-            pullId: ctx.pulls[0].pullId,
-            cardId: ctx.pulls[0].card.id,
-            cardName: ctx.pulls[0].card.name,
-            fmvUsdc: ctx.pulls[0].card.fmvUsdc,
-            buybackRate: ctx.pulls[0].buybackRate,
-            buybackValueUsdc: ctx.pulls[0].buybackValueUsdc,
-            batchTotalPayoutUsdc: ctx.totalAmountUsdc,
-            recipient: ctx.recipientWallet,
-            arcBuybackTxHash: ctx.txHash,
-            arcBlockNumber: ctx.blockNumber,
-            boughtBackAt: ctx.boughtBackAt,
-          }
-        : {
-            schema: "sealpack.buyback-batch-receipt.v1",
-            batchBuybackId: entryName,
-            payoutId: ctx.payoutId,
-            count: ctx.pulls.length,
-            batchTotalPayoutUsdc: ctx.totalAmountUsdc,
-            recipient: ctx.recipientWallet,
-            arcBuybackTxHash: ctx.txHash,
-            arcBlockNumber: ctx.blockNumber,
-            boughtBackAt: ctx.boughtBackAt,
-            items: ctx.pulls.map((p) => ({
-              pullId: p.pullId,
-              cardId: p.card.id,
-              cardName: p.card.name,
-              fmvUsdc: p.card.fmvUsdc,
-              buybackValueUsdc: p.buybackValueUsdc,
-            })),
-          };
-    const collection = CONFIG.morseCollections.packPulls;
-    const anchor = this.buildStagedAnchor(collection, entryName, receiptPayload);
-    return {
-      anchor,
-      collection,
-      entryName,
-      receiptContentSha256: anchor.contentSha256,
-      receiptPayload,
-    };
   }
 
   private kickSlabMints(cardInstanceIds: string[]): void {
@@ -310,53 +252,10 @@ export class SealPackStore {
     await this.repo.close();
   }
 
-  private createVault(crateNumber: number, excludeCardId?: string): GrailVaultState {
-    const num = Math.max(1, Math.floor(crateNumber));
-    const pool = excludeCardId && VAULT_GRAIL_CARDS.length > 1
-      ? VAULT_GRAIL_CARDS.filter((c) => c.id !== excludeCardId)
-      : VAULT_GRAIL_CARDS;
-    const tpl = pool[randomInt(pool.length)];
-    const vaultId = `vault_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
-    const salt = randomBytes(16).toString("hex");
-    const prizeCard: CardTemplate = { ...tpl, machineId: "sovereign", poolCopies: 1 };
-    const secretCommitment = computeSlotCommitment(vaultId, 0, prizeCard, salt);
-    return {
-      vaultId,
-      crateNumber: num,
-      title: `Grail Vault Crate #${num}`,
-      subtitle: "Pool USDC on Arc to shatter the Seal rev 0 threshold key on Walrus.",
-      targetUsdc: computeVaultTargetUsdc(prizeCard.fmvUsdc),
-      fundedUsdc: 0,
-      status: "SEALED",
-      secretCommitment,
-      salt,
-      prizeCard,
-      contributions: [],
-      createdAt: new Date().toISOString(),
-    };
-  }
-
   async flushPendingAnchors(): Promise<void> {
     while (this.pendingWalrusAnchors.size > 0) {
       await Promise.allSettled(Array.from(this.pendingWalrusAnchors.values()));
     }
-  }
-
-  private buildStagedAnchor(
-    collection: string,
-    entryName: string,
-    payload: unknown,
-  ): WalrusSealAnchor {
-    return {
-      mode: "local_staged",
-      publicationSlug: CONFIG.morsePublicationSlug,
-      collection,
-      entryName,
-      entryId: null,
-      revisionId: 0,
-      contentSha256: sha256Hex(canonicalJson(payload)),
-      sealedAt: new Date().toISOString(),
-    };
   }
 
   private enqueueWalrusReceiptAnchor(
@@ -367,7 +266,7 @@ export class SealPackStore {
     onAnchored: (anchor: WalrusSealAnchor) => PullRecord[],
   ): WalrusSealAnchor {
     const keyList = Array.isArray(keys) ? keys : [keys];
-    const staged = this.buildStagedAnchor(collection, entryName, payload);
+    const staged = buildStagedWalrusAnchor(collection, entryName, payload);
 
     const anchorPromise = this.morse
       .publishPublicEntry(collection, entryName, payload)
@@ -458,7 +357,7 @@ export class SealPackStore {
       const sparkPool = await this.sealPoolToWalrus(generateMachinePool("spark", 1));
       const novaPool = await this.sealPoolToWalrus(generateMachinePool("nova", 1));
       const sovereignPool = await this.sealPoolToWalrus(generateMachinePool("sovereign", 1));
-      const initialVault = await this.sealVaultToWalrus(this.createVault(1));
+      const initialVault = await this.sealVaultToWalrus(createGrailVaultState(1));
 
       this.state = {
         version: 1,
@@ -605,13 +504,15 @@ export class SealPackStore {
     const quantity = qtyRaw as 1 | 3 | 5;
     const totalPriceUsdc = roundUsdc(machine.packPriceUsdc * quantity, 6);
 
-    const cleanWallet = params.playerWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid EVM wallet address (0x...) is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(
+      params.playerWallet,
+      "Valid EVM wallet address (0x...) is required.",
+    );
 
     await this.ensureInitialized();
     const state = this.state!;
+
+    assertNoMixedFundingFlags(params.txHash, params.demoSponsored);
 
     let payment: ArcPaymentProof;
     if (params.demoSponsored) {
@@ -627,7 +528,7 @@ export class SealPackStore {
       this.inflightTxHashes.add(normalizedTx);
       try {
         payment = await this.arc.verifyInboundPayment(normalizedTx, totalPriceUsdc, cleanWallet);
-        this.assertPaymentPayerMatches(payment, cleanWallet);
+        assertPaymentPayerMatches(payment, cleanWallet);
       } catch (err) {
         this.inflightTxHashes.delete(normalizedTx);
         throw err;
@@ -668,7 +569,8 @@ export class SealPackStore {
         );
         const chosen = pool.slots[slotIndex];
         const pullId = `pull_${machine.id}_${Date.now().toString(36)}_${i}_${randomBytes(3).toString("hex")}`;
-        const buybackValueUsdc = roundUsdc(chosen.card.fmvUsdc * machine.buybackRate, 4);
+        const buybackValueUsdc = payment.sponsored ? 0 : roundUsdc(chosen.card.fmvUsdc * machine.buybackRate, 4);
+        const cardFundingSource: CardFundingSource = payment.sponsored ? "SPONSORED_DEMO" : "REAL_USDC";
 
         chosen.opened = true;
         chosen.openedAt = now;
@@ -715,6 +617,7 @@ export class SealPackStore {
           buybackExpiresAt,
           status: "OWNED",
           isDemoSponsored: payment.sponsored,
+          fundingSource: cardFundingSource,
           arcPayment: payment,
           walrusPoolSeal: pool.walrusSeal,
           createdAt: now,
@@ -751,7 +654,7 @@ export class SealPackStore {
               pulls: pendingReceiptItems.map((item) => item.payload),
             };
 
-      const initialStagedAnchor = this.buildStagedAnchor(
+      const initialStagedAnchor = buildStagedWalrusAnchor(
         CONFIG.morseCollections.packPulls,
         comboEntryName,
         comboReceiptPayload,
@@ -818,8 +721,8 @@ export class SealPackStore {
         );
       }
 
-      // Turbo Mode: batch-sell all common / uncommon pulls in 1 Arc USDC tx
-      if (params.turboAutoBuyback) {
+      // Turbo Mode: batch-sell all common / uncommon pulls in 1 Arc USDC tx (skip sponsored pulls)
+      if (params.turboAutoBuyback && !payment.sponsored) {
         const autoSellIds = batchPulls
           .filter((p) => p.card.rarity === "common" || p.card.rarity === "uncommon")
           .map((p) => p.pullId);
@@ -851,10 +754,7 @@ export class SealPackStore {
   }): Promise<{ pulls: PullRecord[]; totalPayoutUsdc: number; arcBuyback: ArcPayoutReceipt; payoutId?: string }> {
     await this.ensureInitialized();
     const state = this.state!;
-    const cleanWallet = params.playerWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid recipient wallet address is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(params.playerWallet, "Valid recipient wallet address is required.");
 
     const uniqueIds = Array.from(new Set((params.pullIds || []).map((id) => String(id).trim()).filter(Boolean)));
     if (uniqueIds.length === 0) {
@@ -961,7 +861,7 @@ export class SealPackStore {
             explorerUrl: signed.explorerUrl,
             boughtBackAt,
             stateSnapshot: state,
-            buildBuybackPayload: (ctx) => this.buildBuybackAnchorPayload(ctx),
+            buildBuybackPayload: (ctx) => buildBuybackAnchorPayload(ctx),
           });
           this.syncPullsIntoMemory(fin.updatedPulls);
           this.kickOutboxAnchor(
@@ -1002,7 +902,7 @@ export class SealPackStore {
           explorerUrl: payout.explorerUrl,
           boughtBackAt,
           stateSnapshot: state,
-          buildBuybackPayload: (ctx) => this.buildBuybackAnchorPayload(ctx),
+          buildBuybackPayload: (ctx) => buildBuybackAnchorPayload(ctx),
         });
         this.syncPullsIntoMemory(fin.updatedPulls);
         this.kickOutboxAnchor(
@@ -1029,12 +929,15 @@ export class SealPackStore {
           throw new Error("Only the card owner wallet can claim Instant Buyback.");
         }
         const isVault = pull.poolId.startsWith("vault_");
-        const sponsored = Boolean(pull.isDemoSponsored ?? pull.arcPayment?.sponsored);
-        if ((isVault && sponsored) || pull.buybackValueUsdc <= 0) {
-          throw new Error(`Sponsored testnet Grail Vault slab ${pull.pullId} is collectible-only and ineligible for USDC buyback.`);
+        const explicitSponsored = pull.isDemoSponsored === true || pull.arcPayment?.sponsored === true;
+        const fundingSource = resolvePullFundingSource(pull);
+        if (fundingSource !== "REAL_USDC") {
+          throw new Error(
+            `Card ${pull.pullId} (funding_source=${fundingSource}) is ineligible for real USDC buyback.`,
+          );
         }
-        if (!CONFIG.allowSponsoredBuyback && sponsored) {
-          throw new Error(`Sponsored testnet card ${pull.pullId} is ineligible for real USDC buyback.`);
+        if ((isVault && explicitSponsored) || pull.buybackValueUsdc <= 0) {
+          throw new Error(`Card ${pull.pullId} is collectible-only and ineligible for USDC buyback.`);
         }
         if (Date.now() > Date.parse(pull.buybackExpiresAt)) {
           throw new Error(`7-day Instant Buyback window has expired for ${pull.pullId}.`);
@@ -1087,7 +990,7 @@ export class SealPackStore {
               })),
             };
 
-      const stagedBuybackAnchor = this.buildStagedAnchor(
+      const stagedBuybackAnchor = buildStagedWalrusAnchor(
         CONFIG.morseCollections.packPulls,
         batchBuybackKey,
         buybackPayload,
@@ -1145,7 +1048,13 @@ export class SealPackStore {
       wallet,
       totalOwned: owned.length,
       totalPortfolioFmvUsdc: roundUsdc(owned.reduce((acc, p) => acc + p.card.fmvUsdc, 0), 4),
-      totalBuybackValueUsdc: roundUsdc(owned.reduce((acc, p) => acc + p.buybackValueUsdc, 0), 4),
+      totalBuybackValueUsdc: roundUsdc(
+        owned.reduce((acc, p) => {
+          const isReal = resolvePullFundingSource(p) === "REAL_USDC" && p.isDemoSponsored !== true;
+          return isReal && p.buybackValueUsdc > 0 ? acc + p.buybackValueUsdc : acc;
+        }, 0),
+        4,
+      ),
       items,
     };
   }
@@ -1290,10 +1199,7 @@ export class SealPackStore {
 
   async getBinder(wallet: string) {
     await this.ensureInitialized();
-    const clean = wallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(clean)) {
-      throw new Error("Valid EVM wallet address is required.");
-    }
+    const clean = normalizeEvmAddress(wallet);
     if (!this.repo.getBinderData) {
       throw new Error("Binder repository not available.");
     }
@@ -1315,16 +1221,13 @@ export class SealPackStore {
   async hasViewerClaimedVerifyXp(cardInstanceId: string, wallet: string): Promise<boolean> {
     await this.ensureInitialized();
     const clean = wallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(clean) || !this.repo.hasCardVerifyXp) return false;
+    if (!isValidEvmAddress(clean) || !this.repo.hasCardVerifyXp) return false;
     return this.repo.hasCardVerifyXp(cardInstanceId, clean);
   }
 
   async getProgression(wallet: string) {
     await this.ensureInitialized();
-    const clean = wallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(clean)) {
-      throw new Error("Valid EVM wallet address is required.");
-    }
+    const clean = normalizeEvmAddress(wallet);
     if (!this.repo.getProgressionData) {
       throw new Error("Progression repository not available.");
     }
@@ -1333,10 +1236,7 @@ export class SealPackStore {
 
   async claimMission(wallet: string, missionId: string) {
     await this.ensureInitialized();
-    const clean = wallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(clean)) {
-      throw new Error("Valid EVM wallet address is required.");
-    }
+    const clean = normalizeEvmAddress(wallet);
     if (!this.repo.claimMission) {
       throw new Error("Mission claim repository not available.");
     }
@@ -1345,10 +1245,7 @@ export class SealPackStore {
 
   async equipCosmetic(wallet: string, cosmeticId: string) {
     await this.ensureInitialized();
-    const clean = wallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(clean)) {
-      throw new Error("Valid EVM wallet address is required.");
-    }
+    const clean = normalizeEvmAddress(wallet);
     if (!this.repo.equipCosmetic) {
       throw new Error("Cosmetic repository not available.");
     }
@@ -1381,6 +1278,7 @@ export class SealPackStore {
     txHash?: string;
     demoSponsored?: boolean;
   }): Promise<{ payment: ArcPaymentProof; txKey: string; trackedInflight: boolean }> {
+    assertNoMixedFundingFlags(params.txHash, params.demoSponsored);
     const state = this.state!;
     if (params.demoSponsored) {
       const payment = await this.arc.executeSponsoredDemoPayment(params.entryCostUsdc);
@@ -1401,7 +1299,7 @@ export class SealPackStore {
       this.inflightTxHashes.add(normalizedTx);
       try {
         const payment = await this.arc.verifyInboundPayment(normalizedTx, params.entryCostUsdc, params.expectedPayer);
-        this.assertPaymentPayerMatches(payment, params.expectedPayer);
+        assertPaymentPayerMatches(payment, params.expectedPayer);
         const txKey = payment.txHash.toLowerCase();
         if (state.usedTxHashes[txKey]) {
           throw new Error(`Replay rejected: Arc transaction ${txKey} already consumed.`);
@@ -1442,10 +1340,23 @@ export class SealPackStore {
       throw new Error("packsPerPlayer must be 1, 2, or 3.");
     }
 
-    const cleanWallet = params.playerWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid EVM wallet address (0x...) is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(
+      params.playerWallet,
+      "Valid EVM wallet address (0x...) is required.",
+    );
+
+    assertNoMixedFundingFlags(
+      params.txHash,
+      params.demoSponsored,
+      "Cannot combine real Arc txHash with demoSponsored.",
+    );
+    const fundingMode: "REAL_USDC" | "SPONSORED_DEMO" = params.txHash
+      ? "REAL_USDC"
+      : params.demoSponsored
+        ? "SPONSORED_DEMO"
+        : (() => {
+            throw new Error("Provide an Arc Testnet USDC txHash or enable demoSponsored.");
+          })();
 
     await this.ensureInitialized();
     const state = this.state!;
@@ -1453,18 +1364,22 @@ export class SealPackStore {
     const { payment, txKey, trackedInflight } = await this.verifyOrSponsorBattlePayment({
       entryCostUsdc,
       expectedPayer: cleanWallet,
-      txHash: params.txHash,
-      demoSponsored: params.demoSponsored,
+      txHash: fundingMode === "REAL_USDC" ? params.txHash : undefined,
+      demoSponsored: fundingMode === "SPONSORED_DEMO",
     });
 
     const battleId = `bat_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
     try {
+      if (Boolean(payment.sponsored) !== (fundingMode === "SPONSORED_DEMO")) {
+        throw new Error(`Battle funding verification mismatch for mode ${fundingMode}.`);
+      }
       const activePool = await this.ensurePoolCapacity(machine.id, maxPlayers * packsPerPlayer);
       const res = await this.repo.createBattle({
         battleId,
         machineId: machine.id,
         mode,
         winRule,
+        fundingMode,
         packsPerPlayer,
         entryCostUsdc,
         creatorWallet: cleanWallet,
@@ -1495,10 +1410,10 @@ export class SealPackStore {
     if (!this.repo.joinBattle || !this.repo.getBattleDetail) {
       throw new Error("Battle repository not available (requires Postgres).");
     }
-    const cleanWallet = params.playerWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid EVM wallet address (0x...) is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(
+      params.playerWallet,
+      "Valid EVM wallet address (0x...) is required.",
+    );
 
     await this.ensureInitialized();
     const existing = await this.repo.getBattleDetail(params.battleId);
@@ -1507,15 +1422,41 @@ export class SealPackStore {
       throw new Error(`Battle ${params.battleId} is already ${existing.status}.`);
     }
 
+    // Authoritative funding mode comes strictly from DB battle state, verified BEFORE any payment or sponsorship call
+    const battleFundingMode: BattleFundingMode = existing.fundingMode ?? "UNKNOWN_LEGACY";
+    if (battleFundingMode === "UNKNOWN_LEGACY") {
+      throw new Error(`Battle ${params.battleId} has unverified legacy funding provenance and cannot accept joins.`);
+    }
+    assertNoMixedFundingFlags(
+      params.txHash,
+      params.demoSponsored,
+      "Cannot combine real Arc txHash with demoSponsored.",
+    );
+    if (battleFundingMode === "REAL_USDC") {
+      if (params.demoSponsored || !params.txHash) {
+        throw new Error("Real USDC battle rejects sponsored entries; provide a verified Arc USDC txHash.");
+      }
+    } else if (battleFundingMode === "SPONSORED_DEMO") {
+      if (params.txHash) {
+        throw new Error("Sponsored demo battle cannot mix real Arc USDC transactions.");
+      }
+      if (!params.demoSponsored) {
+        throw new Error("Sponsored demo battle requires sponsored entry mode.");
+      }
+    }
+
     const { payment, txKey, trackedInflight } = await this.verifyOrSponsorBattlePayment({
       entryCostUsdc: existing.entryCostUsdc,
       expectedPayer: cleanWallet,
-      txHash: params.txHash,
-      demoSponsored: params.demoSponsored,
+      txHash: battleFundingMode === "REAL_USDC" ? params.txHash : undefined,
+      demoSponsored: battleFundingMode === "SPONSORED_DEMO",
     });
 
     const state = this.state!;
     try {
+      if (Boolean(payment.sponsored) !== (battleFundingMode === "SPONSORED_DEMO")) {
+        throw new Error(`Funding mode mismatch on battle ${params.battleId}.`);
+      }
       const activePool = await this.ensurePoolCapacity(
         existing.machineId,
         existing.maxPlayers * existing.packsPerPlayer,
@@ -1523,6 +1464,7 @@ export class SealPackStore {
       const res = await this.repo.joinBattle({
         battleId: params.battleId,
         playerWallet: cleanWallet,
+        expectedFundingMode: battleFundingMode,
         payment,
         activePool,
       });
@@ -1540,13 +1482,19 @@ export class SealPackStore {
     }
   }
 
-  async fillBattleBots(battleId: string): Promise<BattleDetailDTO> {
+  async fillBattleBots(battleId: string, actorWallet?: string): Promise<BattleDetailDTO> {
     if (!this.repo.fillBattleBots || !this.repo.getBattleDetail) {
       throw new Error("Battle repository not available (requires Postgres).");
     }
     await this.ensureInitialized();
     const existing = await this.repo.getBattleDetail(battleId);
     if (!existing) throw new Error(`Battle ${battleId} not found.`);
+    if (actorWallet) {
+      const cleanActor = actorWallet.trim().toLowerCase();
+      if (existing.creatorWallet.toLowerCase() !== cleanActor) {
+        throw new Error("Only the battle creator wallet can fill remaining slots with house bots.");
+      }
+    }
     if (existing.status !== "OPEN") {
       throw new Error(`Battle ${battleId} is already ${existing.status}.`);
     }
@@ -1592,7 +1540,7 @@ export class SealPackStore {
     const sortBy = params.sortBy && validSorts.includes(params.sortBy) ? params.sortBy : "score";
     const limit = Math.min(Math.max(1, Number(params.limit) || 50), 100);
     const viewerWallet =
-      params.viewerWallet && /^0x[0-9a-fA-F]{40}$/.test(params.viewerWallet.trim())
+      params.viewerWallet && isValidEvmAddress(params.viewerWallet)
         ? params.viewerWallet.trim()
         : undefined;
     return this.repo.getLeaderboard({ sortBy, limit, viewerWallet });
@@ -1621,11 +1569,14 @@ export class SealPackStore {
     }
     const quantity: 1 | 3 | 5 = rawQuantity;
 
-    const senderWallet = params.senderWallet.trim();
-    const recipientWallet = params.recipientWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(senderWallet) || !/^0x[0-9a-fA-F]{40}$/.test(recipientWallet)) {
-      throw new Error("Valid EVM wallet addresses (0x...) are required for sender and recipient.");
-    }
+    const senderWallet = normalizeEvmAddress(
+      params.senderWallet,
+      "Valid EVM wallet addresses (0x...) are required for sender and recipient.",
+    );
+    const recipientWallet = normalizeEvmAddress(
+      params.recipientWallet,
+      "Valid EVM wallet addresses (0x...) are required for sender and recipient.",
+    );
     if (senderWallet.toLowerCase() === recipientWallet.toLowerCase()) {
       throw new Error("Cannot send a gift pack to your own wallet.");
     }
@@ -1671,10 +1622,10 @@ export class SealPackStore {
     if (!this.repo.claimGiftPack || !this.repo.getGiftDetail) {
       throw new Error("Gift repository not available (requires Postgres).");
     }
-    const cleanWallet = params.claimerWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid EVM wallet address (0x...) is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(
+      params.claimerWallet,
+      "Valid EVM wallet address (0x...) is required.",
+    );
 
     await this.ensureInitialized();
     const existing = await this.repo.getGiftDetail(params.giftId);
@@ -1717,10 +1668,10 @@ export class SealPackStore {
     if (!this.repo.cancelGiftPack || !this.repo.getGiftDetail) {
       throw new Error("Gift repository not available (requires Postgres).");
     }
-    const cleanWallet = params.senderWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid EVM wallet address (0x...) is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(
+      params.senderWallet,
+      "Valid EVM wallet address (0x...) is required.",
+    );
 
     await this.ensureInitialized();
     await this.repo.cancelGiftPack({ giftId: params.giftId, senderWallet: cleanWallet });
@@ -1733,7 +1684,7 @@ export class SealPackStore {
     await this.ensureInitialized();
     if (!this.repo.listGifts) return [];
     const wallet =
-      params?.wallet && /^0x[0-9a-fA-F]{40}$/.test(params.wallet.trim())
+      params?.wallet && isValidEvmAddress(params.wallet)
         ? params.wallet.trim()
         : undefined;
     const limit = Math.min(Math.max(1, Number(params?.limit) || 40), 100);
@@ -1750,11 +1701,14 @@ export class SealPackStore {
     if (!this.repo.createTradeOffer || !this.repo.getTradeDetail) {
       throw new Error("Trade repository not available (requires Postgres).");
     }
-    const proposerWallet = params.proposerWallet.trim();
-    const counterpartyWallet = params.counterpartyWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(proposerWallet) || !/^0x[0-9a-fA-F]{40}$/.test(counterpartyWallet)) {
-      throw new Error("Valid EVM wallet addresses (0x...) are required for proposer and counterparty.");
-    }
+    const proposerWallet = normalizeEvmAddress(
+      params.proposerWallet,
+      "Valid EVM wallet addresses (0x...) are required for proposer and counterparty.",
+    );
+    const counterpartyWallet = normalizeEvmAddress(
+      params.counterpartyWallet,
+      "Valid EVM wallet addresses (0x...) are required for proposer and counterparty.",
+    );
     if (proposerWallet.toLowerCase() === counterpartyWallet.toLowerCase()) {
       throw new Error("Cannot create a P2P trade offer with your own wallet.");
     }
@@ -1788,10 +1742,10 @@ export class SealPackStore {
     if (!this.repo.acceptTradeOffer || !this.repo.getTradeDetail) {
       throw new Error("Trade repository not available (requires Postgres).");
     }
-    const cleanWallet = params.counterpartyWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid EVM wallet address (0x...) is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(
+      params.counterpartyWallet,
+      "Valid EVM wallet address (0x...) is required.",
+    );
 
     await this.ensureInitialized();
     const res = await this.repo.acceptTradeOffer({
@@ -1821,10 +1775,10 @@ export class SealPackStore {
     if (!this.repo.cancelTradeOffer || !this.repo.getTradeDetail) {
       throw new Error("Trade repository not available (requires Postgres).");
     }
-    const cleanWallet = params.actorWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid EVM wallet address (0x...) is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(
+      params.actorWallet,
+      "Valid EVM wallet address (0x...) is required.",
+    );
 
     await this.ensureInitialized();
     await this.repo.cancelTradeOffer({ tradeId: params.tradeId, actorWallet: cleanWallet });
@@ -1841,7 +1795,7 @@ export class SealPackStore {
     await this.ensureInitialized();
     if (!this.repo.listTrades) return [];
     const wallet =
-      params?.wallet && /^0x[0-9a-fA-F]{40}$/.test(params.wallet.trim())
+      params?.wallet && isValidEvmAddress(params.wallet)
         ? params.wallet.trim()
         : undefined;
     const validStatuses: TradeStatus[] = ["OPEN", "ACCEPTED", "CANCELLED", "EXPIRED"];
@@ -1869,10 +1823,22 @@ export class SealPackStore {
     return this.slabNft.getContractInfo();
   }
 
-  async mintCardOnChain(cardInstanceId: string) {
+  async mintCardOnChain(cardInstanceId: string, actorWallet?: string) {
     await this.ensureInitialized();
     if (!this.repo.reserveSlabMint || !this.repo.finalizeSlabMintConfirmed || !this.repo.finalizeSlabMintFailed) {
       throw new Error("On-chain ERC-721 mint requires Postgres repository.");
+    }
+    if (actorWallet) {
+      const cleanActor = actorWallet.trim().toLowerCase();
+      const cardDetail = this.repo.getCardDetail
+        ? await this.repo.getCardDetail(cardInstanceId, this.state!)
+        : null;
+      if (!cardDetail) {
+        throw new Error(`Card ${cardInstanceId} not found.`);
+      }
+      if (cardDetail.currentOwnerWallet?.toLowerCase() !== cleanActor) {
+        throw new Error(`Only the card owner wallet can mint ERC-721 slab for ${cardInstanceId}.`);
+      }
     }
     const info = this.slabNft.getContractInfo();
     if (!info.enabled || !info.contractAddress || !info.vaultCustodian) {
@@ -1932,11 +1898,14 @@ export class SealPackStore {
     if (!this.repo.requestSlabWithdraw || !this.repo.finalizeSlabWithdrawConfirmed || !this.repo.finalizeSlabWithdrawFailed) {
       throw new Error("On-chain ERC-721 withdraw requires Postgres repository.");
     }
-    const cleanOwner = params.ownerWallet.trim();
-    const cleanRecipient = (params.recipientWallet || cleanOwner).trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanOwner) || !/^0x[0-9a-fA-F]{40}$/.test(cleanRecipient)) {
-      throw new Error("Valid EVM wallet addresses (0x...) are required for owner and recipient.");
-    }
+    const cleanOwner = normalizeEvmAddress(
+      params.ownerWallet,
+      "Valid EVM wallet addresses (0x...) are required for owner and recipient.",
+    );
+    const cleanRecipient = normalizeEvmAddress(
+      params.recipientWallet || cleanOwner,
+      "Valid EVM wallet addresses (0x...) are required for owner and recipient.",
+    );
 
     const detailBefore = await this.getCardDetail(params.cardInstanceId);
     if (detailBefore.ownershipState !== "OWNED") {
@@ -2013,44 +1982,6 @@ export class SealPackStore {
     return this.repo.getTokenMetadataJson(tokenIdOrCardId);
   }
 
-  private redactVault(vault: GrailVaultState) {
-    const contributions = Array.isArray(vault.contributions) ? vault.contributions : [];
-    const hasSponsoredContributions =
-      Boolean(vault.hasSponsoredContributions) || contributions.some((c) => Boolean(c.arcPayment?.sponsored));
-    const hasRealContributions = contributions.some((c) => !c.arcPayment?.sponsored);
-    return {
-      vaultId: vault.vaultId,
-      crateNumber: vault.crateNumber || 1,
-      title: vault.title,
-      subtitle: vault.subtitle,
-      targetUsdc: vault.targetUsdc,
-      fundedUsdc: vault.fundedUsdc,
-      remainingUsdc: Math.max(0, roundUsdc(vault.targetUsdc - vault.fundedUsdc, 4)),
-      progressPct: Math.min(100, roundUsdc((vault.fundedUsdc / vault.targetUsdc) * 100, 1)),
-      status: vault.status,
-      hasSponsoredContributions,
-      hasRealContributions,
-      secretCommitment: vault.secretCommitment,
-      walrusSeal: vault.walrusSeal,
-      walrusReveal: vault.walrusReveal,
-      contributions,
-      winnerWallet: vault.winnerWallet,
-      winningTxHash: vault.winningTxHash,
-      createdAt: vault.createdAt,
-      revealedAt: vault.revealedAt,
-      // Only reveal secret Grail card once 100% funded!
-      prizeCard: vault.status === "REVEALED" ? vault.prizeCard : null,
-      maskedPrize:
-        vault.status === "SEALED"
-          ? {
-              rarity: "mythic",
-              grade: "SEALED · GRADE 10 MYTHIC",
-              estimatedFmvUsdc: vault.prizeCard.fmvUsdc,
-            }
-          : null,
-    };
-  }
-
   async getVaults() {
     await this.ensureInitialized();
     const state = this.state!;
@@ -2062,8 +1993,8 @@ export class SealPackStore {
       }
     }
     return {
-      activeVault: this.redactVault(state.activeVault),
-      archivedVaults: state.archivedVaults.slice(0, 6).map((v) => this.redactVault(v)),
+      activeVault: redactGrailVault(state.activeVault),
+      archivedVaults: state.archivedVaults.slice(0, 6).map((v) => redactGrailVault(v)),
     };
   }
 
@@ -2076,10 +2007,8 @@ export class SealPackStore {
   }) {
     await this.ensureInitialized();
     const state = this.state!;
-    const cleanWallet = params.contributorWallet.trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanWallet)) {
-      throw new Error("Valid EVM wallet address is required.");
-    }
+    const cleanWallet = normalizeEvmAddress(params.contributorWallet);
+    assertNoMixedFundingFlags(params.txHash, params.demoSponsored);
     if (params.amountUsdc !== undefined && (!Number.isFinite(Number(params.amountUsdc)) || Number(params.amountUsdc) < 0.05)) {
       throw new Error("Minimum Grail Vault contribution is $0.05 USDC.");
     }
@@ -2104,8 +2033,10 @@ export class SealPackStore {
     }
 
     const wantSponsored = Boolean(params.demoSponsored);
-    const hasReal = vault.contributions.some((c) => !c.arcPayment?.sponsored);
-    const hasSponsored = Boolean(vault.hasSponsoredContributions) || vault.contributions.some((c) => c.arcPayment?.sponsored);
+    const hasReal = vault.contributions.some((c) => c.arcPayment?.sponsored === false);
+    const hasSponsored =
+      Boolean(vault.hasSponsoredContributions) ||
+      vault.contributions.some((c) => c.arcPayment?.sponsored === true);
     if (wantSponsored && hasReal) {
       throw new Error("Sponsored testnet contributions cannot be mixed into a real Arc USDC Grail Vault.");
     }
@@ -2131,7 +2062,7 @@ export class SealPackStore {
           throw new Error(`Arc transaction ${normTx} already redeemed.`);
         }
         payment = await this.arc.verifyInboundPayment(normTx, 0.05, cleanWallet);
-        this.assertPaymentPayerMatches(payment, cleanWallet);
+        assertPaymentPayerMatches(payment, cleanWallet);
       } else {
         throw new Error("Provide an Arc USDC txHash or enable demoSponsored.");
       }
@@ -2198,16 +2129,31 @@ export class SealPackStore {
           contributionsCount: vault.contributions.length,
           revealedAt,
         };
-        vault.walrusReveal = this.buildStagedAnchor(
+        vault.walrusReveal = buildStagedWalrusAnchor(
           CONFIG.morseCollections.grailVaults,
           `${vault.vaultId}-reveal`,
           candidateRevealPayload,
         );
 
+        const allContribsVerifiedReal =
+          vault.contributions.length > 0 &&
+          vault.contributions.every(
+            (c) =>
+              c.arcPayment?.sponsored === false &&
+              Boolean(c.arcPayment?.txHash) &&
+              Number(c.arcPayment?.blockNumber || 0) > 0,
+          );
         const vaultIsSponsored =
-          Boolean(vault.hasSponsoredContributions) || vault.contributions.some((c) => Boolean(c.arcPayment?.sponsored));
-        const buybackRate = vaultIsSponsored ? 0 : 0.9;
-        const buybackValueUsdc = vaultIsSponsored ? 0 : roundUsdc(vault.prizeCard.fmvUsdc * buybackRate, 4);
+          Boolean(vault.hasSponsoredContributions) ||
+          vault.contributions.some((c) => c.arcPayment?.sponsored === true);
+        const vaultFundingSource: CardFundingSource = vaultIsSponsored
+          ? "SPONSORED_DEMO"
+          : allContribsVerifiedReal
+            ? "REAL_USDC"
+            : "UNKNOWN_LEGACY";
+        const buybackRate = vaultFundingSource === "REAL_USDC" ? 0.9 : 0;
+        const buybackValueUsdc =
+          vaultFundingSource === "REAL_USDC" ? roundUsdc(vault.prizeCard.fmvUsdc * buybackRate, 4) : 0;
         const pullId = `vaultpull_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
         candidatePrizePull = {
           pullId,
@@ -2227,6 +2173,7 @@ export class SealPackStore {
           buybackExpiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
           status: "OWNED",
           isDemoSponsored: vaultIsSponsored,
+          fundingSource: vaultFundingSource,
           arcPayment: payment,
           walrusPoolSeal: vault.walrusSeal,
           walrusPullProof: vault.walrusReveal,
@@ -2268,7 +2215,7 @@ export class SealPackStore {
           const anchorKeys = repoRes.prizePull ? [repoRes.prizePull.pullId, repoRes.vault.vaultId] : [repoRes.vault.vaultId];
           this.kickOutboxAnchor(anchorKeys, repoRes.outboxJobId);
         }
-        return this.redactVault(state.activeVault);
+        return redactGrailVault(state.activeVault);
       }
 
       // Offline JsonFileRepository / custom mock repo path: publish reveal ONLY AFTER repository commit
@@ -2293,7 +2240,7 @@ export class SealPackStore {
         }
       }
 
-      return this.redactVault(vault);
+      return redactGrailVault(vault);
     } finally {
       this.inflightVaultOps.delete(vault.vaultId);
     }
@@ -2330,7 +2277,7 @@ export class SealPackStore {
 
         const nextCrateNumber = (archivedVault.crateNumber || state.archivedVaults.length + 1) + 1;
         const nextActiveVault = await this.sealVaultToWalrus(
-          this.createVault(nextCrateNumber, archivedVault.prizeCard.id),
+          createGrailVaultState(nextCrateNumber, archivedVault.prizeCard.id),
         );
         state.archivedVaults.unshift(archivedVault);
         state.activeVault = nextActiveVault;
@@ -2354,7 +2301,7 @@ export class SealPackStore {
           throw err;
         }
       }
-      return this.redactVault(state.activeVault);
+      return redactGrailVault(state.activeVault);
     } finally {
       this.inflightVaultOps.delete("__reset__");
     }

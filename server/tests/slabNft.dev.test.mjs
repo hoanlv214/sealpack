@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { CONFIG } from "../dist/config.js";
 import { assertDevBranchSafety } from "../dist/db/migrations/index.js";
-import { applyP3OnchainNftSchemaMigration } from "../dist/db/migrations/005_p3_onchain_nft_schema.js";
+import { applyP3OnchainNftSchemaMigration } from "../dist/db/migrations/005_onchain_nft_schema.js";
 import { PostgresRepository } from "../dist/db/repository.js";
 import { canonicalJson, sha256Hex } from "../dist/services/poolEngine.js";
 import { SealPackStore } from "../dist/services/store.js";
@@ -139,7 +139,9 @@ function makeMockMorse() {
 
 function makeMockArc() {
   let txNum = 500;
+  const counters = { buybackPayoutCalls: 0 };
   return {
+    counters,
     getTreasuryAddress() {
       return TREASURY_ADDR;
     },
@@ -184,6 +186,7 @@ function makeMockArc() {
       };
     },
     async executeBuybackPayout(toAddress, amountUsdc) {
+      counters.buybackPayoutCalls += 1;
       const hash = randHex(32);
       return {
         txHash: hash,
@@ -313,15 +316,16 @@ describe("SealPack P3 On-Chain Arc ERC-721 DEV Neon Suite", () => {
 
   function makeStore(slabNft = makeMockSlabNft(nextMockTokenBase)) {
     nextMockTokenBase += 100;
+    const arc = makeMockArc();
     const store = new SealPackStore({
-      arc: makeMockArc(),
+      arc,
       morse: makeMockMorse(),
       slabNft,
       repo: new PostgresRepository(CONFIG.databaseUrl),
       disableOutboxTimer: true,
     });
     stores.push(store);
-    return { store, slabNft };
+    return { store, slabNft, arc };
   }
 
   before(async () => {
@@ -425,10 +429,63 @@ describe("SealPack P3 On-Chain Arc ERC-721 DEV Neon Suite", () => {
     assert.ok(Array.isArray(metaByToken.attributes) && metaByToken.attributes.length >= 10);
   });
 
-  it("O3: supports Instant Buyback on vaulted MINTED_ONCHAIN slabs, shares monotonic Treasury nonces, and drains BURN_ARC_ERC721", async () => {
-    const { store, slabNft } = makeStore();
+  it("O3: blocks buyback on sponsored minted slabs, supports Instant Buyback on REAL_USDC vaulted MINTED_ONCHAIN slabs, shares monotonic Treasury nonces, and drains BURN_ARC_ERC721", async () => {
+    const { store, slabNft, arc } = makeStore();
     const collector = makeTestWallet(3);
-    const rip = await store.ripPack({ machineId: "spark", playerWallet: collector, quantity: 1, demoSponsored: true });
+
+    // Part A: Sponsored MINTED_ONCHAIN slab MUST reject real USDC buyback with zero payout or state mutation
+    const sponsoredRip = await store.ripPack({
+      machineId: "spark",
+      playerWallet: collector,
+      quantity: 1,
+      demoSponsored: true,
+    });
+    const sponsoredCardId = sponsoredRip.pulls[0].pullId;
+
+    await store.flushPendingAnchors();
+    await store.processOutboxOnce();
+
+    const mintedSponsored = await store.getCardDetail(sponsoredCardId);
+    assert.equal(mintedSponsored.mintStatus, "MINTED_ONCHAIN");
+    assert.equal(mintedSponsored.fundingSource, "SPONSORED_DEMO");
+    assert.equal(mintedSponsored.isDemoSponsored, true);
+    assert.equal(mintedSponsored.buybackValueUsdc, 0);
+
+    await assert.rejects(
+      () => store.buybackPull({ pullId: sponsoredCardId, playerWallet: collector }),
+      /funding_source=SPONSORED_DEMO|ineligible/i,
+    );
+    assert.equal(arc.counters.buybackPayoutCalls, 0, "Sponsored slab must not trigger USDC buyback payout");
+
+    const sponsoredPayoutItems = await dbPool.query(
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_payout_items WHERE card_instance_id = $1`,
+      [sponsoredCardId],
+    );
+    assert.equal(sponsoredPayoutItems.rows[0].cnt, 0, "No partial payout reservation allowed on sponsored slab");
+
+    const sponsoredAfterReject = await store.getCardDetail(sponsoredCardId);
+    assert.equal(sponsoredAfterReject.ownershipState, "OWNED");
+    assert.equal(sponsoredAfterReject.mintStatus, "MINTED_ONCHAIN");
+    assert.equal(sponsoredAfterReject.burnTxHash, null);
+    assert.equal(sponsoredAfterReject.custodyMode, "VAULT_CUSTODY");
+
+    const sponsoredOnChain = await store.verifyCardOnChain(sponsoredCardId);
+    assert.equal(sponsoredOnChain.burned, false);
+
+    const sponsoredNonces = await dbPool.query(
+      `SELECT tx_purpose FROM sealpack_arc_nonces WHERE entity_id = $1 ORDER BY nonce ASC`,
+      [sponsoredCardId],
+    );
+    assert.equal(sponsoredNonces.rows.length, 1);
+    assert.equal(sponsoredNonces.rows[0].tx_purpose, "ERC721_MINT");
+
+    // Part B: Real USDC vaulted MINTED_ONCHAIN slab supports Instant Buyback, shares monotonic Treasury nonces, and drains BURN_ARC_ERC721
+    const rip = await store.ripPack({
+      machineId: "spark",
+      playerWallet: collector,
+      txHash: randHex(32),
+      quantity: 1,
+    });
     const cardId = rip.pulls[0].pullId;
 
     await store.flushPendingAnchors();
@@ -436,11 +493,13 @@ describe("SealPack P3 On-Chain Arc ERC-721 DEV Neon Suite", () => {
 
     const mintedDetail = await store.getCardDetail(cardId);
     assert.equal(mintedDetail.mintStatus, "MINTED_ONCHAIN");
+    assert.equal(mintedDetail.fundingSource, "REAL_USDC");
     const tokenId = mintedDetail.erc721TokenId;
 
     // Instant Buyback succeeds while vaulted MINTED_ONCHAIN
     const bb = await store.buybackPull({ pullId: cardId, playerWallet: collector });
     assert.equal(bb.status, "BOUGHT_BACK");
+    assert.equal(arc.counters.buybackPayoutCalls, 1);
 
     // Drain ANCHOR_WALRUS_BUYBACK + BURN_ARC_ERC721 outbox jobs
     await store.flushPendingAnchors();

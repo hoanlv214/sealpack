@@ -4,8 +4,9 @@ import type {
   BinderCollectionDTO,
   CardInstanceDetailDTO,
   ProgressionResponseDTO,
-} from "../db/p0Types.js";
+} from "../db/types.js";
 import { roundUsdc } from "./poolEngine.js";
+import { resolvePullFundingSource } from "./provenance.js";
 import type { PullRecord, SealPackStore } from "./store.js";
 
 export interface ScoutFactMetric {
@@ -619,6 +620,9 @@ export async function evaluateSlabHoldVsBuyback(
   const buybackValueUsdc = detail?.buybackValueUsdc ?? fallbackPull?.buybackValueUsdc ?? 0;
   const buybackExpiresAt = detail?.buybackExpiresAt || fallbackPull?.buybackExpiresAt || "";
   const isDemoSponsored = Boolean(detail?.isDemoSponsored ?? fallbackPull?.isDemoSponsored);
+  const fundingSource =
+    detail?.fundingSource ??
+    (fallbackPull ? resolvePullFundingSource(fallbackPull) : isDemoSponsored ? "SPONSORED_DEMO" : "UNKNOWN_LEGACY");
   const packPriceUsdc = fallbackPull?.packPriceUsdc ?? detail?.legacyPull?.packPriceUsdc ?? 0;
 
   const expiresMs = Date.parse(buybackExpiresAt);
@@ -629,7 +633,9 @@ export async function evaluateSlabHoldVsBuyback(
   const buybackEligible =
     ownershipState === "OWNED" &&
     buybackWindowActive &&
-    (!isDemoSponsored || CONFIG.allowSponsoredBuyback);
+    fundingSource === "REAL_USDC" &&
+    !isDemoSponsored &&
+    buybackValueUsdc > 0;
 
   let ownedCopiesOfCard: number | null = null;
   let isDuplicateInBinder: boolean | null = null;

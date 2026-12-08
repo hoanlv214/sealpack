@@ -596,4 +596,180 @@ describe("SealPack Grail Vault & Security Hardening Suite (dev-p3-onchain-nft)",
     await store1.close();
     await store2.close();
   });
+
+  it("T7: Route auth, ownership guards, and batched listGiftsSql enforce fail-closed security", async () => {
+    const tokenA = await signInWithAccount(baseUrl, acctA);
+    const tokenB = await signInWithAccount(baseUrl, acctB);
+
+    // 1. Unauthenticated demoSponsored HTTP requests are rejected 401 when allowPublicSponsoredDemo is false
+    for (const [path, body] of [
+      ["/api/packs/rip", { machineId: "spark", playerWallet: acctA.address, quantity: 1, demoSponsored: true }],
+      ["/api/battles", { machineId: "spark", mode: "1V1", packsPerPlayer: 1, playerWallet: acctA.address, demoSponsored: true }],
+      [
+        "/api/gifts",
+        {
+          machineId: "spark",
+          quantity: 1,
+          senderWallet: acctA.address,
+          recipientWallet: acctB.address,
+          demoSponsored: true,
+        },
+      ],
+    ]) {
+      const r = await fetch(`${baseUrl}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.equal(r.status, 401, `Expected 401 on unauthenticated demoSponsored POST ${path}`);
+    }
+
+    // 2. Wallet mismatch on demoSponsored is rejected 403
+    const mismatchRes = await fetch(`${baseUrl}/api/packs/rip`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({
+        machineId: "spark",
+        playerWallet: acctA.address,
+        quantity: 1,
+        demoSponsored: true,
+      }),
+    });
+    assert.equal(mismatchRes.status, 403);
+
+    // 3. Combining txHash + demoSponsored is rejected on ripPack, createGiftPack, and contributeVault
+    const comboRip = await fetch(`${baseUrl}/api/packs/rip`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenA}` },
+      body: JSON.stringify({
+        machineId: "spark",
+        playerWallet: acctA.address,
+        quantity: 1,
+        txHash: randHex(32),
+        demoSponsored: true,
+      }),
+    });
+    assert.equal(comboRip.status, 400);
+    assert.match((await comboRip.json()).error, /Cannot combine txHash with demoSponsored/i);
+
+    await assert.rejects(
+      store.createGiftPack({
+        machineId: "spark",
+        quantity: 1,
+        senderWallet: acctA.address,
+        recipientWallet: acctB.address,
+        txHash: randHex(32),
+        demoSponsored: true,
+      }),
+      /Cannot combine txHash with demoSponsored/i,
+    );
+
+    const activeVault = (await store.getVaults()).activeVault;
+    await assert.rejects(
+      store.contributeVault({
+        vaultId: activeVault.vaultId,
+        contributorWallet: acctA.address,
+        amountUsdc: 0.25,
+        txHash: randHex(32),
+        demoSponsored: true,
+      }),
+      /Cannot combine txHash with demoSponsored/i,
+    );
+
+    // 4. Battle fill-bots requires authentication and creator ownership
+    const lobby = await store.createBattle({
+      machineId: "spark",
+      mode: "1V1",
+      packsPerPlayer: 1,
+      playerWallet: acctA.address,
+      demoSponsored: true,
+    });
+    const fillUnauth = await fetch(`${baseUrl}/api/battles/${encodeURIComponent(lobby.battleId)}/fill-bots`, {
+      method: "POST",
+    });
+    assert.equal(fillUnauth.status, 401);
+
+    const fillNonCreator = await fetch(`${baseUrl}/api/battles/${encodeURIComponent(lobby.battleId)}/fill-bots`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(fillNonCreator.status, 400);
+    assert.match((await fillNonCreator.json()).error, /Only the battle creator wallet/i);
+
+    const fillCreator = await fetch(`${baseUrl}/api/battles/${encodeURIComponent(lobby.battleId)}/fill-bots`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(fillCreator.status, 200);
+    assert.equal((await fillCreator.json()).battle.status, "SETTLED");
+
+    // 5. Card mint requires authentication, owner match, and OWNED state (disallowing TRADE_PENDING)
+    const ripA = await store.ripPack({
+      machineId: "spark",
+      playerWallet: acctA.address,
+      quantity: 1,
+      demoSponsored: true,
+    });
+    const ripB = await store.ripPack({
+      machineId: "spark",
+      playerWallet: acctB.address,
+      quantity: 1,
+      demoSponsored: true,
+    });
+    const cardAId = ripA.pull.pullId;
+    const cardBId = ripB.pull.pullId;
+
+    const mintUnauth = await fetch(`${baseUrl}/api/cards/${encodeURIComponent(cardAId)}/mint`, { method: "POST" });
+    assert.equal(mintUnauth.status, 401);
+
+    const mintWrongOwner = await fetch(`${baseUrl}/api/cards/${encodeURIComponent(cardAId)}/mint`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(mintWrongOwner.status, 400);
+    assert.match((await mintWrongOwner.json()).error, /Only the card owner wallet/i);
+
+    const trade = await store.createTradeOffer({
+      proposerWallet: acctA.address,
+      counterpartyWallet: acctB.address,
+      offeredCardIds: [cardAId],
+      requestedCardIds: [cardBId],
+    });
+    try {
+      await assert.rejects(
+        repo.reserveSlabMint({
+          cardInstanceId: cardAId,
+          chainId: CONFIG.arcChainId,
+          fromAddress: "0x0000000000000000000000000000000000009999",
+          contractAddress: "0x0000000000000000000000000000000000008888",
+          onChainPendingNonce: 0,
+        }),
+        /ownership_state=TRADE_PENDING/i,
+      );
+    } finally {
+      await store.cancelTradeOffer({ tradeId: trade.tradeId, actorWallet: acctA.address });
+    }
+
+    // 6. Verify batched listGiftsSql returns opened gifts with populated revealedCards
+    const gift = await store.createGiftPack({
+      machineId: "spark",
+      quantity: 1,
+      senderWallet: acctA.address,
+      recipientWallet: acctB.address,
+      demoSponsored: true,
+    });
+    const claimedGift = await store.claimGiftPack({
+      giftId: gift.giftId,
+      claimerWallet: acctB.address,
+    });
+    assert.equal(claimedGift.status, "OPENED");
+
+    const listRes = await fetch(`${baseUrl}/api/gifts?wallet=${encodeURIComponent(acctA.address)}&limit=10`);
+    assert.equal(listRes.status, 200);
+    const listData = await listRes.json();
+    const fetchedGift = listData.gifts?.find((g) => g.giftId === gift.giftId);
+    assert.ok(fetchedGift, "Expected claimed gift in GET /api/gifts");
+    assert.equal(fetchedGift.status, "OPENED");
+    assert.equal(fetchedGift.revealedCards.length, 1);
+  });
 });

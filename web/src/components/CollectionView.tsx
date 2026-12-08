@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Award, BookOpen, Coins, ExternalLink, FileCheck2, Flame, Grid, ShieldCheck, Trophy, Wallet } from "lucide-react";
-import { api, type BinderResponse, type ProgressionResponse, type PullRecord } from "../services/api";
+import { api, isCardBuybackEligible, type BinderResponse, type ProgressionResponse, type PullRecord } from "../services/api";
 import { CardSlab } from "./CardArtwork";
 import { CardDetailModal } from "./CardDetailModal";
 import { ProgressionView } from "./ProgressionView";
@@ -388,7 +388,7 @@ export function CollectionView({
                       {pull.status === "OWNED" ? "HELD" : "SOLD"}
                     </span>
                     <span className="truncate" style={{ color: "var(--t2)" }}>
-                      {pull.buybackValueUsdc > 0 && !(pull.isDemoSponsored && pull.poolId.startsWith("vault_"))
+                      {isCardBuybackEligible(pull)
                         ? `Buyback $${pull.buybackValueUsdc.toFixed(4)}`
                         : "Collectible"}
                     </span>
@@ -396,7 +396,7 @@ export function CollectionView({
 
                   <div className="card-action-row">
                     {pull.status === "OWNED" ? (
-                      pull.buybackValueUsdc > 0 && !(pull.isDemoSponsored && pull.poolId.startsWith("vault_")) ? (
+                      isCardBuybackEligible(pull) ? (
                         <button
                           type="button"
                           className="btn btn-gold btn-sm"

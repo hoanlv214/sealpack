@@ -306,15 +306,29 @@ export function App() {
   };
 
   const handleJoinBattle = async (battle: BattleDetail): Promise<BattleDetail> => {
-    if (!isConnected || !walletAddress || !treasury) {
+    const fundingMode = battle.fundingMode ?? "UNKNOWN_LEGACY";
+    if (fundingMode === "UNKNOWN_LEGACY") {
+      const err = new Error("Legacy battle lobby cannot be joined with real USDC or sponsored demo.");
+      toast.error(err.message);
+      throw err;
+    }
+    if (!isConnected || !walletAddress || (fundingMode === "REAL_USDC" && !treasury)) {
       toast.info("Connect your wallet to join Pack Battles");
       await handleOpenConnect();
       throw new Error("Connect your wallet first.");
     }
-    const toastId = toast.loading("Joining Battle seat...");
+    const toastId = toast.loading(
+      fundingMode === "SPONSORED_DEMO" ? "Joining Sponsored Battle seat..." : "Joining Battle seat...",
+    );
     try {
-      const txHash = await sendArcUsdc(treasury.treasuryAddress, battle.entryCostUsdc);
-      const res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, txHash });
+      let res: { ok: boolean; battle: BattleDetail };
+      if (fundingMode === "SPONSORED_DEMO") {
+        await ensureWalletSession();
+        res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, demoSponsored: true });
+      } else {
+        const txHash = await sendArcUsdc(treasury!.treasuryAddress, battle.entryCostUsdc);
+        res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, txHash });
+      }
       toast.success(
         res.battle.status === "SETTLED"
           ? `Battle Settled · Winner ${shortAddr(res.battle.winnerWallet || "")}!`
@@ -330,8 +344,14 @@ export function App() {
   };
 
   const handleFillBattleBots = async (battleId: string): Promise<BattleDetail> => {
+    if (!isConnected || !walletAddress) {
+      toast.info("Connect the battle creator wallet first.");
+      await handleOpenConnect();
+      throw new Error("Connect your wallet first.");
+    }
     const toastId = toast.loading("Filling remaining seats with House Bot & resolving...");
     try {
+      await ensureWalletSession();
       const res = await api.fillBattleBots(battleId);
       toast.success(`Battle Settled · Winner ${shortAddr(res.battle.winnerWallet || "")}!`, { id: toastId });
       void refreshAll();
@@ -372,6 +392,7 @@ export function App() {
           txHash,
         });
       } else {
+        await ensureWalletSession();
         res = await api.createGiftPack({
           machineId: params.machineId,
           quantity: params.quantity,
@@ -561,6 +582,7 @@ export function App() {
       `Ripping ${packQuantity > 1 ? `${packQuantity}x ` : ""}${selectedMachine.config.name} on Arc Testnet...`,
     );
     try {
+      await ensureWalletSession();
       const res = await api.ripPack({
         machineId: selectedMachine.config.id,
         playerWallet: walletAddress,
@@ -719,6 +741,7 @@ export function App() {
     }
     const toastId = toast.loading(`Sponsoring +$${amountUsdc.toFixed(2)} USDC to Grail Vault...`);
     try {
+      await ensureWalletSession();
       const res = await api.contributeVault(vaultId, {
         contributorWallet: walletAddress,
         amountUsdc,

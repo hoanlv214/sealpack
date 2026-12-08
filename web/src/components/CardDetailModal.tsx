@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Clock, Coins, ExternalLink, ShieldAlert, Sparkles, X } from "lucide-react";
 import { toast } from "sonner";
-import { api, type CardInstanceDetail } from "../services/api";
+import { api, isCardBuybackEligible, type CardInstanceDetail } from "../services/api";
 import { CardSlab } from "./CardArtwork";
 import { VerifyPanel } from "./VerifyPanel";
 import { friendlyError } from "../utils/errors";
@@ -201,15 +201,30 @@ export function CardDetailModal({
                   )}
 
                   {detail.ownershipState === "OWNED" && onBuyback && (
-                    <button
-                      type="button"
-                      className="btn btn-gold btn-sm"
-                      disabled={buyingBack}
-                      onClick={handleTriggerBuyback}
-                    >
-                      <Coins size={14} />
-                      <span>{buyingBack ? "Settling..." : `Instant Buyback ($${detail.buybackValueUsdc.toFixed(4)})`}</span>
-                    </button>
+                    isCardBuybackEligible(detail) ? (
+                      <button
+                        type="button"
+                        className="btn btn-gold btn-sm"
+                        disabled={buyingBack}
+                        onClick={handleTriggerBuyback}
+                      >
+                        <Coins size={14} />
+                        <span>{buyingBack ? "Settling..." : `Instant Buyback ($${detail.buybackValueUsdc.toFixed(4)})`}</span>
+                      </button>
+                    ) : (
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          padding: "6px 10px",
+                          borderRadius: 8,
+                          border: "1px solid var(--bdr)",
+                          color: "var(--t3)",
+                        }}
+                      >
+                        Collectible Only · Buyback N/A
+                      </span>
+                    )
                   )}
 
                   {detail.legacyPull?.arcPayment.explorerUrl && (

@@ -1,6 +1,6 @@
 import { CONFIG } from "../config.js";
 import type { IStateRepository } from "../db/repository.js";
-import type { StagedBuybackAnchorPayload } from "../db/p0Types.js";
+import type { StagedBuybackAnchorPayload } from "../db/types.js";
 import type { IArcUsdcService } from "./arcUsdc.js";
 import type { IArcSlabNftService } from "./arcSlabNft.js";
 import type { IMorseWalrusService } from "./morseWalrus.js";

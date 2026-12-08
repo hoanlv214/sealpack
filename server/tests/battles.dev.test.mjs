@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { CONFIG } from "../dist/config.js";
 import { assertDevBranchSafety } from "../dist/db/migrations/index.js";
-import { applyP1Seed } from "../dist/db/migrations/003_p1_seed.js";
+import { applyP1Seed } from "../dist/db/migrations/003_battles_seed.js";
 import { PostgresRepository } from "../dist/db/repository.js";
 import { canonicalJson, sha256Hex } from "../dist/services/poolEngine.js";
 import { SealPackStore } from "../dist/services/store.js";

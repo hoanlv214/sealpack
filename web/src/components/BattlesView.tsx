@@ -293,6 +293,22 @@ export function BattlesView({
                 <div>
                   <div className="ax-chips-row">
                     <span className={cn("ax-chip", statusChipClass(activeBattle.status))}>{activeBattle.status}</span>
+                    <span
+                      className={cn(
+                        "ax-chip",
+                        activeBattle.fundingMode === "REAL_USDC"
+                          ? "is-gold"
+                          : activeBattle.fundingMode === "SPONSORED_DEMO"
+                            ? "is-bot"
+                            : "",
+                      )}
+                    >
+                      {activeBattle.fundingMode === "REAL_USDC"
+                        ? "REAL USDC"
+                        : activeBattle.fundingMode === "SPONSORED_DEMO"
+                          ? "SPONSORED DEMO"
+                          : "LEGACY"}
+                    </span>
                     <span className="ax-chip">{activeBattle.machineId.toUpperCase()}</span>
                     <span className="ax-chip">{activeBattle.mode}</span>
                     <span className="ax-chip">{activeBattle.packsPerPlayer}x pack</span>
@@ -324,28 +340,34 @@ export function BattlesView({
                       type="button"
                       data-testid="btn-join-open-battle"
                       className="btn btn-gold ax-btn is-compact"
-                      disabled={busyAction !== null}
+                      disabled={busyAction !== null || (activeBattle.fundingMode ?? "UNKNOWN_LEGACY") === "UNKNOWN_LEGACY"}
                       onClick={() => (hasWallet ? void handleJoin(activeBattle) : onOpenConnect?.())}
                     >
                       {hasWallet ? <Users size={13} /> : <Wallet size={13} />}
                       <span>
-                        {busyAction === `join:${activeBattle.battleId}`
-                          ? "Joining…"
-                          : hasWallet
-                            ? `Join seat · $${activeBattle.entryCostUsdc.toFixed(2)}`
-                            : "Connect Wallet to Join"}
+                        {(activeBattle.fundingMode ?? "UNKNOWN_LEGACY") === "UNKNOWN_LEGACY"
+                          ? "Legacy Lobby Locked"
+                          : busyAction === `join:${activeBattle.battleId}`
+                            ? "Joining…"
+                            : hasWallet
+                              ? activeBattle.fundingMode === "SPONSORED_DEMO"
+                                ? "Join seat · Sponsored Demo"
+                                : `Join seat · $${activeBattle.entryCostUsdc.toFixed(2)}`
+                              : "Connect Wallet to Join"}
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      data-testid="btn-fill-bot-battle"
-                      className="btn ax-btn is-compact"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleFill(activeBattle.battleId)}
-                    >
-                      <Bot size={13} />
-                      <span>{busyAction === `fill:${activeBattle.battleId}` ? "Filling…" : "Fill with House Bot"}</span>
-                    </button>
+                    {(!hasWallet || activeBattle.creatorWallet.toLowerCase() === cleanWalletLower) && (
+                      <button
+                        type="button"
+                        data-testid="btn-fill-bot-battle"
+                        className="btn ax-btn is-compact"
+                        disabled={busyAction !== null}
+                        onClick={() => (hasWallet ? void handleFill(activeBattle.battleId) : onOpenConnect?.())}
+                      >
+                        <Bot size={13} />
+                        <span>{busyAction === `fill:${activeBattle.battleId}` ? "Filling…" : "Fill with House Bot"}</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

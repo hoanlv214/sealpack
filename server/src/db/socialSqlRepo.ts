@@ -5,15 +5,15 @@ import { CONFIG } from "../config.js";
 import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
 import type { PullRecord } from "../services/store.js";
-import { recordProgressionEventTx, syncAutoUnlockedCosmeticsTx } from "./p0SqlRepo.js";
-import { consumeBattleTxHashTx } from "./p1SqlRepo.js";
+import { recordProgressionEventTx, syncAutoUnlockedCosmeticsTx } from "./progressionSqlRepo.js";
 import {
   deriveGenericGrade,
   deriveGradingId,
   deriveParallelLabel,
   deriveVaultId,
   enqueueSlabMintJobTx,
-} from "./p3SqlRepo.js";
+} from "./slabNftSqlRepo.js";
+import { buildCardTemplateFromRow, consumeArcTxHashTx, iso } from "./sqlHelpers.js";
 import type {
   ActivityCategory,
   ActivityEventDTO,
@@ -23,40 +23,7 @@ import type {
   TradeItemDTO,
   TradeOfferDTO,
   TradeStatus,
-} from "./p0Types.js";
-
-function iso(d: Date | string | null | undefined): string | null {
-  if (!d) return null;
-  return d instanceof Date ? d.toISOString() : String(d);
-}
-
-function cardFromInstanceRow(row: {
-  card_definition_id: string;
-  machine_id: MachineId;
-  name: string;
-  set_name: string;
-  rarity: RarityTier;
-  grade: string;
-  fmv_usdc: string;
-  edition: string;
-  tagline: string;
-  artwork_id: string;
-  pool_copies: number;
-}): CardTemplate {
-  return {
-    id: row.card_definition_id,
-    machineId: row.machine_id,
-    name: row.name,
-    set: row.set_name,
-    rarity: row.rarity,
-    grade: row.grade,
-    fmvUsdc: Number(row.fmv_usdc),
-    edition: row.edition,
-    tagline: row.tagline,
-    artworkId: row.artwork_id,
-    poolCopies: Number(row.pool_copies || 1),
-  };
-}
+} from "./types.js";
 
 // ============================================================================
 // 1. GIFT PACKS
@@ -82,7 +49,7 @@ export async function createGiftPackSql(
   }
 
   const txLower = params.payment.txHash.trim().toLowerCase();
-  await consumeBattleTxHashTx(client, txLower, `gift:${params.giftId}`);
+  await consumeArcTxHashTx(client, txLower, `gift:${params.giftId}`);
 
   const cleanMsg = params.message ? params.message.trim().slice(0, 240) : null;
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -265,7 +232,7 @@ export async function claimGiftPackSql(
       commitment: slot.commitment,
       entropyDigest,
       card: slot.card,
-      buybackValueUsdc: roundUsdc(slot.card.fmvUsdc * machine.buybackRate, 4),
+      buybackValueUsdc: gift.sponsored ? 0 : roundUsdc(slot.card.fmvUsdc * machine.buybackRate, 4),
     });
   }
 
@@ -337,6 +304,8 @@ export async function claimGiftPackSql(
       buybackValueUsdc: d.buybackValueUsdc,
       buybackExpiresAt,
       status: "OWNED",
+      isDemoSponsored: Boolean(gift.sponsored),
+      fundingSource: gift.sponsored ? "SPONSORED_DEMO" : "REAL_USDC",
       arcPayment: {
         payer: gift.sender_wallet,
         recipient: claimerLower,
@@ -403,6 +372,7 @@ export async function claimGiftPackSql(
         fmv_usdc, buyback_rate, buyback_value_usdc, buyback_expires_at,
         initial_owner_wallet, current_owner_wallet, ownership_state, mint_status,
         vault_id, grading_company, grading_id, generic_grade, parallel_label, release_year, nft_standard,
+        is_demo_sponsored, funding_source,
         arc_reveal_tx_hash, slot_commitment, entropy_digest, salt,
         receipt_content_sha256, revealed_at, updated_at
       )
@@ -412,8 +382,9 @@ export async function claimGiftPackSql(
         $10, $11, $12, $13::timestamptz,
         $14, $14, 'OWNED', 'NONE',
         $15, 'SealPack Grading (SPG)', $16, $17, $18, 2026, 'ERC-721',
-        $19, $20, $21, $22,
-        $23, $24::timestamptz, NOW()
+        $19, $20,
+        $21, $22, $23, $24,
+        $25, $26::timestamptz, NOW()
       )
       `,
       [
@@ -435,6 +406,8 @@ export async function claimGiftPackSql(
         gradingId,
         genericGrade,
         parallelLabel,
+        Boolean(gift.sponsored),
+        gift.sponsored ? "SPONSORED_DEMO" : "REAL_USDC",
         gift.arc_tx_hash,
         d.commitment,
         d.entropyDigest,
@@ -652,73 +625,91 @@ export async function recordWalrusGiftAnchoredSql(
   return updatedPulls;
 }
 
-export async function getGiftDetailSql(pool: Pool, giftId: string): Promise<GiftPackDTO | null> {
-  const res = await pool.query<{
-    gift_id: string;
-    machine_id: MachineId;
-    quantity: number;
-    total_cost_usdc: string;
-    sender_wallet: string;
-    recipient_wallet: string;
-    message: string | null;
-    arc_tx_hash: string;
-    arc_block_number: string;
-    arc_explorer_url: string;
-    sponsored: boolean;
-    status: GiftStatus;
-    claimed_by_wallet: string | null;
-    expires_at: Date | string;
-    claimed_at: Date | string | null;
-    opened_at: Date | string | null;
-    cancelled_at: Date | string | null;
-    revealed_card_instance_ids: string[];
-    receipt_content_sha256: string | null;
-    walrus_blob_id: string | null;
-    walrus_blob_sha256: string | null;
-    walrus_url: string | null;
-    created_at: Date | string;
-  }>(`SELECT * FROM sealpack_gifts WHERE gift_id = $1`, [giftId]);
-  const g = res.rows[0];
-  if (!g) return null;
+interface GiftDbRow {
+  gift_id: string;
+  machine_id: MachineId;
+  quantity: number;
+  total_cost_usdc: string;
+  sender_wallet: string;
+  recipient_wallet: string;
+  message: string | null;
+  arc_tx_hash: string;
+  arc_block_number: string;
+  arc_explorer_url: string;
+  sponsored: boolean;
+  status: GiftStatus;
+  claimed_by_wallet: string | null;
+  expires_at: Date | string;
+  claimed_at: Date | string | null;
+  opened_at: Date | string | null;
+  cancelled_at: Date | string | null;
+  revealed_card_instance_ids: string[];
+  receipt_content_sha256: string | null;
+  walrus_blob_id: string | null;
+  walrus_blob_sha256: string | null;
+  walrus_url: string | null;
+  created_at: Date | string;
+}
 
-  const ids = Array.isArray(g.revealed_card_instance_ids) ? g.revealed_card_instance_ids.map(String) : [];
-  let revealedCards: GiftPackDTO["revealedCards"] = [];
-  if (ids.length > 0) {
-    const cardsRes = await pool.query<{
-      card_instance_id: string;
-      pool_id: string;
-      slot_index: number;
-      card_definition_id: string;
-      machine_id: MachineId;
-      name: string;
-      set_name: string;
-      rarity: RarityTier;
-      grade: string;
-      fmv_usdc: string;
-      edition: string;
-      tagline: string;
-      artwork_id: string;
-      pool_copies: number;
-    }>(
-      `
-      SELECT ci.card_instance_id, ci.pool_id, ci.slot_index, ci.card_definition_id,
-             ci.machine_id, cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text,
-             cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
-      FROM sealpack_card_instances ci
-      JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
-      WHERE ci.card_instance_id = ANY($1::text[])
-      ORDER BY ci.revealed_at ASC, ci.card_instance_id ASC
-      `,
-      [ids],
-    );
-    revealedCards = cardsRes.rows.map((r) => ({
+interface GiftRevealedCardRow {
+  card_instance_id: string;
+  pool_id: string;
+  slot_index: number;
+  card_definition_id: string;
+  machine_id: MachineId;
+  name: string;
+  set_name: string;
+  rarity: RarityTier;
+  grade: string;
+  fmv_usdc: string;
+  edition: string;
+  tagline: string;
+  artwork_id: string;
+  pool_copies: number;
+}
+
+async function fetchRevealedGiftCardsMap(
+  pool: Pool,
+  cardIds: string[],
+): Promise<Map<string, GiftPackDTO["revealedCards"][number]>> {
+  const map = new Map<string, GiftPackDTO["revealedCards"][number]>();
+  if (cardIds.length === 0) return map;
+
+  const uniqueIds = Array.from(new Set(cardIds));
+  const cardsRes = await pool.query<GiftRevealedCardRow>(
+    `
+    SELECT ci.card_instance_id, ci.pool_id, ci.slot_index, ci.card_definition_id,
+           ci.machine_id, cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text,
+           cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
+    FROM sealpack_card_instances ci
+    JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
+    WHERE ci.card_instance_id = ANY($1::text[])
+    ORDER BY ci.revealed_at ASC, ci.card_instance_id ASC
+    `,
+    [uniqueIds],
+  );
+  for (const r of cardsRes.rows) {
+    map.set(r.card_instance_id, {
       cardInstanceId: r.card_instance_id,
-      card: cardFromInstanceRow(r),
+      card: buildCardTemplateFromRow(r),
       slotIndex: Number(r.slot_index),
       poolId: r.pool_id,
-    }));
+    });
   }
+  return map;
+}
 
+function mapGiftRowToDto(
+  g: GiftDbRow,
+  revealedCardsMap: Map<string, GiftPackDTO["revealedCards"][number]>,
+): GiftPackDTO {
+  const idSet = new Set(Array.isArray(g.revealed_card_instance_ids) ? g.revealed_card_instance_ids.map(String) : []);
+  const revealedCards: GiftPackDTO["revealedCards"] = [];
+  for (const [cardId, entry] of revealedCardsMap.entries()) {
+    if (idSet.has(cardId)) {
+      revealedCards.push(entry);
+    }
+  }
   return {
     giftId: g.gift_id,
     machineId: g.machine_id,
@@ -746,21 +737,37 @@ export async function getGiftDetailSql(pool: Pool, giftId: string): Promise<Gift
   };
 }
 
+export async function getGiftDetailSql(pool: Pool, giftId: string): Promise<GiftPackDTO | null> {
+  const res = await pool.query<GiftDbRow>(`SELECT * FROM sealpack_gifts WHERE gift_id = $1`, [giftId]);
+  const g = res.rows[0];
+  if (!g) return null;
+
+  const ids = Array.isArray(g.revealed_card_instance_ids) ? g.revealed_card_instance_ids.map(String) : [];
+  const revealedCardsMap = await fetchRevealedGiftCardsMap(pool, ids);
+  return mapGiftRowToDto(g, revealedCardsMap);
+}
+
 export async function listGiftsSql(pool: Pool, params: { wallet?: string; limit?: number }): Promise<GiftPackDTO[]> {
   const safeLimit = Math.min(Math.max(1, Number(params.limit) || 30), 100);
   const cleanWallet = params.wallet ? params.wallet.trim().toLowerCase() : null;
-  const rowsRes = await pool.query<{ gift_id: string }>(
+  const rowsRes = await pool.query<GiftDbRow>(
     cleanWallet
-      ? `SELECT gift_id FROM sealpack_gifts WHERE sender_wallet = $1 OR recipient_wallet = $1 ORDER BY created_at DESC LIMIT $2`
-      : `SELECT gift_id FROM sealpack_gifts ORDER BY created_at DESC LIMIT $1`,
+      ? `SELECT * FROM sealpack_gifts WHERE sender_wallet = $1 OR recipient_wallet = $1 ORDER BY created_at DESC LIMIT $2`
+      : `SELECT * FROM sealpack_gifts ORDER BY created_at DESC LIMIT $1`,
     cleanWallet ? [cleanWallet, safeLimit] : [safeLimit],
   );
-  const out: GiftPackDTO[] = [];
-  for (const r of rowsRes.rows) {
-    const det = await getGiftDetailSql(pool, r.gift_id);
-    if (det) out.push(det);
+  if (rowsRes.rows.length === 0) return [];
+
+  const allCardIds: string[] = [];
+  for (const g of rowsRes.rows) {
+    if (Array.isArray(g.revealed_card_instance_ids)) {
+      for (const id of g.revealed_card_instance_ids) {
+        allCardIds.push(String(id));
+      }
+    }
   }
-  return out;
+  const revealedCardsMap = await fetchRevealedGiftCardsMap(pool, allCardIds);
+  return rowsRes.rows.map((g) => mapGiftRowToDto(g, revealedCardsMap));
 }
 
 // ============================================================================
@@ -1288,7 +1295,7 @@ export async function getTradeDetailSql(pool: Pool, tradeId: string): Promise<Tr
     isActive: r.is_active,
     ownershipState: r.ownership_state,
     currentOwnerWallet: r.current_owner_wallet,
-    card: cardFromInstanceRow(r),
+    card: buildCardTemplateFromRow(r),
     slotIndex: Number(r.slot_index),
     poolId: r.pool_id,
   });

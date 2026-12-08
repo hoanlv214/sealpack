@@ -71,6 +71,22 @@ export interface MachineSummary {
   merkleRoot: string;
 }
 
+export type BattleFundingMode = "REAL_USDC" | "SPONSORED_DEMO" | "UNKNOWN_LEGACY";
+export type CardFundingSource = "REAL_USDC" | "SPONSORED_DEMO" | "HOUSE_BOT" | "UNKNOWN_LEGACY";
+
+export function isCardBuybackEligible(item: {
+  fundingSource?: CardFundingSource;
+  isDemoSponsored?: boolean;
+  buybackValueUsdc?: number;
+}): boolean {
+  if (Number(item.buybackValueUsdc ?? 0) <= 0) return false;
+  if (item.fundingSource) {
+    return item.fundingSource === "REAL_USDC" && item.isDemoSponsored !== true;
+  }
+  if (item.isDemoSponsored) return false;
+  return true;
+}
+
 export interface PullRecord {
   pullId: string;
   machineId: "spark" | "nova" | "sovereign";
@@ -89,6 +105,7 @@ export interface PullRecord {
   buybackExpiresAt: string;
   status: "OWNED" | "BOUGHT_BACK";
   isDemoSponsored?: boolean;
+  fundingSource?: CardFundingSource;
   arcPayment: {
     payer: string;
     recipient: string;
@@ -574,6 +591,7 @@ export interface CardInstanceDetail {
   currentOwnerWallet: string | null;
   ownershipState: "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" | "WITHDRAW_PENDING" | "WITHDRAWN" | "TRADE_PENDING";
   isDemoSponsored?: boolean;
+  fundingSource?: CardFundingSource;
   mintStatus: "NONE" | "MINT_PENDING" | "MINTED_ONCHAIN";
   erc721Contract: string | null;
   erc721TokenId: string | null;
@@ -725,6 +743,7 @@ export interface BattleDetail {
   maxPlayers: number;
   packsPerPlayer: number;
   entryCostUsdc: number;
+  fundingMode?: BattleFundingMode;
   status: BattleStatus;
   creatorWallet: string;
   battleSeed: string | null;

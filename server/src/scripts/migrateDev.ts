@@ -4,7 +4,7 @@ import { Pool } from "pg";
 import { privateKeyToAccount } from "viem/accounts";
 import { CONFIG } from "../config.js";
 import { assertDevBranchSafety, runSchemaAndSeedMigrations, withDdlTx } from "../db/migrations/index.js";
-import { analyzeBackfillDryRun, applyP0Backfill, type BackfillDryRunReport } from "../db/migrations/002_p0_backfill.js";
+import { analyzeBackfillDryRun, applyP0Backfill, type BackfillDryRunReport } from "../db/migrations/002_ledger_backfill.js";
 
 const DEFAULT_REPORT_PATH = resolve(
   "C:/Users/Admin/.gemini/antigravity/brain/ae3d2940-4b5e-45cb-8cbb-259ffc8d65c2/p0_backfill_dryrun_68.md",
@@ -112,7 +112,7 @@ async function main() {
         const report = await analyzeBackfillDryRun(client);
         const md = formatDryRunMarkdown(report, branch, maskedHost);
         writeFileSync(DEFAULT_REPORT_PATH, md, "utf8");
-        console.log(`[p0MigrateDev] Dry-run complete on branch=${branch} host=${maskedHost}`);
+        console.log(`[migrateDev] Dry-run complete on branch=${branch} host=${maskedHost}`);
         console.log(
           JSON.stringify(
             {
@@ -144,10 +144,10 @@ async function main() {
     }
 
     if (apply) {
-      console.log(`[p0MigrateDev] Applying P0 TX1+TX2 (schema + seed) on branch=${branch} host=${maskedHost}...`);
+      console.log(`[migrateDev] Applying P0 TX1+TX2 (schema + seed) on branch=${branch} host=${maskedHost}...`);
       await runSchemaAndSeedMigrations(pool);
 
-      console.log(`[p0MigrateDev] Applying P0 TX3 (idempotent backfill, DB-only) on branch=${branch}...`);
+      console.log(`[migrateDev] Applying P0 TX3 (idempotent backfill, DB-only) on branch=${branch}...`);
       const treasuryAddr = getTreasuryAddressFromEnv();
       const backfillSummary = await withDdlTx(pool, async (client) => applyP0Backfill(client, treasuryAddr));
 
@@ -171,6 +171,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("[p0MigrateDev] Fatal:", err);
+  console.error("[migrateDev] Fatal:", err);
   process.exit(1);
 });

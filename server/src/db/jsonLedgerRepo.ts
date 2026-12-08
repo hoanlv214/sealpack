@@ -11,10 +11,12 @@ import {
   P0_MISSIONS_SEED,
 } from "../services/progression.js";
 import { canonicalJson, sha256Hex, type WalrusSealAnchor } from "../services/poolEngine.js";
+import { resolvePullFundingSource } from "../services/provenance.js";
 import type { PersistedState, PullRecord } from "../services/store.js";
 import type {
   BinderCollectionDTO,
   BinderResponseDTO,
+  CardFundingSource,
   CardInstanceDetailDTO,
   CosmeticItemDTO,
   MissionProgressDTO,
@@ -24,7 +26,11 @@ import type {
   ProgressionResponseDTO,
   ReservedBuybackBatch,
   StagedBuybackAnchorPayload,
-} from "./p0Types.js";
+} from "./types.js";
+
+export function resolveJsonPullFundingSource(pull: PullRecord): CardFundingSource {
+  return resolvePullFundingSource(pull);
+}
 
 /**
  * Stateful in-memory P0 companion for JsonFileRepository (used strictly in offline unit tests).
@@ -171,12 +177,15 @@ export class JsonP0StoreHelper {
         throw new Error("Only the card owner wallet can claim Instant Buyback.");
       }
       const isVault = pull.poolId.startsWith("vault_");
-      const sponsored = Boolean(pull.isDemoSponsored ?? pull.arcPayment?.sponsored);
-      if ((isVault && sponsored) || pull.buybackValueUsdc <= 0) {
-        throw new Error(`Sponsored testnet Grail Vault slab ${pull.pullId} is collectible-only and ineligible for USDC buyback.`);
+      const explicitSponsored = pull.isDemoSponsored === true || pull.arcPayment?.sponsored === true;
+      const fundingSource = resolveJsonPullFundingSource(pull);
+      if (fundingSource !== "REAL_USDC") {
+        throw new Error(
+          `Card ${pull.pullId} (funding_source=${fundingSource}) is ineligible for real USDC buyback.`,
+        );
       }
-      if (!CONFIG.allowSponsoredBuyback && sponsored) {
-        throw new Error(`Sponsored testnet card ${pull.pullId} is ineligible for real USDC buyback.`);
+      if ((isVault && explicitSponsored) || pull.buybackValueUsdc <= 0) {
+        throw new Error(`Card ${pull.pullId} is collectible-only and ineligible for real USDC buyback.`);
       }
       if (Date.now() > Date.parse(pull.buybackExpiresAt)) {
         throw new Error(`7-day Instant Buyback window has expired for ${pull.pullId}.`);
@@ -561,6 +570,7 @@ export class JsonP0StoreHelper {
       currentOwnerWallet: ownState === "BOUGHT_BACK" ? null : pull.ownerWallet.toLowerCase(),
       ownershipState: ownState,
       isDemoSponsored: Boolean(pull.isDemoSponsored ?? pull.arcPayment?.sponsored),
+      fundingSource: resolveJsonPullFundingSource(pull),
       mintStatus: "NONE",
       erc721Contract: null,
       erc721TokenId: null,

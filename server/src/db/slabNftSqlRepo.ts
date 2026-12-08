@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import type { RarityTier } from "../catalog/cards.js";
 import { CONFIG } from "../config.js";
 import type { PullRecord } from "../services/store.js";
-import type { MintStatus, OwnershipState } from "./p0Types.js";
+import type { MintStatus, OwnershipState } from "./types.js";
 
 export type NoncePurpose = "PAYOUT" | "ERC721_MINT" | "ERC721_WITHDRAW" | "ERC721_BURN";
 
@@ -66,6 +66,7 @@ export async function allocateTreasuryNonceTx(
     toAddress: string;
     valueAtomic?: string;
     onChainPendingNonce: number;
+    beforeInsertNonce?: (allocatedNonce: number) => Promise<void>;
   },
 ): Promise<number> {
   const fromLower = params.fromAddress.trim().toLowerCase();
@@ -83,6 +84,10 @@ export async function allocateTreasuryNonceTx(
   );
   const dbNextNonce = Number(nonceRes.rows[0]?.next_nonce || "0");
   const allocatedNonce = Math.max(Math.max(0, Math.floor(params.onChainPendingNonce)), dbNextNonce);
+
+  if (params.beforeInsertNonce) {
+    await params.beforeInsertNonce(allocatedNonce);
+  }
 
   await client.query(
     `
@@ -224,7 +229,7 @@ export async function reserveSlabMintSql(
     throw new Error(`Card ${row.card_instance_id} already has an ERC-721 mint in flight.`);
   }
 
-  if (row.ownership_state !== "OWNED" && row.ownership_state !== "TRADE_PENDING") {
+  if (row.ownership_state !== "OWNED") {
     throw new Error(`Cannot mint ERC-721 slab when ownership_state=${row.ownership_state}.`);
   }
 

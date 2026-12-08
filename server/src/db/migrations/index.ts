@@ -1,14 +1,15 @@
 import type { Pool, PoolClient } from "pg";
 import { SCHEMA_SQL } from "../schema.js";
 import { applyBaselineMigration } from "./001_baseline.js";
-import { applyP0SchemaMigration } from "./002_p0_schema.js";
-import { applyP0Seed } from "./002_p0_seed.js";
-import { applyP1BattlesSchemaMigration } from "./003_p1_battles_schema.js";
-import { applyP1Seed } from "./003_p1_seed.js";
-import { applyP2SocialSchemaMigration } from "./004_p2_social_schema.js";
-import { applyP2Seed } from "./004_p2_seed.js";
-import { applyP3OnchainNftSchemaMigration } from "./005_p3_onchain_nft_schema.js";
+import { applyP0SchemaMigration } from "./002_ledger_schema.js";
+import { applyP0Seed } from "./002_ledger_seed.js";
+import { applyP1BattlesSchemaMigration } from "./003_battles_schema.js";
+import { applyP1Seed } from "./003_battles_seed.js";
+import { applyP2SocialSchemaMigration } from "./004_social_schema.js";
+import { applyP2Seed } from "./004_social_seed.js";
+import { applyP3OnchainNftSchemaMigration } from "./005_onchain_nft_schema.js";
 import { applySecurityVaultHardeningMigration } from "./006_security_vault_hardening.js";
+import { applyP01EconomicIsolationMigration } from "./007_economic_isolation.js";
 
 const DDL_ADVISORY_LOCK_KEY = 904200201;
 
@@ -42,9 +43,9 @@ export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promi
 export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
   try {
     const check = await pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006')`,
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007')`,
     );
-    if ((check.rows[0]?.cnt ?? 0) >= 9) {
+    if ((check.rows[0]?.cnt ?? 0) >= 10) {
       return;
     }
   } catch {
@@ -70,6 +71,7 @@ export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
     if (!applied.has("004")) await applyP2SocialSchemaMigration(client);
     if (!applied.has("005")) await applyP3OnchainNftSchemaMigration(client);
     if (!applied.has("006")) await applySecurityVaultHardeningMigration(client);
+    if (!applied.has("007")) await applyP01EconomicIsolationMigration(client);
   });
   await withDdlTx(pool, async (client) => {
     await applyP0Seed(client);

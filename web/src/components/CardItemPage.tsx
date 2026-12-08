@@ -12,7 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api, type CardInstanceDetail, type OnChainVerificationResult } from "../services/api";
+import { api, isCardBuybackEligible, type CardInstanceDetail, type OnChainVerificationResult } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
 import { VerifyPanel } from "./VerifyPanel";
@@ -98,6 +98,7 @@ export function CardItemPage({
     setMinting(true);
     const toastId = toast.loading("Minting SealPackSlab ERC-721 on Arc Testnet...");
     try {
+      await onEnsureSession?.();
       const res = await api.mintCardOnChain(detail.cardInstanceId);
       setDetail(res.card);
       toast.success(`Minted ERC-721 Token #${res.card.erc721TokenId} on Arc Testnet`, { id: toastId });
@@ -341,7 +342,7 @@ export function CardItemPage({
                 )}
 
                 {detail.ownershipState === "OWNED" && onBuyback && (
-                  detail.buybackValueUsdc > 0 && !(detail.originType === "VAULT_GRAIL" && detail.isDemoSponsored) ? (
+                  isCardBuybackEligible(detail) ? (
                     <button
                       type="button"
                       data-testid="item-buyback-btn"
@@ -364,7 +365,7 @@ export function CardItemPage({
                         color: "var(--t3)",
                       }}
                     >
-                      Sponsored Testnet Slab · Buyback N/A
+                      Collectible Only · Buyback N/A
                     </span>
                   )
                 )}

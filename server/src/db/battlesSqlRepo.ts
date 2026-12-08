@@ -6,25 +6,28 @@ import { computeCollectionScoreV1 } from "../services/progression.js";
 import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type MachinePool } from "../services/poolEngine.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
 import type { PullRecord } from "../services/store.js";
-import { recordProgressionEventTx, syncAutoUnlockedCosmeticsTx } from "./p0SqlRepo.js";
+import { recordProgressionEventTx, syncAutoUnlockedCosmeticsTx } from "./progressionSqlRepo.js";
 import {
   deriveGenericGrade,
   deriveGradingId,
   deriveParallelLabel,
   deriveVaultId,
   enqueueSlabMintJobTx,
-} from "./p3SqlRepo.js";
+} from "./slabNftSqlRepo.js";
+import { consumeArcTxHashTx, iso } from "./sqlHelpers.js";
 import type {
   BattleDetailDTO,
+  BattleFundingMode,
   BattleMode,
   BattleParticipantDTO,
   BattleRoundPullDTO,
   BattleWinRule,
+  CardFundingSource,
   LeaderboardEntryDTO,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
   OwnershipState,
-} from "./p0Types.js";
+} from "./types.js";
 
 export const HOUSE_BOT_WALLET = "0x000000000000000000000000000000000000b075";
 
@@ -34,26 +37,6 @@ export const MODE_MAX_PLAYERS: Record<BattleMode, number> = {
   "4P": 4,
 };
 
-function iso(d: Date | string | null | undefined): string | null {
-  if (!d) return null;
-  return d instanceof Date ? d.toISOString() : String(d);
-}
-
-export async function consumeBattleTxHashTx(client: PoolClient, txHash: string, consumedFor: string): Promise<void> {
-  const cleanTx = txHash.trim().toLowerCase();
-  try {
-    await client.query(`INSERT INTO sealpack_used_tx_hashes (tx_hash, consumed_for) VALUES ($1, $2)`, [
-      cleanTx,
-      consumedFor,
-    ]);
-  } catch (err: unknown) {
-    if ((err as { code?: string })?.code === "23505") {
-      throw new Error(`Replay rejected: Arc transaction ${cleanTx} already consumed.`);
-    }
-    throw err;
-  }
-}
-
 export async function createBattleSql(
   client: PoolClient,
   params: {
@@ -61,6 +44,7 @@ export async function createBattleSql(
     machineId: MachineId;
     mode: BattleMode;
     winRule: BattleWinRule;
+    fundingMode: "REAL_USDC" | "SPONSORED_DEMO";
     packsPerPlayer: number;
     entryCostUsdc: number;
     creatorWallet: string;
@@ -77,22 +61,29 @@ export async function createBattleSql(
   const creatorLower = params.creatorWallet.trim().toLowerCase();
   const maxPlayers = MODE_MAX_PLAYERS[params.mode];
   const txLower = params.payment.txHash.trim().toLowerCase();
+  const expectSponsored = params.fundingMode === "SPONSORED_DEMO";
+  if (Boolean(params.payment.sponsored) !== expectSponsored) {
+    throw new Error(
+      `Funding mode mismatch when creating battle ${params.battleId}: expected ${params.fundingMode}, payment.sponsored=${Boolean(params.payment.sponsored)}.`,
+    );
+  }
 
-  await consumeBattleTxHashTx(client, txLower, `battle:${params.battleId}:s0`);
+  await consumeArcTxHashTx(client, txLower, `battle:${params.battleId}:s0`);
 
   await client.query(
     `
     INSERT INTO sealpack_battles (
-      battle_id, machine_id, mode, win_rule, max_players, packs_per_player,
+      battle_id, machine_id, mode, win_rule, funding_mode, max_players, packs_per_player,
       entry_cost_usdc, status, creator_wallet
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', $8)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OPEN', $9)
     `,
     [
       params.battleId,
       params.machineId,
       params.mode,
       params.winRule,
+      params.fundingMode,
       maxPlayers,
       params.packsPerPlayer,
       params.entryCostUsdc,
@@ -103,13 +94,16 @@ export async function createBattleSql(
   await client.query(
     `
     INSERT INTO sealpack_battle_participants (
-      battle_id, seat_index, wallet, is_bot, arc_tx_hash, arc_block_hash, arc_block_number, entry_paid_usdc
+      battle_id, seat_index, wallet, is_bot, funding_source, is_sponsored,
+      arc_tx_hash, arc_block_hash, arc_block_number, entry_paid_usdc
     )
-    VALUES ($1, 0, $2, FALSE, $3, $4, $5, $6)
+    VALUES ($1, 0, $2, FALSE, $3, $4, $5, $6, $7, $8)
     `,
     [
       params.battleId,
       creatorLower,
+      params.fundingMode,
+      expectSponsored,
       txLower,
       params.payment.blockHash.toLowerCase(),
       params.payment.blockNumber,
@@ -138,6 +132,7 @@ export async function joinBattleSql(
   params: {
     battleId: string;
     playerWallet: string;
+    expectedFundingMode?: "REAL_USDC" | "SPONSORED_DEMO";
     payment: ArcPaymentProof;
     activePool: MachinePool;
   },
@@ -153,6 +148,7 @@ export async function joinBattleSql(
     machine_id: MachineId;
     mode: BattleMode;
     win_rule: BattleWinRule;
+    funding_mode: BattleFundingMode;
     max_players: number;
     packs_per_player: number;
     entry_cost_usdc: string;
@@ -163,6 +159,18 @@ export async function joinBattleSql(
   if (!battle) throw new Error(`Battle ${params.battleId} not found.`);
   if (battle.status !== "OPEN") {
     throw new Error(`Battle ${params.battleId} is already ${battle.status}.`);
+  }
+  if (battle.funding_mode === "UNKNOWN_LEGACY") {
+    throw new Error(`Battle ${params.battleId} has unverified legacy funding provenance and cannot accept joins.`);
+  }
+  if (params.expectedFundingMode && battle.funding_mode !== params.expectedFundingMode) {
+    throw new Error(`Battle ${params.battleId} funding mode changed unexpectedly (${battle.funding_mode}).`);
+  }
+  const battleRequiresSponsored = battle.funding_mode === "SPONSORED_DEMO";
+  if (Boolean(params.payment.sponsored) !== battleRequiresSponsored) {
+    throw new Error(
+      `Cannot mix funding modes in battle ${params.battleId}: battle is ${battle.funding_mode}, payment.sponsored=${Boolean(params.payment.sponsored)}.`,
+    );
   }
 
   const partsRes = await client.query<{ seat_index: number }>(
@@ -175,19 +183,22 @@ export async function joinBattleSql(
 
   const nextSeat = partsRes.rows.length;
   const txLower = params.payment.txHash.trim().toLowerCase();
-  await consumeBattleTxHashTx(client, txLower, `battle:${params.battleId}:s${nextSeat}`);
+  await consumeArcTxHashTx(client, txLower, `battle:${params.battleId}:s${nextSeat}`);
 
   await client.query(
     `
     INSERT INTO sealpack_battle_participants (
-      battle_id, seat_index, wallet, is_bot, arc_tx_hash, arc_block_hash, arc_block_number, entry_paid_usdc
+      battle_id, seat_index, wallet, is_bot, funding_source, is_sponsored,
+      arc_tx_hash, arc_block_hash, arc_block_number, entry_paid_usdc
     )
-    VALUES ($1, $2, $3, FALSE, $4, $5, $6, $7)
+    VALUES ($1, $2, $3, FALSE, $4, $5, $6, $7, $8, $9)
     `,
     [
       params.battleId,
       nextSeat,
       walletLower,
+      battle.funding_mode,
+      battleRequiresSponsored,
       txLower,
       params.payment.blockHash.toLowerCase(),
       params.payment.blockNumber,
@@ -221,16 +232,20 @@ export async function fillBotsAndResolveSql(
 }> {
   const battleRes = await client.query<{
     battle_id: string;
+    funding_mode: BattleFundingMode;
     max_players: number;
     entry_cost_usdc: string;
     status: string;
-  }>(`SELECT battle_id, max_players, entry_cost_usdc::text, status FROM sealpack_battles WHERE battle_id = $1 FOR UPDATE`, [
+  }>(`SELECT battle_id, funding_mode, max_players, entry_cost_usdc::text, status FROM sealpack_battles WHERE battle_id = $1 FOR UPDATE`, [
     params.battleId,
   ]);
   const battle = battleRes.rows[0];
   if (!battle) throw new Error(`Battle ${params.battleId} not found.`);
   if (battle.status !== "OPEN") {
     throw new Error(`Battle ${params.battleId} is already ${battle.status}.`);
+  }
+  if (battle.funding_mode === "UNKNOWN_LEGACY") {
+    throw new Error(`Battle ${params.battleId} has unverified legacy funding provenance and cannot fill bots.`);
   }
 
   const partsRes = await client.query<{ seat_index: number }>(
@@ -245,9 +260,10 @@ export async function fillBotsAndResolveSql(
     await client.query(
       `
       INSERT INTO sealpack_battle_participants (
-        battle_id, seat_index, wallet, is_bot, arc_tx_hash, arc_block_hash, arc_block_number, entry_paid_usdc
+        battle_id, seat_index, wallet, is_bot, funding_source, is_sponsored,
+        arc_tx_hash, arc_block_hash, arc_block_number, entry_paid_usdc
       )
-      VALUES ($1, $2, $3, TRUE, $4, $5, 0, $6)
+      VALUES ($1, $2, $3, TRUE, 'HOUSE_BOT', FALSE, $4, $5, 0, $6)
       `,
       [params.battleId, seat, HOUSE_BOT_WALLET, botTx, botBlock, Number(battle.entry_cost_usdc)],
     );
@@ -270,6 +286,7 @@ async function resolveBattleLockedSql(
     machine_id: MachineId;
     mode: BattleMode;
     win_rule: BattleWinRule;
+    funding_mode: BattleFundingMode;
     max_players: number;
     packs_per_player: number;
     entry_cost_usdc: string;
@@ -278,12 +295,17 @@ async function resolveBattleLockedSql(
   const battle = battleRes.rows[0];
   if (!battle) throw new Error(`Battle ${battleId} not found.`);
   if (battle.status !== "OPEN") throw new Error(`Battle ${battleId} cannot resolve from status ${battle.status}.`);
+  if (battle.funding_mode === "UNKNOWN_LEGACY") {
+    throw new Error(`Battle ${battleId} has unverified legacy funding provenance and cannot be resolved.`);
+  }
 
   const machine: MachineConfig = MACHINE_MAP[battle.machine_id];
   const partsRes = await client.query<{
     seat_index: number;
     wallet: string;
     is_bot: boolean;
+    funding_source: CardFundingSource;
+    is_sponsored: boolean;
     arc_tx_hash: string;
     arc_block_hash: string;
     arc_block_number: string;
@@ -295,6 +317,21 @@ async function resolveBattleLockedSql(
   const participants = partsRes.rows;
   if (participants.length !== battle.max_players) {
     throw new Error(`Battle ${battleId} requires ${battle.max_players} participants, found ${participants.length}.`);
+  }
+
+  // Enforce homogeneous human participant funding mode inside locked resolve TX (bots always remain HOUSE_BOT)
+  for (const p of participants) {
+    if (p.is_bot) {
+      if (p.funding_source !== "HOUSE_BOT" || p.is_sponsored) {
+        throw new Error(`Invalid House Bot funding_source on battle ${battleId} seat ${p.seat_index}.`);
+      }
+      continue;
+    }
+    if (p.funding_source !== battle.funding_mode || Boolean(p.is_sponsored) !== (battle.funding_mode === "SPONSORED_DEMO")) {
+      throw new Error(
+        `Funding provenance mismatch on battle ${battleId} seat ${p.seat_index}: battle=${battle.funding_mode}, seat=${p.funding_source}.`,
+      );
+    }
   }
 
   // Lock machine pool row inside TX so concurrent battles/rips never collide on the same slot_index
@@ -379,6 +416,8 @@ async function resolveBattleLockedSql(
     commitment: string;
     entropyDigest: string;
     card: CardTemplate;
+    fundingSource: CardFundingSource;
+    isDemoSponsored: boolean;
     buybackValueUsdc: number;
   }> = [];
 
@@ -397,21 +436,41 @@ async function resolveBattleLockedSql(
       slot.openedAt = now;
       slot.pullId = pullId;
 
+      const seatParticipant = participants[s];
+      // Derive per-card funding provenance strictly from the seat/participant creating the pull
+      const cardFundingSource: CardFundingSource =
+        seatParticipant.is_bot || seatParticipant.funding_source === "HOUSE_BOT"
+          ? "HOUSE_BOT"
+          : seatParticipant.funding_source === "REAL_USDC" &&
+              !seatParticipant.is_sponsored &&
+              battle.funding_mode === "REAL_USDC"
+            ? "REAL_USDC"
+            : seatParticipant.funding_source === "SPONSORED_DEMO" ||
+                seatParticipant.is_sponsored ||
+                battle.funding_mode === "SPONSORED_DEMO"
+              ? "SPONSORED_DEMO"
+              : "UNKNOWN_LEGACY";
+      const cardIsDemoSponsored = cardFundingSource === "SPONSORED_DEMO";
       const fmv = slot.card.fmvUsdc;
+      const cardBuybackValueUsdc =
+        cardFundingSource === "REAL_USDC" ? roundUsdc(fmv * machine.buybackRate, 4) : 0;
+
       seatTotals[s] = roundUsdc(seatTotals[s] + fmv, 4);
       seatBestCard[s] = Math.max(seatBestCard[s], fmv);
 
       drawnCards.push({
         roundIndex: r,
         seatIndex: s,
-        participant: participants[s],
+        participant: seatParticipant,
         pullId,
         slotIndex,
         salt: slot.salt,
         commitment: slot.commitment,
         entropyDigest,
         card: slot.card,
-        buybackValueUsdc: roundUsdc(fmv * machine.buybackRate, 4),
+        fundingSource: cardFundingSource,
+        isDemoSponsored: cardIsDemoSponsored,
+        buybackValueUsdc: cardBuybackValueUsdc,
       });
     }
   }
@@ -460,6 +519,7 @@ async function resolveBattleLockedSql(
     machineId: battle.machine_id,
     mode: battle.mode,
     winRule: battle.win_rule,
+    fundingMode: battle.funding_mode,
     poolId: workingPool.poolId,
     batchNumber: workingPool.batchNumber,
     battleSeed,
@@ -471,6 +531,7 @@ async function resolveBattleLockedSql(
       seatIndex: p.seat_index,
       wallet: p.wallet,
       isBot: p.is_bot,
+      fundingSource: p.funding_source,
       arcTxHash: p.arc_tx_hash,
       totalFmvUsdc: seatTotals[idx],
     })),
@@ -480,6 +541,7 @@ async function resolveBattleLockedSql(
       pullId: d.pullId,
       cardId: d.card.id,
       fmvUsdc: d.card.fmvUsdc,
+      fundingSource: d.fundingSource,
       slotIndex: d.slotIndex,
       slotCommitment: d.commitment,
     })),
@@ -539,6 +601,8 @@ async function resolveBattleLockedSql(
       buybackValueUsdc: d.buybackValueUsdc,
       buybackExpiresAt,
       status: "OWNED",
+      isDemoSponsored: d.isDemoSponsored,
+      fundingSource: d.fundingSource,
       arcPayment: {
         payer: d.participant.wallet,
         recipient: winnerWallet,
@@ -547,7 +611,7 @@ async function resolveBattleLockedSql(
         blockNumber: Number(d.participant.arc_block_number || 0),
         blockHash: d.participant.arc_block_hash,
         explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${d.participant.arc_tx_hash}`,
-        sponsored: d.participant.is_bot,
+        sponsored: d.isDemoSponsored,
       },
       walrusPoolSeal: workingPool.walrusSeal,
       walrusPullProof: {
@@ -607,6 +671,7 @@ async function resolveBattleLockedSql(
         fmv_usdc, buyback_rate, buyback_value_usdc, buyback_expires_at,
         initial_owner_wallet, current_owner_wallet, ownership_state, mint_status,
         vault_id, grading_company, grading_id, generic_grade, parallel_label, release_year, nft_standard,
+        is_demo_sponsored, funding_source,
         arc_reveal_tx_hash, slot_commitment, entropy_digest, salt,
         receipt_content_sha256, revealed_at, updated_at
       )
@@ -616,8 +681,9 @@ async function resolveBattleLockedSql(
         $10, $11, $12, $13::timestamptz,
         $14, $15, 'OWNED', 'NONE',
         $16, 'SealPack Grading (SPG)', $17, $18, $19, 2026, 'ERC-721',
-        $20, $21, $22, $23,
-        $24, $25::timestamptz, NOW()
+        $20, $21,
+        $22, $23, $24, $25,
+        $26, $27::timestamptz, NOW()
       )
       `,
       [
@@ -640,6 +706,8 @@ async function resolveBattleLockedSql(
         gradingId,
         genericGrade,
         parallelLabel,
+        d.isDemoSponsored,
+        d.fundingSource,
         d.participant.arc_tx_hash,
         d.commitment,
         d.entropyDigest,
@@ -877,6 +945,8 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
       seat_index: number;
       wallet: string;
       is_bot: boolean;
+      funding_source: CardFundingSource;
+      is_sponsored: boolean;
       arc_tx_hash: string;
       arc_block_hash: string;
       arc_block_number: string;
@@ -893,6 +963,7 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
       seat_index: number;
       card_instance_id: string;
       card_fmv_usdc: string;
+      funding_source: CardFundingSource;
       slot_index: number;
       pool_id: string;
       current_owner_wallet: string | null;
@@ -911,7 +982,7 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
       `
       SELECT
         br.battle_id, br.round_index, br.seat_index, br.card_instance_id, br.card_fmv_usdc::text,
-        ci.slot_index, ci.pool_id, ci.current_owner_wallet, ci.machine_id, ci.card_definition_id,
+        ci.funding_source, ci.slot_index, ci.pool_id, ci.current_owner_wallet, ci.machine_id, ci.card_definition_id,
         cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
       FROM sealpack_battle_rounds br
       JOIN sealpack_card_instances ci ON ci.card_instance_id = br.card_instance_id
@@ -930,6 +1001,8 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
       seatIndex: p.seat_index,
       wallet: p.wallet,
       isBot: p.is_bot,
+      fundingSource: p.funding_source,
+      isSponsored: Boolean(p.is_sponsored),
       arcTxHash: p.arc_tx_hash,
       arcBlockHash: p.arc_block_hash,
       arcBlockNumber: Number(p.arc_block_number || 0),
@@ -947,6 +1020,7 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
       seatIndex: r.seat_index,
       cardInstanceId: r.card_instance_id,
       cardFmvUsdc: Number(r.card_fmv_usdc),
+      fundingSource: r.funding_source,
       slotIndex: r.slot_index,
       poolId: r.pool_id,
       ownerWalletAfterSettle: r.current_owner_wallet,
@@ -971,6 +1045,7 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
     machineId: b.machine_id as MachineId,
     mode: b.mode as BattleMode,
     winRule: b.win_rule as BattleWinRule,
+    fundingMode: (b.funding_mode as BattleFundingMode) ?? "UNKNOWN_LEGACY",
     maxPlayers: Number(b.max_players),
     packsPerPlayer: Number(b.packs_per_player),
     entryCostUsdc: Number(b.entry_cost_usdc),

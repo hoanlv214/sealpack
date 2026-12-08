@@ -10,7 +10,7 @@ import type {
   BattleWinRule,
   LeaderboardSortBy,
   TradeStatus,
-} from "./db/p0Types.js";
+} from "./db/types.js";
 import { ArcUsdcService } from "./services/arcUsdc.js";
 import { ArcSlabNftService } from "./services/arcSlabNft.js";
 import { GeminiScoutService, type ScoutContext } from "./services/geminiScout.js";
@@ -186,6 +186,19 @@ export function createApp(customDeps?: {
     };
   };
 
+  const requireSponsoredAuth = (
+    getTargetWallet?: (req: express.Request) => string | undefined,
+  ): express.RequestHandler => {
+    const authGuard = requireWalletAuth(getTargetWallet, { allowAdminKey: true });
+    return (req, res, next) => {
+      if (!req.body?.demoSponsored || CONFIG.allowPublicSponsoredDemo) {
+        next();
+        return;
+      }
+      void authGuard(req, res, next);
+    };
+  };
+
   app.post("/api/auth/nonce", rateLimitAuth, async (req, res) => {
     try {
       await store.ensureInitialized();
@@ -271,7 +284,12 @@ export function createApp(customDeps?: {
     }
   });
 
-  app.post("/api/packs/rip", rateLimitWrite, rateLimitSponsored, async (req, res) => {
+  app.post(
+    "/api/packs/rip",
+    rateLimitWrite,
+    rateLimitSponsored,
+    requireSponsoredAuth((req) => req.body?.playerWallet),
+    async (req, res) => {
     try {
       const { machineId, txHash, playerWallet, quantity, turboAutoBuyback, demoSponsored } = req.body || {};
       const result = await store.ripPack({
@@ -428,21 +446,27 @@ export function createApp(customDeps?: {
     }
   });
 
-  app.post("/api/vaults/:vaultId/contribute", rateLimitWrite, rateLimitSponsored, async (req, res) => {
-    try {
-      const { contributorWallet, txHash, amountUsdc, demoSponsored } = req.body || {};
-      const vault = await store.contributeVault({
-        vaultId: String(req.params.vaultId || ""),
-        contributorWallet: String(contributorWallet || ""),
-        txHash,
-        amountUsdc: amountUsdc !== undefined ? Number(amountUsdc) : undefined,
-        demoSponsored: Boolean(demoSponsored),
-      });
-      res.json({ ok: true, vault });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
+  app.post(
+    "/api/vaults/:vaultId/contribute",
+    rateLimitWrite,
+    rateLimitSponsored,
+    requireSponsoredAuth((req) => req.body?.contributorWallet),
+    async (req, res) => {
+      try {
+        const { contributorWallet, txHash, amountUsdc, demoSponsored } = req.body || {};
+        const vault = await store.contributeVault({
+          vaultId: String(req.params.vaultId || ""),
+          contributorWallet: String(contributorWallet || ""),
+          txHash,
+          amountUsdc: amountUsdc !== undefined ? Number(amountUsdc) : undefined,
+          demoSponsored: Boolean(demoSponsored),
+        });
+        res.json({ ok: true, vault });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
   app.post(
     "/api/vaults/reset",
@@ -481,49 +505,69 @@ export function createApp(customDeps?: {
     }
   });
 
-  app.post("/api/battles", rateLimitWrite, rateLimitSponsored, async (req, res) => {
-    try {
-      const { machineId, mode, winRule, packsPerPlayer, playerWallet, txHash, demoSponsored, fillWithBot } =
-        req.body || {};
-      const battle = await store.createBattle({
-        machineId: machineId as MachineId,
-        mode: String(mode || "1V1").toUpperCase() as BattleMode,
-        winRule: winRule ? (String(winRule).toUpperCase() as BattleWinRule) : undefined,
-        packsPerPlayer: packsPerPlayer !== undefined ? Number(packsPerPlayer) : undefined,
-        playerWallet: String(playerWallet || ""),
-        txHash: txHash ? String(txHash) : undefined,
-        demoSponsored: Boolean(demoSponsored),
-        fillWithBot: Boolean(fillWithBot),
-      });
-      res.json({ ok: true, battle });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
+  app.post(
+    "/api/battles",
+    rateLimitWrite,
+    rateLimitSponsored,
+    requireSponsoredAuth((req) => req.body?.playerWallet),
+    async (req, res) => {
+      try {
+        const { machineId, mode, winRule, packsPerPlayer, playerWallet, txHash, demoSponsored, fillWithBot } =
+          req.body || {};
+        const battle = await store.createBattle({
+          machineId: machineId as MachineId,
+          mode: String(mode || "1V1").toUpperCase() as BattleMode,
+          winRule: winRule ? (String(winRule).toUpperCase() as BattleWinRule) : undefined,
+          packsPerPlayer: packsPerPlayer !== undefined ? Number(packsPerPlayer) : undefined,
+          playerWallet: String(playerWallet || ""),
+          txHash: txHash ? String(txHash) : undefined,
+          demoSponsored: Boolean(demoSponsored),
+          fillWithBot: Boolean(fillWithBot),
+        });
+        res.json({ ok: true, battle });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
-  app.post("/api/battles/:battleId/join", rateLimitWrite, rateLimitSponsored, async (req, res) => {
-    try {
-      const { playerWallet, txHash, demoSponsored } = req.body || {};
-      const battle = await store.joinBattle({
-        battleId: String(req.params.battleId || ""),
-        playerWallet: String(playerWallet || ""),
-        txHash: txHash ? String(txHash) : undefined,
-        demoSponsored: Boolean(demoSponsored),
-      });
-      res.json({ ok: true, battle });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
+  app.post(
+    "/api/battles/:battleId/join",
+    rateLimitWrite,
+    rateLimitSponsored,
+    requireSponsoredAuth((req) => req.body?.playerWallet),
+    async (req, res) => {
+      try {
+        const { playerWallet, txHash, demoSponsored } = req.body || {};
+        const battle = await store.joinBattle({
+          battleId: String(req.params.battleId || ""),
+          playerWallet: String(playerWallet || ""),
+          txHash: txHash ? String(txHash) : undefined,
+          demoSponsored: Boolean(demoSponsored),
+        });
+        res.json({ ok: true, battle });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
-  app.post("/api/battles/:battleId/fill-bots", rateLimitWrite, async (req, res) => {
-    try {
-      const battle = await store.fillBattleBots(String(req.params.battleId || ""));
-      res.json({ ok: true, battle });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
+  app.post(
+    "/api/battles/:battleId/fill-bots",
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    async (req: AuthedRequest, res) => {
+      try {
+        const battle = await store.fillBattleBots(
+          String(req.params.battleId || ""),
+          req.isAdminAuth ? undefined : req.authWallet,
+        );
+        res.json({ ok: true, battle });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
   app.get("/api/leaderboard", async (req, res) => {
     try {
@@ -550,24 +594,30 @@ export function createApp(customDeps?: {
     }
   });
 
-  app.post("/api/gifts", rateLimitWrite, rateLimitSponsored, async (req, res) => {
-    try {
-      const { machineId, quantity, senderWallet, recipientWallet, message, txHash, demoSponsored } =
-        req.body || {};
-      const gift = await store.createGiftPack({
-        machineId: String(machineId || "") as MachineId,
-        quantity: quantity !== undefined ? Number(quantity) : 1,
-        senderWallet: String(senderWallet || ""),
-        recipientWallet: String(recipientWallet || ""),
-        message: message ? String(message) : undefined,
-        txHash: txHash ? String(txHash) : undefined,
-        demoSponsored: Boolean(demoSponsored),
-      });
-      res.json({ ok: true, gift });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
+  app.post(
+    "/api/gifts",
+    rateLimitWrite,
+    rateLimitSponsored,
+    requireSponsoredAuth((req) => req.body?.senderWallet),
+    async (req, res) => {
+      try {
+        const { machineId, quantity, senderWallet, recipientWallet, message, txHash, demoSponsored } =
+          req.body || {};
+        const gift = await store.createGiftPack({
+          machineId: String(machineId || "") as MachineId,
+          quantity: quantity !== undefined ? Number(quantity) : 1,
+          senderWallet: String(senderWallet || ""),
+          recipientWallet: String(recipientWallet || ""),
+          message: message ? String(message) : undefined,
+          txHash: txHash ? String(txHash) : undefined,
+          demoSponsored: Boolean(demoSponsored),
+        });
+        res.json({ ok: true, gift });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
   app.post(
     "/api/gifts/:giftId/claim",
@@ -707,14 +757,22 @@ export function createApp(customDeps?: {
     }
   });
 
-  app.post("/api/cards/:cardInstanceId/mint", rateLimitWrite, async (req, res) => {
-    try {
-      const card = await store.mintCardOnChain(String(req.params.cardInstanceId || ""));
-      res.json({ ok: true, card });
-    } catch (err) {
-      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
+  app.post(
+    "/api/cards/:cardInstanceId/mint",
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    async (req: AuthedRequest, res) => {
+      try {
+        const card = await store.mintCardOnChain(
+          String(req.params.cardInstanceId || ""),
+          req.isAdminAuth ? undefined : req.authWallet,
+        );
+        res.json({ ok: true, card });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
   app.post(
     "/api/cards/:cardInstanceId/withdraw",

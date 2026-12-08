@@ -5,30 +5,36 @@ import type { MachineId } from "../catalog/cards.js";
 import type { MachinePool, WalrusSealAnchor } from "../services/poolEngine.js";
 import type { GrailVaultState, PersistedState, PullRecord, VaultContribution } from "../services/store.js";
 import { ensureSchemaAndSeedFast } from "./migrations/index.js";
-import { JsonP0StoreHelper } from "./p0JsonRepo.js";
+import { JsonP0StoreHelper } from "./jsonLedgerRepo.js";
 import {
-  claimMissionAtomicSql,
-  claimNextOutboxJobSql,
-  completeOutboxJobSql,
   dualWriteRevealedPullsTx,
-  equipCosmeticSql,
   finalizePayoutConfirmedSql,
   finalizePayoutFailedSql,
   getBinderDataSql,
   getCardDetailSql,
   getPayoutSummarySql,
-  getProgressionDataSql,
   markPayoutBroadcastSql,
   markPayoutUnknownSql,
   recordPayoutSignedSql,
-  recordVerificationResultSql,
-  recordWalrusProofAnchoredSql,
-  recordWalrusVaultRevealedSql,
   reserveBuybackBatchSql,
+} from "./ledgerSqlRepo.js";
+import {
+  claimNextOutboxJobSql,
+  completeOutboxJobSql,
+  recordWalrusProofAnchoredSql,
   retryOrFailOutboxJobSql,
+} from "./outboxSqlRepo.js";
+import {
+  claimMissionAtomicSql,
+  equipCosmeticSql,
+  getProgressionDataSql,
+  recordVerificationResultSql,
+} from "./progressionSqlRepo.js";
+import {
+  recordWalrusVaultRevealedSql,
   rotateVaultSql,
   saveVaultContributionSql,
-} from "./p0SqlRepo.js";
+} from "./vaultSqlRepo.js";
 import type {
   ActivityCategory,
   ActivityEventDTO,
@@ -47,7 +53,7 @@ import type {
   StagedBuybackAnchorPayload,
   TradeOfferDTO,
   TradeStatus,
-} from "./p0Types.js";
+} from "./types.js";
 import {
   createBattleSql,
   fillBotsAndResolveSql,
@@ -56,7 +62,7 @@ import {
   joinBattleSql,
   listBattlesSql,
   recordWalrusBattleAnchoredSql,
-} from "./p1SqlRepo.js";
+} from "./battlesSqlRepo.js";
 import {
   acceptTradeOfferSql,
   cancelGiftPackSql,
@@ -71,7 +77,7 @@ import {
   listTradesSql,
   recordWalrusGiftAnchoredSql,
   recordWalrusTradeAnchoredSql,
-} from "./p2SqlRepo.js";
+} from "./socialSqlRepo.js";
 import {
   finalizeSlabBurnConfirmedSql,
   finalizeSlabBurnFailedSql,
@@ -83,7 +89,7 @@ import {
   requestSlabWithdrawSql,
   reserveSlabBurnSql,
   reserveSlabMintSql,
-} from "./p3SqlRepo.js";
+} from "./slabNftSqlRepo.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
 
 export interface StorageHealth {
@@ -234,6 +240,7 @@ export interface IStateRepository {
     machineId: MachineId;
     mode: BattleMode;
     winRule: BattleWinRule;
+    fundingMode: "REAL_USDC" | "SPONSORED_DEMO";
     packsPerPlayer: number;
     entryCostUsdc: number;
     creatorWallet: string;
@@ -249,6 +256,7 @@ export interface IStateRepository {
   joinBattle?(params: {
     battleId: string;
     playerWallet: string;
+    expectedFundingMode?: "REAL_USDC" | "SPONSORED_DEMO";
     payment: ArcPaymentProof;
     activePool: MachinePool;
   }): Promise<{
@@ -1340,6 +1348,7 @@ export class PostgresRepository implements IStateRepository {
     machineId: MachineId;
     mode: BattleMode;
     winRule: BattleWinRule;
+    fundingMode: "REAL_USDC" | "SPONSORED_DEMO";
     packsPerPlayer: number;
     entryCostUsdc: number;
     creatorWallet: string;
@@ -1354,6 +1363,7 @@ export class PostgresRepository implements IStateRepository {
   async joinBattle(params: {
     battleId: string;
     playerWallet: string;
+    expectedFundingMode?: "REAL_USDC" | "SPONSORED_DEMO";
     payment: ArcPaymentProof;
     activePool: MachinePool;
   }) {

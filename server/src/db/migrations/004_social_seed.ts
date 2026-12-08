@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { applyP0Seed } from "./002_p0_seed.js";
+import { applyP0Seed } from "./002_ledger_seed.js";
 
 export async function applyP2Seed(client: PoolClient): Promise<void> {
   // Re-runs cumulative P0+P1+P2 missions & cosmetics catalog seed idempotently
