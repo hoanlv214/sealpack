@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, ExternalLink, ShieldCheck, X } from "lucide-react";
+import { Check, Copy, ExternalLink, ShieldCheck, Sparkles, X } from "lucide-react";
 import { toast } from "sonner";
 import { api, type PullRecord } from "../services/api";
 import { friendlyError } from "../utils/errors";
@@ -7,9 +7,10 @@ import { friendlyError } from "../utils/errors";
 interface ProofModalProps {
   pullId: string;
   onClose: () => void;
+  onAskScout?: (pullId: string, prompt: string) => void;
 }
 
-export function ProofModal({ pullId, onClose }: ProofModalProps) {
+export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [data, setData] = useState<{
@@ -180,9 +181,32 @@ export function ProofModal({ pullId, onClose }: ProofModalProps) {
               </div>
             </div>
 
-            <button type="button" className="btn btn-primary" onClick={runVerify}>
-              Re-Verify Live on Arc &amp; Walrus
-            </button>
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={runVerify}>
+                Re-Verify Live on Arc &amp; Walrus
+              </button>
+              {onAskScout && (
+                <button
+                  type="button"
+                  data-testid="proof-ask-scout-btn"
+                  className="btn"
+                  style={{
+                    borderColor: "rgba(199, 242, 132, 0.35)",
+                    background: "rgba(199, 242, 132, 0.1)",
+                    color: "#C7F284",
+                  }}
+                  onClick={() =>
+                    onAskScout(
+                      data.pull.pullId,
+                      `Verify pull proof and evaluate Hold vs Instant Buyback economics for pullId ${data.pull.pullId} (${data.pull.card.name}). Explain each cryptographic check clearly.`,
+                    )
+                  }
+                >
+                  <Sparkles size={14} />
+                  <span>Audit &amp; Explain with AI Scout</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : null}
       </div>

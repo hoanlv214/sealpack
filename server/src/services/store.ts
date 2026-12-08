@@ -8,6 +8,7 @@ import {
   type CardTemplate,
   type MachineConfig,
   type MachineId,
+  type RarityTier,
 } from "../catalog/cards.js";
 import { CONFIG } from "../config.js";
 import type {
@@ -547,6 +548,38 @@ export class SealPackStore {
         pullId: s.pullId,
       })),
     };
+  }
+
+  /**
+   * Read-only aggregated distribution of remaining unopened cards for EV/odds analytics.
+   * Never exposes slotIndex or salt so pre-sealed pool fairness is preserved.
+   */
+  async getRemainingCardDistribution(machineId: MachineId): Promise<
+    Array<{
+      cardId: string;
+      name: string;
+      rarity: RarityTier;
+      fmvUsdc: number;
+      remainingCopies: number;
+    }>
+  > {
+    await this.ensureInitialized();
+    const machine = MACHINE_MAP[machineId];
+    if (!machine) throw new Error(`Unknown machine: ${machineId}`);
+    const pool = this.state!.pools[machineId];
+    const counts = new Map<string, number>();
+    for (const slot of pool.slots) {
+      if (!slot.opened) {
+        counts.set(slot.card.id, (counts.get(slot.card.id) || 0) + 1);
+      }
+    }
+    return machine.cards.map((card) => ({
+      cardId: card.id,
+      name: card.name,
+      rarity: card.rarity,
+      fmvUsdc: card.fmvUsdc,
+      remainingCopies: counts.get(card.id) || 0,
+    }));
   }
 
   async ripPack(params: {

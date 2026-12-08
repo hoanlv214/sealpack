@@ -46,6 +46,17 @@ const defaultArcRpcs = [
   "https://arc-testnet-rpc.publicnode.com",
 ].filter((url, idx, arr) => Boolean(url) && arr.indexOf(url) === idx);
 
+export function resolveGeminiModel(rawModel?: string): string {
+  const candidate = String(rawModel || "gemini-4-hydrogen").trim() || "gemini-4-hydrogen";
+  if (/^gemini-(1\.5|2\.0|2\.5)-/i.test(candidate)) {
+    console.warn(
+      `[SealPack] Deprecated Gemini model "${candidate}" configured; substituting "gemini-4-hydrogen".`,
+    );
+    return "gemini-4-hydrogen";
+  }
+  return candidate;
+}
+
 export const CONFIG = {
   port: Number(process.env.PORT || 4100),
   databaseUrl: String(process.env.DATABASE_URL || process.env.POSTGRES_URL || "").trim(),
@@ -82,5 +93,7 @@ export const CONFIG = {
   adminApiKey: String(process.env.SEALPACK_ADMIN_KEY || "").trim(),
   requireWalletAuth: String(process.env.REQUIRE_WALLET_AUTH ?? "true").trim().toLowerCase() !== "false",
   trustProxy: String(process.env.TRUST_PROXY ?? "1").trim(),
+  geminiApiKey: String(process.env.GEMINI_API_KEY || "").trim(),
+  geminiModel: resolveGeminiModel(process.env.GEMINI_MODEL),
   dataDir: resolve(REPO_ROOT, "data"),
 };

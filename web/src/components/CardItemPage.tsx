@@ -26,6 +26,7 @@ interface CardItemPageProps {
   onBuyback?: (pullId: string) => Promise<void>;
   onUpdated?: () => void;
   onEnsureSession?: () => Promise<string | void>;
+  onAskScout?: (pullId: string, prompt: string) => void;
 }
 
 function custodyLabel(detail: CardInstanceDetail): string {
@@ -42,6 +43,7 @@ export function CardItemPage({
   onBuyback,
   onUpdated,
   onEnsureSession,
+  onAskScout,
 }: CardItemPageProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -313,6 +315,28 @@ export function CardItemPage({
                   >
                     <Sparkles size={14} />
                     <span>{minting ? "Minting on Arc..." : "Mint ERC-721 On-Chain"}</span>
+                  </button>
+                )}
+
+                {detail.ownershipState === "OWNED" && onAskScout && (
+                  <button
+                    type="button"
+                    data-testid="item-ask-scout-btn"
+                    className="btn btn-sm"
+                    style={{
+                      borderColor: "rgba(199, 242, 132, 0.35)",
+                      background: "rgba(199, 242, 132, 0.1)",
+                      color: "#C7F284",
+                    }}
+                    onClick={() =>
+                      onAskScout(
+                        detail.cardInstanceId,
+                        `Evaluate Hold vs Instant Buyback economics and binder impact for pullId ${detail.cardInstanceId} (${detail.card.name}), and verify its pull proof.`,
+                      )
+                    }
+                  >
+                    <Sparkles size={14} />
+                    <span>AI Hold vs Buyback</span>
                   </button>
                 )}
 

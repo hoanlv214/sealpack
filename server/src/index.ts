@@ -13,7 +13,9 @@ import type {
 } from "./db/p0Types.js";
 import { ArcUsdcService } from "./services/arcUsdc.js";
 import { ArcSlabNftService } from "./services/arcSlabNft.js";
+import { GeminiScoutService, type ScoutContext } from "./services/geminiScout.js";
 import { MorseWalrusService } from "./services/morseWalrus.js";
+import { buildScoutSnapshot } from "./services/scoutAnalytics.js";
 import { SealPackStore } from "./services/store.js";
 import { WalletAuthService } from "./services/walletAuth.js";
 
@@ -57,6 +59,7 @@ export function createApp(customDeps?: {
   slabNft?: ArcSlabNftService;
   store?: SealPackStore;
   walletAuth?: WalletAuthService;
+  geminiScout?: GeminiScoutService;
   requireWalletAuth?: boolean;
 }) {
   const arc = customDeps?.arc || new ArcUsdcService();
@@ -64,6 +67,7 @@ export function createApp(customDeps?: {
   const slabNft = customDeps?.slabNft || new ArcSlabNftService();
   const store = customDeps?.store || new SealPackStore({ arc, morse, slabNft });
   const walletAuth = customDeps?.walletAuth || new WalletAuthService(() => store.getRawPool());
+  const geminiScout = customDeps?.geminiScout || new GeminiScoutService({ store });
   const enforceAuth = customDeps?.requireWalletAuth ?? CONFIG.requireWalletAuth;
 
   const app = express();
@@ -80,6 +84,11 @@ export function createApp(customDeps?: {
     maxHits: 20,
     windowMs: 60_000,
     errorMsg: "Too many auth attempts, please try again shortly.",
+  });
+  const rateLimitScout = createBoundedRateLimiter({
+    maxHits: 20,
+    windowMs: 60_000,
+    errorMsg: "AI Scout rate limit exceeded (max 20 requests/min).",
   });
 
   const sponsoredIpHits = new Map<string, number[]>();
@@ -735,7 +744,107 @@ export function createApp(customDeps?: {
     }
   });
 
-  return { app, store, arc, morse, slabNft };
+  // Read-only AI Pack Scout & Collector Copilot endpoints
+  app.get("/api/ai/scout/status", (_req, res) => {
+    res.json({ ok: true, ...geminiScout.getStatus() });
+  });
+
+  app.get("/api/ai/scout/snapshot", async (req, res) => {
+    try {
+      const wallet = typeof req.query.wallet === "string" ? req.query.wallet.trim() : undefined;
+      const rawMachine =
+        typeof req.query.machineId === "string" ? req.query.machineId.trim().toLowerCase() : undefined;
+      const machineId =
+        rawMachine === "spark" || rawMachine === "nova" || rawMachine === "sovereign"
+          ? (rawMachine as MachineId)
+          : undefined;
+      const pullId = typeof req.query.pullId === "string" ? req.query.pullId.trim() : undefined;
+
+      const snapshot = await buildScoutSnapshot(store, { wallet, machineId, pullId });
+      res.json({ ok: true, snapshot });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/ai/scout/chat", rateLimitScout, async (req, res) => {
+    const body = req.body || {};
+    const message = typeof body.message === "string" ? body.message.trim() : "";
+    if (!message) {
+      res.status(400).json({ ok: false, error: "message is required." });
+      return;
+    }
+    if (message.length > 2000) {
+      res.status(400).json({ ok: false, error: "message exceeds 2000 character limit." });
+      return;
+    }
+    if (!geminiScout.isEnabled()) {
+      res.status(503).json({
+        ok: false,
+        code: "GEMINI_API_KEY_MISSING",
+        error: "Set GEMINI_API_KEY in .env to enable live Gemini AI Pack Scout streaming.",
+      });
+      return;
+    }
+
+    const previousInteractionId =
+      typeof body.previousInteractionId === "string" && body.previousInteractionId.trim()
+        ? body.previousInteractionId.trim()
+        : undefined;
+
+    const rawCtx = body.context && typeof body.context === "object" ? body.context : {};
+    const rawMachine =
+      typeof rawCtx.machineId === "string" ? rawCtx.machineId.trim().toLowerCase() : undefined;
+    const context: ScoutContext = {
+      tab: typeof rawCtx.tab === "string" ? rawCtx.tab.slice(0, 40) : undefined,
+      machineId:
+        rawMachine === "spark" || rawMachine === "nova" || rawMachine === "sovereign"
+          ? (rawMachine as MachineId)
+          : undefined,
+      wallet: typeof rawCtx.wallet === "string" ? rawCtx.wallet.trim() : undefined,
+      pullId: typeof rawCtx.pullId === "string" ? rawCtx.pullId.trim() : undefined,
+    };
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const controller = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
+
+    const writeSse = (event: { type: string }) => {
+      if (res.writableEnded || controller.signal.aborted) return;
+      res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+
+    try {
+      await geminiScout.streamChat(
+        { message, previousInteractionId, context },
+        writeSse,
+        controller.signal,
+      );
+    } catch (err) {
+      if (!res.writableEnded && !controller.signal.aborted) {
+        writeSse({
+          type: "error",
+          code: "SCOUT_STREAM_ERROR",
+          message: err instanceof Error ? err.message : String(err),
+        } as unknown as { type: string });
+      }
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  return { app, store, arc, morse, slabNft, geminiScout };
 }
 
 const isEntrypoint = Boolean(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url);

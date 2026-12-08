@@ -79,6 +79,7 @@ interface PackControlSidebarProps {
   onRipWithWallet: () => void;
   onRipSponsored: () => void;
   onOpenVaultTab: () => void;
+  onAskScout?: (prompt: string) => void;
 }
 
 /**
@@ -99,6 +100,7 @@ export function PackControlSidebar({
   onRipWithWallet,
   onRipSponsored,
   onOpenVaultTab,
+  onAskScout,
 }: PackControlSidebarProps) {
   const [promoVisible, setPromoVisible] = useState(true);
   const [oddsOpen, setOddsOpen] = useState(false);
@@ -343,6 +345,22 @@ export function PackControlSidebar({
             <div className="pt-2">
               <OddsPanel machine={machine} embedded />
             </div>
+          )}
+
+          {onAskScout && (
+            <button
+              type="button"
+              onClick={() =>
+                onAskScout(
+                  `Analyze live pool EV, break-even hit rate, and remaining chase cards for ${machine.config.name} (${machine.config.id}) compared to all other machines.`,
+                )
+              }
+              data-testid="pack-sidebar-ask-scout-btn"
+              className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#C7F284]/25 bg-[#C7F284]/8 px-3 py-2 text-[12px] font-semibold text-[#C7F284] hover:bg-[#C7F284]/16 hover:border-[#C7F284]/45 transition-colors cursor-pointer"
+            >
+              <Sparkles size={13} />
+              <span>Ask AI Scout about {machine.config.name.replace(" Pack", "")} EV &amp; Odds</span>
+            </button>
           )}
         </div>
       </div>

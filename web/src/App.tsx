@@ -9,6 +9,7 @@ import { GachaReelMachine, type ReelPhase } from "./components/GachaReelMachine"
 import { GrailVaultView } from "./components/GrailVaultView";
 import { LeaderboardView } from "./components/LeaderboardView";
 import { LiveFeedView } from "./components/LiveFeedView";
+import { PackScoutDrawer, type ScoutAutoSubmitRequest } from "./components/PackScoutDrawer";
 import { PackControlSidebar, PackStrip } from "./components/PackShelf";
 import { ProofModal } from "./components/ProofModal";
 import { SocialHubView } from "./components/SocialHubView";
@@ -105,6 +106,20 @@ export function App() {
   const [landedPulls, setLandedPulls] = useState<PullRecord[]>([]);
   const [ripError, setRipError] = useState("");
   const [proofPullId, setProofPullId] = useState<string | null>(null);
+  const [scoutOpen, setScoutOpen] = useState(false);
+  const [scoutFocusPullId, setScoutFocusPullId] = useState<string | undefined>(undefined);
+  const [scoutTrigger, setScoutTrigger] = useState<ScoutAutoSubmitRequest | null>(null);
+  const scoutTriggerSeqRef = useRef(0);
+
+  const openScoutWithPrompt = useCallback((prompt: string, pullId?: string) => {
+    setScoutFocusPullId(pullId);
+    setScoutTrigger({
+      id: ++scoutTriggerSeqRef.current,
+      prompt,
+      pullId,
+    });
+    setScoutOpen(true);
+  }, []);
 
   const effectiveWallet = walletAddress || treasury?.treasuryAddress || "";
   const ripBusy = reelPhase === "spinning" || reelPhase === "landing";
@@ -697,6 +712,10 @@ export function App() {
         onOpenAccount={handleOpenAccount}
         onOpenConnect={handleOpenConnect}
         onDisconnect={disconnectWallet}
+        onOpenScout={() => {
+          setScoutFocusPullId(undefined);
+          setScoutOpen(true);
+        }}
       />
       <div className="app-shell">
 
@@ -708,6 +727,7 @@ export function App() {
           onBuyback={handleBuyback}
           onUpdated={() => void refreshAll()}
           onEnsureSession={ensureWalletSession}
+          onAskScout={(id, prompt) => openScoutWithPrompt(prompt, id)}
         />
       ) : (
       <>
@@ -769,6 +789,7 @@ export function App() {
                 soundEngine.playClick();
                 setTab("vault");
               }}
+              onAskScout={(prompt) => openScoutWithPrompt(prompt)}
             />
           </div>
 
@@ -893,8 +914,24 @@ export function App() {
             setProofPullId(null);
             void refreshAll();
           }}
+          onAskScout={(id, prompt) => {
+            setProofPullId(null);
+            openScoutWithPrompt(prompt, id);
+          }}
         />
       )}
+
+      <PackScoutDrawer
+        open={scoutOpen}
+        onClose={() => setScoutOpen(false)}
+        context={{
+          tab,
+          machineId: selectedMachineId,
+          wallet: effectiveWallet || undefined,
+          pullId: scoutFocusPullId || proofPullId || itemPageId || undefined,
+        }}
+        autoSubmitRequest={scoutTrigger}
+      />
 
         <footer className="app-footer" data-testid="app-footer">
           <span className="net-pill">

@@ -11,6 +11,7 @@ import {
   LogOut,
   PackageOpen,
   Settings2,
+  Sparkles,
   Swords,
   Trophy,
   Wallet,
@@ -37,6 +38,7 @@ interface AppHeaderProps {
   onOpenAccount: () => void;
   onOpenConnect: () => void;
   onDisconnect: () => void;
+  onOpenScout?: () => void;
 }
 
 /**
@@ -57,6 +59,7 @@ export function AppHeader({
   onOpenAccount,
   onOpenConnect,
   onDisconnect,
+  onOpenScout,
 }: AppHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -167,7 +170,22 @@ export function AppHeader({
           ))}
         </nav>
 
-        <div className="app-header-actions" ref={menuRef}>
+        <div className="app-header-actions gap-2" ref={menuRef}>
+          {onOpenScout && (
+            <button
+              type="button"
+              onClick={() => {
+                soundEngine.playClick();
+                onOpenScout();
+              }}
+              data-testid="open-ai-scout-btn"
+              title="Open AI Pack Scout & Collector Copilot"
+              className="inline-flex h-[38px] items-center gap-1.5 rounded-full border border-[#C7F284]/35 bg-[#C7F284]/10 px-3 text-[12px] font-bold text-[#C7F284] hover:bg-[#C7F284]/20 hover:border-[#C7F284]/55 transition-colors cursor-pointer shrink-0"
+            >
+              <Sparkles size={14} />
+              <span className="hidden sm:inline">AI Scout</span>
+            </button>
+          )}
           {isConnected && walletAddress ? (
             <>
               <button
