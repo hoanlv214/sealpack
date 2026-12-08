@@ -11,6 +11,7 @@ import { LeaderboardView } from "./components/LeaderboardView";
 import { LiveFeedView } from "./components/LiveFeedView";
 import { PackScoutDrawer, type ScoutAutoSubmitRequest } from "./components/PackScoutDrawer";
 import { PackControlSidebar, PackStrip } from "./components/PackShelf";
+import { PackConnectModal } from "./components/PackConnectModal";
 import { ProofModal } from "./components/ProofModal";
 import { SocialHubView } from "./components/SocialHubView";
 import { WhatsInsideSection } from "./components/WhatsInsideSection";
@@ -106,6 +107,7 @@ export function App() {
   const [landedPulls, setLandedPulls] = useState<PullRecord[]>([]);
   const [ripError, setRipError] = useState("");
   const [proofPullId, setProofPullId] = useState<string | null>(null);
+  const [packModalOpen, setPackModalOpen] = useState(false);
   const [scoutOpen, setScoutOpen] = useState(false);
   const [scoutFocusPullId, setScoutFocusPullId] = useState<string | undefined>(undefined);
   const [scoutTrigger, setScoutTrigger] = useState<ScoutAutoSubmitRequest | null>(null);
@@ -121,7 +123,7 @@ export function App() {
     setScoutOpen(true);
   }, []);
 
-  const effectiveWallet = walletAddress || treasury?.treasuryAddress || "";
+  const activeWallet = isConnected && walletAddress ? walletAddress : "";
   const ripBusy = reelPhase === "spinning" || reelPhase === "landing";
 
   const refreshActivity = useCallback(async (category: ActivityCategory) => {
@@ -158,18 +160,17 @@ export function App() {
       setLeaderboardTick((n) => n + 1);
       void refreshActivity(activityCategoryRef.current);
 
-      const owner = walletAddress || healthRes.treasury.treasuryAddress;
-      if (owner) {
-        const col = await api.getCollection(owner);
+      if (isConnected && walletAddress) {
+        const col = await api.getCollection(walletAddress);
         setCollection(col);
-      }
-      if (walletAddress) {
         void refetchBalance();
+      } else {
+        setCollection({ totalOwned: 0, totalPortfolioFmvUsdc: 0, totalBuybackValueUsdc: 0, items: [] });
       }
     } catch (err) {
       console.warn("Refresh error:", err);
     }
-  }, [refetchBalance, refreshActivity, walletAddress]);
+  }, [isConnected, refetchBalance, refreshActivity, walletAddress]);
 
   useEffect(() => {
     void refreshAll();
@@ -220,37 +221,26 @@ export function App() {
     fillWithBot: boolean;
     entryCostUsdc: number;
   }): Promise<BattleDetail> => {
-    if (!effectiveWallet) {
-      throw new Error("Connect a wallet or enable sponsored demo first.");
+    if (!isConnected || !walletAddress || !treasury) {
+      toast.info("Connect your wallet to launch Pack Battles");
+      await handleOpenConnect();
+      throw new Error("Connect your wallet first.");
     }
     soundEngine.playPackTear();
     const toastId = toast.loading(
       params.fillWithBot ? "Launching Battle vs House Bot on Arc + Walrus..." : "Creating Open Battle Lobby...",
     );
     try {
-      let res: { ok: boolean; battle: BattleDetail };
-      if (isConnected && walletAddress && treasury) {
-        const txHash = await sendArcUsdc(treasury.treasuryAddress, params.entryCostUsdc);
-        res = await api.createBattle({
-          machineId: params.machineId,
-          mode: params.mode,
-          winRule: params.winRule,
-          packsPerPlayer: params.packsPerPlayer,
-          fillWithBot: params.fillWithBot,
-          playerWallet: walletAddress,
-          txHash,
-        });
-      } else {
-        res = await api.createBattle({
-          machineId: params.machineId,
-          mode: params.mode,
-          winRule: params.winRule,
-          packsPerPlayer: params.packsPerPlayer,
-          fillWithBot: params.fillWithBot,
-          playerWallet: effectiveWallet,
-          demoSponsored: true,
-        });
-      }
+      const txHash = await sendArcUsdc(treasury.treasuryAddress, params.entryCostUsdc);
+      const res = await api.createBattle({
+        machineId: params.machineId,
+        mode: params.mode,
+        winRule: params.winRule,
+        packsPerPlayer: params.packsPerPlayer,
+        fillWithBot: params.fillWithBot,
+        playerWallet: walletAddress,
+        txHash,
+      });
       toast.success(
         res.battle.status === "SETTLED"
           ? `Battle Settled · Winner ${shortAddr(res.battle.winnerWallet || "")} (+$${res.battle.totalPotFmvUsdc.toFixed(2)})`
@@ -266,18 +256,15 @@ export function App() {
   };
 
   const handleJoinBattle = async (battle: BattleDetail): Promise<BattleDetail> => {
-    if (!effectiveWallet) {
-      throw new Error("Connect a wallet or enable sponsored demo first.");
+    if (!isConnected || !walletAddress || !treasury) {
+      toast.info("Connect your wallet to join Pack Battles");
+      await handleOpenConnect();
+      throw new Error("Connect your wallet first.");
     }
     const toastId = toast.loading("Joining Battle seat...");
     try {
-      let res: { ok: boolean; battle: BattleDetail };
-      if (isConnected && walletAddress && treasury) {
-        const txHash = await sendArcUsdc(treasury.treasuryAddress, battle.entryCostUsdc);
-        res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, txHash });
-      } else {
-        res = await api.joinBattle(battle.battleId, { playerWallet: effectiveWallet, demoSponsored: true });
-      }
+      const txHash = await sendArcUsdc(treasury.treasuryAddress, battle.entryCostUsdc);
+      const res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, txHash });
       toast.success(
         res.battle.status === "SETTLED"
           ? `Battle Settled · Winner ${shortAddr(res.battle.winnerWallet || "")}!`
@@ -313,8 +300,10 @@ export function App() {
     totalCostUsdc: number;
     useSponsored: boolean;
   }): Promise<GiftPackDTO> => {
-    if (!effectiveWallet) {
-      throw new Error("Connect a wallet or enable sponsored demo first.");
+    if (!isConnected || !walletAddress) {
+      toast.info("Connect your wallet to send Gift Packs");
+      await handleOpenConnect();
+      throw new Error("Connect your wallet first.");
     }
     soundEngine.playPackTear();
     const toastId = toast.loading(
@@ -322,7 +311,7 @@ export function App() {
     );
     try {
       let res: { ok: boolean; gift: GiftPackDTO };
-      if (!params.useSponsored && isConnected && walletAddress && treasury) {
+      if (!params.useSponsored && treasury) {
         const txHash = await sendArcUsdc(treasury.treasuryAddress, params.totalCostUsdc);
         res = await api.createGiftPack({
           machineId: params.machineId,
@@ -336,7 +325,7 @@ export function App() {
         res = await api.createGiftPack({
           machineId: params.machineId,
           quantity: params.quantity,
-          senderWallet: effectiveWallet,
+          senderWallet: walletAddress,
           recipientWallet: params.recipientWallet,
           message: params.message,
           demoSponsored: true,
@@ -352,11 +341,15 @@ export function App() {
   };
 
   const handleClaimGift = async (giftId: string): Promise<GiftPackDTO> => {
-    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    if (!activeWallet) {
+      toast.info("Connect your wallet first");
+      await handleOpenConnect();
+      throw new Error("Connect wallet first.");
+    }
     const toastId = toast.loading("Claiming & opening sealed Gift Pack...");
     try {
       await ensureWalletSession();
-      const res = await api.claimGiftPack(giftId, effectiveWallet);
+      const res = await api.claimGiftPack(giftId, activeWallet);
       soundEngine.playCardFlip();
       toast.success(`Gift Pack opened (${res.gift.revealedCards.length} cards, +25 XP)!`, { id: toastId });
       void refreshAll();
@@ -368,11 +361,15 @@ export function App() {
   };
 
   const handleCancelGift = async (giftId: string): Promise<GiftPackDTO> => {
-    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    if (!activeWallet) {
+      toast.info("Connect your wallet first");
+      await handleOpenConnect();
+      throw new Error("Connect wallet first.");
+    }
     const toastId = toast.loading("Cancelling unclaimed Gift Pack...");
     try {
       await ensureWalletSession();
-      const res = await api.cancelGiftPack(giftId, effectiveWallet);
+      const res = await api.cancelGiftPack(giftId, activeWallet);
       toast.success("Gift Pack cancelled.", { id: toastId });
       void refreshAll();
       return res.gift;
@@ -388,12 +385,16 @@ export function App() {
     requestedCardIds: string[];
     note?: string;
   }): Promise<TradeOfferDTO> => {
-    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    if (!activeWallet) {
+      toast.info("Connect your wallet first");
+      await handleOpenConnect();
+      throw new Error("Connect wallet first.");
+    }
     const toastId = toast.loading("Escrowing offered cards & creating P2P trade...");
     try {
       await ensureWalletSession();
       const res = await api.createTradeOffer({
-        proposerWallet: effectiveWallet,
+        proposerWallet: activeWallet,
         counterpartyWallet: params.counterpartyWallet,
         offeredCardIds: params.offeredCardIds,
         requestedCardIds: params.requestedCardIds,
@@ -409,11 +410,15 @@ export function App() {
   };
 
   const handleAcceptTrade = async (tradeId: string): Promise<TradeOfferDTO> => {
-    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    if (!activeWallet) {
+      toast.info("Connect your wallet first");
+      await handleOpenConnect();
+      throw new Error("Connect wallet first.");
+    }
     const toastId = toast.loading("Settling atomic P2P card swap & anchoring to Walrus...");
     try {
       await ensureWalletSession();
-      const res = await api.acceptTradeOffer(tradeId, effectiveWallet);
+      const res = await api.acceptTradeOffer(tradeId, activeWallet);
       soundEngine.playBuybackCoin();
       toast.success("P2P swap settled (+50 XP)!", { id: toastId });
       void refreshAll();
@@ -425,11 +430,15 @@ export function App() {
   };
 
   const handleCancelTrade = async (tradeId: string): Promise<TradeOfferDTO> => {
-    if (!effectiveWallet) throw new Error("Connect wallet first.");
+    if (!activeWallet) {
+      toast.info("Connect your wallet first");
+      await handleOpenConnect();
+      throw new Error("Connect wallet first.");
+    }
     const toastId = toast.loading("Cancelling trade offer & unlocking escrowed cards...");
     try {
       await ensureWalletSession();
-      const res = await api.cancelTradeOffer(tradeId, effectiveWallet);
+      const res = await api.cancelTradeOffer(tradeId, activeWallet);
       toast.success("Trade offer cancelled and cards returned to OWNED.", { id: toastId });
       void refreshAll();
       return res.trade;
@@ -489,7 +498,11 @@ export function App() {
   };
 
   const handleRipSponsored = async () => {
-    if (!selectedMachine || !effectiveWallet) return;
+    if (!selectedMachine) return;
+    if (!isConnected || !walletAddress) {
+      setPackModalOpen(true);
+      return;
+    }
     setRipError("");
     soundEngine.playClick();
     setLandedPulls([]);
@@ -500,7 +513,7 @@ export function App() {
     try {
       const res = await api.ripPack({
         machineId: selectedMachine.config.id,
-        playerWallet: effectiveWallet,
+        playerWallet: walletAddress,
         quantity: packQuantity,
         turboAutoBuyback: turboMode,
         demoSponsored: true,
@@ -534,16 +547,16 @@ export function App() {
   const handleTapCenterPack = () => {
     if (isConnected && walletAddress) {
       void handleRipWithWallet();
-    } else if (treasury?.sponsoredDemoAvailable) {
-      void handleRipSponsored();
     } else {
-      void handleOpenConnect();
+      soundEngine.playClick();
+      setPackModalOpen(true);
     }
   };
 
   const handleBuyback = async (pullId: string) => {
-    const owner = effectiveWallet;
+    const owner = activeWallet;
     if (!owner) {
+      await handleOpenConnect();
       const err = new Error("Connect a wallet first.");
       toast.error(err.message);
       throw err;
@@ -576,8 +589,9 @@ export function App() {
   };
 
   const handleBuybackBatch = async (pullIds: string[]) => {
-    const owner = effectiveWallet;
+    const owner = activeWallet;
     if (!owner) {
+      await handleOpenConnect();
       const err = new Error("Connect a wallet first.");
       toast.error(err.message);
       throw err;
@@ -648,12 +662,15 @@ export function App() {
   };
 
   const handleContributeSponsored = async (vaultId: string, amountUsdc: number) => {
-    const addr = effectiveWallet;
-    if (!addr) throw new Error("Treasury unavailable.");
+    if (!isConnected || !walletAddress) {
+      toast.info("Connect your wallet first.");
+      await handleOpenConnect();
+      throw new Error("Connect your wallet first.");
+    }
     const toastId = toast.loading(`Sponsoring +$${amountUsdc.toFixed(2)} USDC to Grail Vault...`);
     try {
       const res = await api.contributeVault(vaultId, {
-        contributorWallet: addr,
+        contributorWallet: walletAddress,
         amountUsdc,
         demoSponsored: true,
       });
@@ -680,6 +697,11 @@ export function App() {
   };
 
   const handleResetVault = async () => {
+    if (!isConnected || !walletAddress) {
+      toast.info("Connect your wallet to rotate the Grail Crate.");
+      await handleOpenConnect();
+      throw new Error("Connect your wallet first.");
+    }
     const toastId = toast.loading("Sealing fresh Mystery Grail crate on Walrus...");
     try {
       await ensureWalletSession();
@@ -722,7 +744,7 @@ export function App() {
       {itemPageId ? (
         <CardItemPage
           cardInstanceId={itemPageId}
-          viewerWallet={effectiveWallet}
+          viewerWallet={activeWallet}
           onBack={closeFullItemPage}
           onBuyback={handleBuyback}
           onUpdated={() => void refreshAll()}
@@ -829,7 +851,7 @@ export function App() {
 
       {tab === "collection" && (
         <CollectionView
-          walletAddress={effectiveWallet || "Connect wallet to inspect portfolio"}
+          walletAddress={activeWallet}
           items={collection.items}
           totalOwned={collection.totalOwned}
           totalFmv={collection.totalPortfolioFmvUsdc}
@@ -838,6 +860,7 @@ export function App() {
           onOpenProof={(id) => setProofPullId(id)}
           onPortfolioChanged={() => void refreshAll()}
           onEnsureSession={ensureWalletSession}
+          onOpenConnect={() => void handleOpenConnect()}
         />
       )}
 
@@ -845,13 +868,14 @@ export function App() {
         <BattlesView
           machines={machines}
           battles={battles}
-          walletAddress={effectiveWallet}
+          walletAddress={activeWallet}
           treasury={treasury}
           isConnected={isConnected}
           onCreateBattle={handleCreateBattle}
           onJoinBattle={handleJoinBattle}
           onFillBots={handleFillBattleBots}
           onSelectCard={(id) => setBattleCardId(id)}
+          onOpenConnect={() => void handleOpenConnect()}
         />
       )}
 
@@ -861,7 +885,7 @@ export function App() {
           gifts={gifts}
           trades={trades}
           ownedItems={collection.items}
-          walletAddress={effectiveWallet}
+          walletAddress={activeWallet}
           treasury={treasury}
           isConnected={isConnected}
           onCreateGift={handleCreateGift}
@@ -872,11 +896,12 @@ export function App() {
           onCancelTrade={handleCancelTrade}
           onSelectCard={(id) => setBattleCardId(id)}
           onRefresh={() => void refreshAll()}
+          onOpenConnect={() => void handleOpenConnect()}
         />
       )}
 
       {tab === "leaderboard" && (
-        <LeaderboardView viewerWallet={effectiveWallet} refreshKey={leaderboardTick} />
+        <LeaderboardView viewerWallet={activeWallet} refreshKey={leaderboardTick} />
       )}
 
       {tab === "feed" && (
@@ -896,7 +921,7 @@ export function App() {
       {battleCardId && (
         <CardDetailModal
           cardInstanceId={battleCardId}
-          viewerWallet={effectiveWallet}
+          viewerWallet={activeWallet}
           onClose={() => {
             setBattleCardId(null);
             void refreshAll();
@@ -904,6 +929,26 @@ export function App() {
           onBuyback={handleBuyback}
           onUpdated={() => void refreshAll()}
           onOpenFullPage={openFullItemPage}
+        />
+      )}
+
+      {packModalOpen && selectedMachine && (
+        <PackConnectModal
+          machine={selectedMachine}
+          quantity={packQuantity}
+          onChangeQuantity={(q) => {
+            soundEngine.playClick();
+            setPackQuantity(q);
+          }}
+          isConnected={isConnected}
+          walletAddress={walletAddress}
+          busy={ripBusy}
+          onOpenConnect={() => void handleOpenConnect()}
+          onConfirmBuy={() => {
+            setPackModalOpen(false);
+            void handleRipWithWallet();
+          }}
+          onClose={() => setPackModalOpen(false)}
         />
       )}
 
@@ -927,7 +972,7 @@ export function App() {
         context={{
           tab,
           machineId: selectedMachineId,
-          wallet: effectiveWallet || undefined,
+          wallet: activeWallet || undefined,
           pullId: scoutFocusPullId || proofPullId || itemPageId || undefined,
         }}
         autoSubmitRequest={scoutTrigger}

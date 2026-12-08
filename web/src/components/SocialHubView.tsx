@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowLeftRight, CheckCircle2, ExternalLink, Gift, Lock, RefreshCw, Send, Sparkles, XCircle } from "lucide-react";
+import { ArrowLeftRight, CheckCircle2, ExternalLink, Gift, Lock, RefreshCw, Send, Sparkles, Wallet, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import {
   api,
@@ -41,6 +41,7 @@ interface SocialHubViewProps {
   onCancelTrade: (tradeId: string) => Promise<TradeOfferDTO>;
   onSelectCard: (cardInstanceId: string) => void;
   onRefresh: () => void;
+  onOpenConnect?: () => void;
 }
 
 function giftStatusClass(status: GiftPackDTO["status"]): string {
@@ -71,6 +72,7 @@ export function SocialHubView({
   onCancelTrade,
   onSelectCard,
   onRefresh,
+  onOpenConnect,
 }: SocialHubViewProps) {
   const [subTab, setSubTab] = useState<"gifts" | "trades">("gifts");
 
@@ -332,30 +334,43 @@ export function SocialHubView({
             </div>
 
             <div className="ax-social-actions">
-              {isConnected && (
+              {!isConnected || !walletAddress ? (
                 <button
                   type="button"
+                  data-testid="gift-connect-btn"
                   className="btn btn-primary"
-                  disabled={giftBusy}
-                  onClick={() => void handleGiftSubmit(false)}
+                  onClick={() => onOpenConnect?.()}
                   style={{ flex: "1 1 160px" }}
                 >
-                  <Send size={14} />
-                  <span>{giftBusy ? "Sending..." : `Pay $${giftCostUsdc.toFixed(2)} USDC`}</span>
+                  <Wallet size={14} />
+                  <span>Connect Wallet to Send Gift</span>
                 </button>
-              )}
-              {treasury?.sponsoredDemoAvailable && (
-                <button
-                  type="button"
-                  data-testid="gift-send-sponsored-btn"
-                  className="btn btn-gold"
-                  disabled={giftBusy}
-                  onClick={() => void handleGiftSubmit(true)}
-                  style={{ flex: "1 1 160px" }}
-                >
-                  <Gift size={14} />
-                  <span>{giftBusy ? "Sponsoring..." : `Sponsored Gift ($${giftCostUsdc.toFixed(2)})`}</span>
-                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={giftBusy}
+                    onClick={() => void handleGiftSubmit(false)}
+                    style={{ flex: "1 1 160px" }}
+                  >
+                    <Send size={14} />
+                    <span>{giftBusy ? "Sending..." : `Pay $${giftCostUsdc.toFixed(2)} USDC`}</span>
+                  </button>
+                  {treasury?.sponsoredDemoAvailable && (
+                    <button
+                      type="button"
+                      data-testid="gift-send-sponsored-btn"
+                      className="btn btn-gold"
+                      disabled={giftBusy}
+                      onClick={() => void handleGiftSubmit(true)}
+                      style={{ flex: "1 1 160px" }}
+                    >
+                      <Gift size={14} />
+                      <span>{giftBusy ? "Sponsoring..." : `Sponsored Gift ($${giftCostUsdc.toFixed(2)})`}</span>
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -593,16 +608,28 @@ export function SocialHubView({
               />
             </div>
 
-            <button
-              type="button"
-              data-testid="trade-propose-btn"
-              className="btn btn-primary"
-              disabled={tradeBusy || offeredIds.length === 0 || requestedIds.length === 0}
-              onClick={() => void handleTradeSubmit()}
-            >
-              <ArrowLeftRight size={14} />
-              <span>{tradeBusy ? "Escrowing Cards..." : "Propose P2P Swap"}</span>
-            </button>
+            {!isConnected || !walletAddress ? (
+              <button
+                type="button"
+                data-testid="trade-connect-btn"
+                className="btn btn-primary"
+                onClick={() => onOpenConnect?.()}
+              >
+                <Wallet size={14} />
+                <span>Connect Wallet to Propose Swap</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="trade-propose-btn"
+                className="btn btn-primary"
+                disabled={tradeBusy || offeredIds.length === 0 || requestedIds.length === 0}
+                onClick={() => void handleTradeSubmit()}
+              >
+                <ArrowLeftRight size={14} />
+                <span>{tradeBusy ? "Escrowing Cards..." : "Propose P2P Swap"}</span>
+              </button>
+            )}
           </div>
 
           {/* Trade Offers List */}

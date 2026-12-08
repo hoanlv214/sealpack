@@ -71,7 +71,7 @@ export function AppHeader({
     { id: "battles", label: "Battles", icon: Swords, badge: "P1" },
     { id: "social", label: "Social", icon: Gift, badge: "P2" },
     { id: "vault", label: "Grail Vault", icon: Archive },
-    { id: "collection", label: "Collection", icon: Layers, count: collectionCount },
+    { id: "collection", label: "Collection", icon: Layers, count: isConnected ? collectionCount : undefined },
     { id: "leaderboard", label: "Leaderboard", icon: Trophy },
     { id: "feed", label: "Live Feed", icon: Activity },
   ];

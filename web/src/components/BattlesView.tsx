@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Bot, CheckCircle2, Crown, Flame, Plus, ShieldCheck, Swords, Users } from "lucide-react";
+import { Bot, CheckCircle2, Crown, Flame, Plus, ShieldCheck, Swords, Users, Wallet } from "lucide-react";
 import type {
   BattleDetail,
   BattleMode,
@@ -29,6 +29,7 @@ interface BattlesViewProps {
   onJoinBattle: (battle: BattleDetail) => Promise<BattleDetail>;
   onFillBots: (battleId: string) => Promise<BattleDetail>;
   onSelectCard: (cardInstanceId: string) => void;
+  onOpenConnect?: () => void;
 }
 
 const MODE_PLAYERS: Record<BattleMode, number> = { "1V1": 2, "3P": 3, "4P": 4 };
@@ -41,12 +42,13 @@ export function BattlesView({
   machines,
   battles,
   walletAddress,
-  treasury,
+  treasury: _treasury,
   isConnected,
   onCreateBattle,
   onJoinBattle,
   onFillBots,
   onSelectCard,
+  onOpenConnect,
 }: BattlesViewProps) {
   const [machineId, setMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
   const [mode, setMode] = useState<BattleMode>("1V1");
@@ -80,7 +82,7 @@ export function BattlesView({
     }
   }, [battles, selectedBattleId]);
 
-  const canUseDemoOrWallet = Boolean((isConnected && walletAddress) || treasury?.sponsoredDemoAvailable);
+  const hasWallet = Boolean(isConnected && walletAddress);
   const cleanWalletLower = walletAddress.trim().toLowerCase();
 
   const run = async (key: string, fn: () => Promise<BattleDetail>, fallback: string) => {
@@ -138,7 +140,7 @@ export function BattlesView({
           </div>
           <div className="ax-kpi">
             <span>Pay mode</span>
-            <strong>{isConnected ? "Arc Wallet" : "Demo"}</strong>
+            <strong>{hasWallet ? "Arc Wallet" : "Wallet Required"}</strong>
           </div>
         </div>
       </header>
@@ -243,23 +245,33 @@ export function BattlesView({
             type="button"
             data-testid="btn-instant-bot-battle"
             className="btn btn-gold ax-btn"
-            disabled={!canUseDemoOrWallet || busyAction !== null}
-            onClick={() => void handleCreate(true)}
+            disabled={busyAction !== null}
+            onClick={() => (hasWallet ? void handleCreate(true) : onOpenConnect?.())}
           >
-            <Bot size={15} />
+            {hasWallet ? <Bot size={15} /> : <Wallet size={15} />}
             <span>
-              {busyAction === "create-bot" ? "Resolving battle…" : `Instant Battle vs House Bot · $${entryCostUsdc.toFixed(2)}`}
+              {busyAction === "create-bot"
+                ? "Resolving battle…"
+                : hasWallet
+                  ? `Instant Battle vs House Bot · $${entryCostUsdc.toFixed(2)}`
+                  : "Connect Wallet to Battle"}
             </span>
           </button>
           <button
             type="button"
             data-testid="btn-create-pvp-lobby"
             className="btn ax-btn"
-            disabled={!canUseDemoOrWallet || busyAction !== null}
-            onClick={() => void handleCreate(false)}
+            disabled={busyAction !== null}
+            onClick={() => (hasWallet ? void handleCreate(false) : onOpenConnect?.())}
           >
-            <Users size={15} />
-            <span>{busyAction === "create-pvp" ? "Creating lobby…" : "Create Open PvP Lobby"}</span>
+            {hasWallet ? <Users size={15} /> : <Wallet size={15} />}
+            <span>
+              {busyAction === "create-pvp"
+                ? "Creating lobby…"
+                : hasWallet
+                  ? "Create Open PvP Lobby"
+                  : "Connect Wallet to Create"}
+            </span>
           </button>
         </div>
 
@@ -312,14 +324,16 @@ export function BattlesView({
                       type="button"
                       data-testid="btn-join-open-battle"
                       className="btn btn-gold ax-btn is-compact"
-                      disabled={!canUseDemoOrWallet || busyAction !== null}
-                      onClick={() => void handleJoin(activeBattle)}
+                      disabled={busyAction !== null}
+                      onClick={() => (hasWallet ? void handleJoin(activeBattle) : onOpenConnect?.())}
                     >
-                      <Users size={13} />
+                      {hasWallet ? <Users size={13} /> : <Wallet size={13} />}
                       <span>
                         {busyAction === `join:${activeBattle.battleId}`
                           ? "Joining…"
-                          : `Join seat · $${activeBattle.entryCostUsdc.toFixed(2)}`}
+                          : hasWallet
+                            ? `Join seat · $${activeBattle.entryCostUsdc.toFixed(2)}`
+                            : "Connect Wallet to Join"}
                       </span>
                     </button>
                     <button

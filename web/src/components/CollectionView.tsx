@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Award, BookOpen, Coins, ExternalLink, FileCheck2, Flame, Grid, ShieldCheck, Trophy } from "lucide-react";
+import { Award, BookOpen, Coins, ExternalLink, FileCheck2, Flame, Grid, ShieldCheck, Trophy, Wallet } from "lucide-react";
 import { api, type BinderResponse, type ProgressionResponse, type PullRecord } from "../services/api";
 import { CardSlab } from "./CardArtwork";
 import { CardDetailModal } from "./CardDetailModal";
@@ -17,6 +17,7 @@ interface CollectionViewProps {
   onOpenProof: (pullId: string) => void;
   onPortfolioChanged?: () => void;
   onEnsureSession?: () => Promise<string | void>;
+  onOpenConnect?: () => void;
 }
 
 export function CollectionView({
@@ -29,6 +30,7 @@ export function CollectionView({
   onOpenProof,
   onPortfolioChanged,
   onEnsureSession,
+  onOpenConnect,
 }: CollectionViewProps) {
   const [subTab, setSubTab] = useState<"inventory" | "binder" | "missions">("inventory");
   const [filter, setFilter] = useState<"ALL" | "OWNED" | "BOUGHT_BACK">("ALL");
@@ -46,7 +48,11 @@ export function CollectionView({
   const hasValidWallet = /^0x[0-9a-fA-F]{40}$/.test(walletAddress);
 
   const loadP0Data = useCallback(async () => {
-    if (!hasValidWallet) return;
+    if (!hasValidWallet) {
+      setBinder(null);
+      setProgression(null);
+      return;
+    }
     setP0Loading(true);
     try {
       const [binderRes, progRes] = await Promise.all([
@@ -116,6 +122,42 @@ export function CollectionView({
     const res = await api.equipCosmetic(cosmeticId, walletAddress);
     setProgression(res);
   };
+
+  if (!hasValidWallet) {
+    return (
+      <div className="panel" data-testid="collection-connect-empty" style={{ padding: "48px 24px", textAlign: "center" }}>
+        <div
+          style={{
+            width: 52,
+            height: 52,
+            borderRadius: 16,
+            margin: "0 auto 14px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            background: "rgba(199, 242, 132, 0.12)",
+            border: "1px solid rgba(199, 242, 132, 0.35)",
+            color: "var(--primary)",
+          }}
+        >
+          <Wallet size={24} />
+        </div>
+        <h2 style={{ margin: "0 0 6px", fontSize: 19, fontWeight: 800 }}>Connect Your Arc Wallet</h2>
+        <p style={{ margin: "0 auto 18px", maxWidth: 420, fontSize: 13, color: "var(--t2)", lineHeight: 1.5 }}>
+          Connect your wallet to inspect your unsealed slabs, Set Binder progress, Collector XP, and Instant Buyback liquidations.
+        </p>
+        <button
+          type="button"
+          className="btn btn-primary"
+          data-testid="collection-connect-btn"
+          onClick={() => onOpenConnect?.()}
+        >
+          <Wallet size={15} />
+          <span>Connect Wallet</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: "grid", gap: 18 }}>

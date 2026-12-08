@@ -210,7 +210,7 @@ export function GrailVaultView({
                   </span>
                 </button>
 
-                {treasury?.sponsoredDemoAvailable ? (
+                {Boolean(walletAddress && treasury?.sponsoredDemoAvailable) ? (
                   <button
                     type="button"
                     className="btn"

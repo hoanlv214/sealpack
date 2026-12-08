@@ -254,7 +254,7 @@ export function PackControlSidebar({
                 : "Connect wallet to open"}
           </button>
 
-          {treasury?.sponsoredDemoAvailable ? (
+          {Boolean(walletAddress && treasury?.sponsoredDemoAvailable) ? (
             <button
               type="button"
               onClick={onRipSponsored}
