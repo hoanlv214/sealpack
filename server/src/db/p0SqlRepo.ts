@@ -2263,6 +2263,12 @@ export async function recordWalrusVaultRevealedSql(
   let updatedPulls: PullRecord[] = [];
   let updatedVault: GrailVaultState | null = null;
   const client = await pool.connect();
+  let clientBroken = false;
+  const onErr = (err: Error) => {
+    clientBroken = true;
+    console.warn("[p0SqlRepo] Vault reveal client socket error:", err.message);
+  };
+  client.on("error", onErr);
   try {
     await client.query("BEGIN");
     const vRes = await client.query<{ record: GrailVaultState }>(
@@ -2343,7 +2349,8 @@ export async function recordWalrusVaultRevealedSql(
     }
     throw err;
   } finally {
-    client.release();
+    client.removeListener("error", onErr);
+    client.release(clientBroken);
   }
   return { updatedPulls, updatedVault };
 }

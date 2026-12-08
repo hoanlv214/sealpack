@@ -706,21 +706,48 @@ export class PostgresRepository implements IStateRepository {
     this.pool = new Pool({
       connectionString: cleanUrl,
       max: 10,
-      idleTimeoutMillis: 20_000,
-      connectionTimeoutMillis: 10_000,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 25_000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,
-      query_timeout: 20_000,
+      query_timeout: 45_000,
       ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
     });
 
     this.pool.on("error", (err) => {
       console.warn("[PostgresRepository] Pool background client error:", err.message);
     });
+
+    // Attach error handler to every created/checked-out client so Neon TLS ECONNRESET cannot crash Node
+    this.pool.on("connect", (client) => {
+      client.on("error", (err) => {
+        console.warn("[PostgresRepository] Checked-out client socket error:", err.message);
+      });
+    });
+  }
+
+  private async withTransientRetry<T>(label: string, fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const transient = /timeout|ECONNRESET|ETIMEDOUT|EPIPE|Connection terminated|57P01/i.test(msg);
+        if (!transient || attempt >= maxAttempts) {
+          throw err;
+        }
+        console.warn(`[PostgresRepository] ${label} attempt ${attempt}/${maxAttempts} transient error (${msg}), retrying...`);
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+      }
+    }
+    throw lastErr;
   }
 
   async init(): Promise<void> {
     if (this.initialized) return;
+    await this.withTransientRetry("warmup", () => this.pool.query("SELECT 1"));
     await ensureSchemaAndSeedFast(this.pool);
     this.initialized = true;
   }
@@ -729,6 +756,12 @@ export class PostgresRepository implements IStateRepository {
 
   private async withTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
+    let clientBroken = false;
+    const onErr = (err: Error) => {
+      clientBroken = true;
+      console.warn("[PostgresRepository] Transaction client error:", err.message);
+    };
+    client.on("error", onErr);
     try {
       await client.query("BEGIN");
       const result = await fn(client);
@@ -742,7 +775,8 @@ export class PostgresRepository implements IStateRepository {
       }
       throw err;
     } finally {
-      client.release();
+      client.removeListener("error", onErr);
+      client.release(clientBroken);
     }
   }
 
@@ -872,24 +906,28 @@ export class PostgresRepository implements IStateRepository {
 
   async loadState(): Promise<PersistedState | null> {
     await this.init();
-    const [poolsRes, pullsRes, txRes, vaultsRes] = await Promise.all([
-      this.pool.query<{
-        machine_id: MachineId;
-        pool_id: string;
-        batch_number: number;
-        merkle_root: string;
-        walrus_seal: MachinePool["walrusSeal"];
-        slots: MachinePool["slots"];
-        created_at: Date | string;
-      }>(`SELECT machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at FROM sealpack_pools`),
-      this.pool.query<{ record: PullRecord }>(`SELECT record FROM sealpack_pulls ORDER BY created_at DESC`),
-      this.pool.query<{ tx_hash: string; consumed_for: string }>(
-        `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes`,
-      ),
-      this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
-        `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults ORDER BY created_at DESC`,
-      ),
-    ]);
+    const [poolsRes, pullsRes, txRes, vaultsRes] = await this.withTransientRetry("loadState", () =>
+      Promise.all([
+        this.pool.query<{
+          machine_id: MachineId;
+          pool_id: string;
+          batch_number: number;
+          merkle_root: string;
+          walrus_seal: MachinePool["walrusSeal"];
+          slots: MachinePool["slots"];
+          created_at: Date | string;
+        }>(`SELECT machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at FROM sealpack_pools`),
+        this.pool.query<{ record: PullRecord }>(
+          `SELECT record FROM sealpack_pulls ORDER BY created_at DESC LIMIT 500`,
+        ),
+        this.pool.query<{ tx_hash: string; consumed_for: string }>(
+          `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes ORDER BY created_at DESC LIMIT 2000`,
+        ),
+        this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
+          `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults ORDER BY is_active DESC, created_at DESC LIMIT 20`,
+        ),
+      ]),
+    );
 
     const pools: Partial<Record<MachineId, MachinePool>> = {};
     const batchCounters: Record<MachineId, number> = { spark: 1, nova: 1, sovereign: 1 };

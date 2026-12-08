@@ -14,6 +14,12 @@ const DDL_ADVISORY_LOCK_KEY = 904200201;
 
 export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
+  let clientBroken = false;
+  const onErr = (err: Error) => {
+    clientBroken = true;
+    console.warn("[Migrations] DDL client socket error:", err.message);
+  };
+  client.on("error", onErr);
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock($1)", [DDL_ADVISORY_LOCK_KEY]);
@@ -28,7 +34,8 @@ export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promi
     }
     throw err;
   } finally {
-    client.release();
+    client.removeListener("error", onErr);
+    client.release(clientBroken);
   }
 }
 

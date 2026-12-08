@@ -741,17 +741,29 @@ export function createApp(customDeps?: {
 const isEntrypoint = Boolean(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url);
 if (isEntrypoint) {
   const { app, store } = createApp();
-  store
-    .ensureInitialized()
-    .then(async () => {
-      const storage = await store.getStorageHealth();
-      console.log(`[SealPack] Storage backend: ${storage.backend} (${storage.target})`);
-      app.listen(CONFIG.port, "127.0.0.1", () => {
-        console.log(`[SealPack] API listening on http://127.0.0.1:${CONFIG.port}`);
-      });
-    })
-    .catch((err) => {
-      console.error("[SealPack] Startup failed:", err);
-      process.exit(1);
-    });
+  (async () => {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await store.ensureInitialized();
+        const storage = await store.getStorageHealth();
+        console.log(`[SealPack] Storage backend: ${storage.backend} (${storage.target})`);
+        app.listen(CONFIG.port, "127.0.0.1", () => {
+          console.log(`[SealPack] API listening on http://127.0.0.1:${CONFIG.port}`);
+        });
+        return;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt < 3) {
+          console.warn(`[SealPack] Startup attempt ${attempt}/3 failed (${msg}), retrying in 2s...`);
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
+    }
+    throw lastErr;
+  })().catch((err) => {
+    console.error("[SealPack] Startup failed:", err);
+    process.exit(1);
+  });
 }
