@@ -42,6 +42,9 @@ interface SocialHubViewProps {
   onSelectCard: (cardInstanceId: string) => void;
   onRefresh: () => void;
   onOpenConnect?: () => void;
+  activeSubTab?: "gifts" | "trades";
+  onSubTabChange?: (next: "gifts" | "trades") => void;
+  hideInternalTabs?: boolean;
 }
 
 function giftStatusClass(status: GiftPackDTO["status"]): string {
@@ -73,8 +76,16 @@ export function SocialHubView({
   onSelectCard,
   onRefresh,
   onOpenConnect,
+  activeSubTab,
+  onSubTabChange,
+  hideInternalTabs = false,
 }: SocialHubViewProps) {
-  const [subTab, setSubTab] = useState<"gifts" | "trades">("gifts");
+  const [internalSubTab, setInternalSubTab] = useState<"gifts" | "trades">("gifts");
+  const subTab = activeSubTab ?? internalSubTab;
+  const setSubTab = (next: "gifts" | "trades") => {
+    if (onSubTabChange) onSubTabChange(next);
+    setInternalSubTab(next);
+  };
 
   // Gift Pack composer state
   const [machineId, setMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
@@ -209,37 +220,51 @@ export function SocialHubView({
           <div style={{ minWidth: 0 }}>
             <h2 className="ax-title" style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
               <Sparkles size={18} style={{ color: "var(--primary)", flexShrink: 0 }} />
-              <span>Social Exchange Hub</span>
+              <span>
+                {hideInternalTabs
+                  ? subTab === "trades"
+                    ? "P2P Card Trading"
+                    : "Sealed Gift Packs"
+                  : "Social Exchange Hub"}
+              </span>
             </h2>
             <p className="ax-subtitle" style={{ margin: "4px 0 0" }}>
-              Send Arc-settled Gift Packs (+30/+25 XP) or propose atomic P2P Card Swaps sealed on Walrus (+50 XP).
+              {hideInternalTabs
+                ? subTab === "trades"
+                  ? "Propose and accept atomic P2P Card Swaps sealed on Walrus (+50 XP)."
+                  : "Send Arc-settled Gift Packs (+30/+25 XP) to any collector wallet."
+                : "Send Arc-settled Gift Packs (+30/+25 XP) or propose atomic P2P Card Swaps sealed on Walrus (+50 XP)."}
             </p>
           </div>
           <div className="ax-social-tabs">
-            <button
-              type="button"
-              data-testid="social-subtab-gifts"
-              className={`btn btn-sm ${subTab === "gifts" ? "btn-primary" : ""}`}
-              onClick={() => {
-                soundEngine.playClick();
-                setSubTab("gifts");
-              }}
-            >
-              <Gift size={14} />
-              <span>Gift Packs ({gifts.length})</span>
-            </button>
-            <button
-              type="button"
-              data-testid="social-subtab-trades"
-              className={`btn btn-sm ${subTab === "trades" ? "btn-primary" : ""}`}
-              onClick={() => {
-                soundEngine.playClick();
-                setSubTab("trades");
-              }}
-            >
-              <ArrowLeftRight size={14} />
-              <span>P2P Trading ({trades.length})</span>
-            </button>
+            {!hideInternalTabs && (
+              <>
+                <button
+                  type="button"
+                  data-testid="social-subtab-gifts"
+                  className={`btn btn-sm ${subTab === "gifts" ? "btn-primary" : ""}`}
+                  onClick={() => {
+                    soundEngine.playClick();
+                    setSubTab("gifts");
+                  }}
+                >
+                  <Gift size={14} />
+                  <span>Gift Packs ({gifts.length})</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="social-subtab-trades"
+                  className={`btn btn-sm ${subTab === "trades" ? "btn-primary" : ""}`}
+                  onClick={() => {
+                    soundEngine.playClick();
+                    setSubTab("trades");
+                  }}
+                >
+                  <ArrowLeftRight size={14} />
+                  <span>P2P Trading ({trades.length})</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="btn btn-sm"
@@ -247,7 +272,7 @@ export function SocialHubView({
                 soundEngine.playClick();
                 onRefresh();
               }}
-              aria-label="Refresh social hub"
+              aria-label="Refresh exchange"
             >
               <RefreshCw size={14} />
             </button>

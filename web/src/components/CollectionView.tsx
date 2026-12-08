@@ -18,6 +18,9 @@ interface CollectionViewProps {
   onPortfolioChanged?: () => void;
   onEnsureSession?: () => Promise<string | void>;
   onOpenConnect?: () => void;
+  activeSubTab?: "inventory" | "binder" | "missions";
+  onSubTabChange?: (next: "inventory" | "binder" | "missions") => void;
+  hideInternalTabs?: boolean;
 }
 
 export function CollectionView({
@@ -31,8 +34,16 @@ export function CollectionView({
   onPortfolioChanged,
   onEnsureSession,
   onOpenConnect,
+  activeSubTab,
+  onSubTabChange,
+  hideInternalTabs = false,
 }: CollectionViewProps) {
-  const [subTab, setSubTab] = useState<"inventory" | "binder" | "missions">("inventory");
+  const [internalSubTab, setInternalSubTab] = useState<"inventory" | "binder" | "missions">("inventory");
+  const subTab = activeSubTab ?? internalSubTab;
+  const setSubTab = (next: "inventory" | "binder" | "missions") => {
+    if (onSubTabChange) onSubTabChange(next);
+    setInternalSubTab(next);
+  };
   const [filter, setFilter] = useState<"ALL" | "OWNED" | "BOUGHT_BACK">("ALL");
   const [setFilterId, setSetFilterId] = useState<"all" | "spark" | "nova" | "sovereign">("all");
   const [rarityFilter, setRarityFilter] = useState<"all" | PullRecord["card"]["rarity"]>("all");
@@ -232,47 +243,49 @@ export function CollectionView({
         </div>
       </div>
 
-      {/* P0 Sub-Navigation Tabs */}
-      <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Collector Vault sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "inventory"}
-          data-testid="collection-subtab-inventory"
-          className={`nav-tab ${subTab === "inventory" ? "is-active" : ""}`}
-          onClick={() => setSubTab("inventory")}
-        >
-          <Grid size={14} />
-          <span>Inventory ({items.length})</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "binder"}
-          data-testid="collection-subtab-binder"
-          className={`nav-tab ${subTab === "binder" ? "is-active" : ""}`}
-          onClick={() => setSubTab("binder")}
-        >
-          <BookOpen size={14} />
-          <span>Set Binder</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "missions"}
-          data-testid="collection-subtab-missions"
-          className={`nav-tab ${subTab === "missions" ? "is-active" : ""}`}
-          onClick={() => setSubTab("missions")}
-        >
-          <Trophy size={14} />
-          <span>
-            Missions &amp; Rewards
-            {progression && progression.missions.some((m) => m.claimable)
-              ? ` (${progression.missions.filter((m) => m.claimable).length} Ready)`
-              : ""}
-          </span>
-        </button>
-      </div>
+      {/* P0 Sub-Navigation Tabs (hidden when hosted under 2-level Header) */}
+      {!hideInternalTabs && (
+        <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Collector Vault sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "inventory"}
+            data-testid="collection-subtab-inventory"
+            className={`nav-tab ${subTab === "inventory" ? "is-active" : ""}`}
+            onClick={() => setSubTab("inventory")}
+          >
+            <Grid size={14} />
+            <span>Inventory ({items.length})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "binder"}
+            data-testid="collection-subtab-binder"
+            className={`nav-tab ${subTab === "binder" ? "is-active" : ""}`}
+            onClick={() => setSubTab("binder")}
+          >
+            <BookOpen size={14} />
+            <span>Set Binder</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "missions"}
+            data-testid="collection-subtab-missions"
+            className={`nav-tab ${subTab === "missions" ? "is-active" : ""}`}
+            onClick={() => setSubTab("missions")}
+          >
+            <Trophy size={14} />
+            <span>
+              Missions &amp; Rewards
+              {progression && progression.missions.some((m) => m.claimable)
+                ? ` (${progression.missions.filter((m) => m.claimable).length} Ready)`
+                : ""}
+            </span>
+          </button>
+        </div>
+      )}
 
       {subTab === "inventory" && (
         <>

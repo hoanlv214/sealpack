@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { AppHeader, type TabId } from "./components/AppHeader";
+import { AppHeader } from "./components/AppHeader";
+import { AppSidebar } from "./components/AppSidebar";
+import {
+  INITIAL_SUBTABS_BY_MODULE,
+  type ModuleId,
+  type SubTabId,
+} from "./config/navigation";
 import { BattlesView } from "./components/BattlesView";
 import { CardDetailModal } from "./components/CardDetailModal";
 import { CardItemPage } from "./components/CardItemPage";
@@ -36,7 +42,11 @@ import { friendlyError } from "./utils/errors";
 
 
 export function App() {
-  const [tab, setTab] = useState<TabId>("packs");
+  const [activeModule, setActiveModule] = useState<ModuleId>("gacha");
+  const [subTabsByModule, setSubTabsByModule] = useState<Record<ModuleId, SubTabId>>(
+    () => ({ ...INITIAL_SUBTABS_BY_MODULE }),
+  );
+  const activeSubTab = subTabsByModule[activeModule];
   const [machines, setMachines] = useState<MachineSummary[]>([]);
   const [selectedMachineId, setSelectedMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
   const [treasury, setTreasury] = useState<TreasuryStatus | null>(null);
@@ -112,6 +122,46 @@ export function App() {
   const [scoutFocusPullId, setScoutFocusPullId] = useState<string | undefined>(undefined);
   const [scoutTrigger, setScoutTrigger] = useState<ScoutAutoSubmitRequest | null>(null);
   const scoutTriggerSeqRef = useRef(0);
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem("sealpack.sidebar.collapsed");
+      if (saved === "true") return true;
+      if (saved === "false") return false;
+      return window.innerWidth < 1280;
+    } catch {
+      return false;
+    }
+  });
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("sealpack.sidebar.collapsed", String(sidebarCollapsed));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "\\") {
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setSidebarCollapsed((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const openScoutWithPrompt = useCallback((prompt: string, pullId?: string) => {
     setScoutFocusPullId(pullId);
@@ -716,30 +766,84 @@ export function App() {
     }
   };
 
+  const selectModule = useCallback(
+    (nextModule: ModuleId) => {
+      closeFullItemPage();
+      setActiveModule(nextModule);
+    },
+    [closeFullItemPage],
+  );
+
+  const selectSubTab = useCallback(
+    (nextSubTab: SubTabId) => {
+      closeFullItemPage();
+      setSubTabsByModule((prev) => ({
+        ...prev,
+        [activeModule]: nextSubTab,
+      }));
+    },
+    [activeModule, closeFullItemPage],
+  );
+
+  const navigateTo = useCallback(
+    (mod: ModuleId, sub: SubTabId) => {
+      closeFullItemPage();
+      setActiveModule(mod);
+      setSubTabsByModule((prev) => ({
+        ...prev,
+        [mod]: sub,
+      }));
+    },
+    [closeFullItemPage],
+  );
+
   return (
-    <>
-      <AppHeader
-        tab={tab}
-        onTabChange={(nextTab) => {
-          closeFullItemPage();
-          setTab(nextTab);
-        }}
+    <div
+      className="app-workspace"
+      data-sidebar-state={sidebarCollapsed ? "collapsed" : "expanded"}
+    >
+      <AppSidebar
+        activeModule={activeModule}
+        onSelectModule={selectModule}
+        onGoHome={() => navigateTo("gacha", "packs")}
         collectionCount={collection.totalOwned}
-        isWrongNetwork={isWrongNetwork}
-        onSwitchArc={handleSwitchArc}
-        isConnected={isConnected}
-        walletAddress={walletAddress}
-        walletBalance={walletBalance}
-        onRefreshBalance={() => void refetchBalance()}
-        onOpenAccount={handleOpenAccount}
-        onOpenConnect={handleOpenConnect}
-        onDisconnect={disconnectWallet}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
         onOpenScout={() => {
           setScoutFocusPullId(undefined);
           setScoutOpen(true);
         }}
       />
-      <div className="app-shell">
+
+      <div className="app-shell-right">
+        <AppHeader
+          activeModule={activeModule}
+          activeSubTab={activeSubTab}
+          onSelectSubTab={selectSubTab}
+          onGoHome={() => navigateTo("gacha", "packs")}
+          collectionCount={collection.totalOwned}
+          tradesCount={trades.length}
+          giftsCount={gifts.length}
+          isWrongNetwork={isWrongNetwork}
+          onSwitchArc={handleSwitchArc}
+          isConnected={isConnected}
+          walletAddress={walletAddress}
+          walletBalance={walletBalance}
+          onRefreshBalance={() => void refetchBalance()}
+          onOpenAccount={handleOpenAccount}
+          onOpenConnect={handleOpenConnect}
+          onDisconnect={disconnectWallet}
+          onOpenScout={() => {
+            setScoutFocusPullId(undefined);
+            setScoutOpen(true);
+          }}
+          onOpenMobileMenu={() => setMobileSidebarOpen((prev) => !prev)}
+        />
+
+        <main className="app-main-content">
+          <div className="app-shell">
 
       {itemPageId ? (
         <CardItemPage
@@ -753,7 +857,7 @@ export function App() {
         />
       ) : (
       <>
-      {tab === "packs" && selectedMachine && (
+      {activeModule === "gacha" && activeSubTab === "packs" && selectedMachine && (
         <div className="flex flex-col gap-5">
           {/* Top Compact Booster Pack Selector Row */}
           <PackStrip
@@ -809,7 +913,7 @@ export function App() {
               onRipSponsored={handleRipSponsored}
               onOpenVaultTab={() => {
                 soundEngine.playClick();
-                setTab("vault");
+                navigateTo("gacha", "vault");
               }}
               onAskScout={(prompt) => openScoutWithPrompt(prompt)}
             />
@@ -831,13 +935,13 @@ export function App() {
             onOpenProof={(id) => setProofPullId(id)}
             onOpenVaultTab={() => {
               soundEngine.playClick();
-              setTab("vault");
+              navigateTo("gacha", "vault");
             }}
           />
         </div>
       )}
 
-      {tab === "vault" && (
+      {activeModule === "gacha" && activeSubTab === "vault" && (
         <GrailVaultView
           vault={vault}
           archivedVaults={archivedVaults}
@@ -849,7 +953,7 @@ export function App() {
         />
       )}
 
-      {tab === "collection" && (
+      {activeModule === "vault" && (
         <CollectionView
           walletAddress={activeWallet}
           items={collection.items}
@@ -861,10 +965,23 @@ export function App() {
           onPortfolioChanged={() => void refreshAll()}
           onEnsureSession={ensureWalletSession}
           onOpenConnect={() => void handleOpenConnect()}
+          activeSubTab={
+            activeSubTab === "slabs"
+              ? "inventory"
+              : activeSubTab === "binder"
+                ? "binder"
+                : "missions"
+          }
+          onSubTabChange={(sub) =>
+            selectSubTab(
+              sub === "inventory" ? "slabs" : sub === "binder" ? "binder" : "missions",
+            )
+          }
+          hideInternalTabs
         />
       )}
 
-      {tab === "battles" && (
+      {activeModule === "gacha" && activeSubTab === "battles" && (
         <BattlesView
           machines={machines}
           battles={battles}
@@ -879,7 +996,7 @@ export function App() {
         />
       )}
 
-      {tab === "social" && (
+      {activeModule === "exchange" && (
         <SocialHubView
           machines={machines}
           gifts={gifts}
@@ -897,14 +1014,17 @@ export function App() {
           onSelectCard={(id) => setBattleCardId(id)}
           onRefresh={() => void refreshAll()}
           onOpenConnect={() => void handleOpenConnect()}
+          activeSubTab={activeSubTab === "gifts" ? "gifts" : "trades"}
+          onSubTabChange={(sub) => selectSubTab(sub === "gifts" ? "gifts" : "trades")}
+          hideInternalTabs
         />
       )}
 
-      {tab === "leaderboard" && (
+      {activeModule === "explorer" && activeSubTab === "leaderboard" && (
         <LeaderboardView viewerWallet={activeWallet} refreshKey={leaderboardTick} />
       )}
 
-      {tab === "feed" && (
+      {activeModule === "explorer" && activeSubTab === "feed" && (
         <LiveFeedView
           items={feed}
           activityEvents={activityEvents}
@@ -970,7 +1090,7 @@ export function App() {
         open={scoutOpen}
         onClose={() => setScoutOpen(false)}
         context={{
-          tab,
+          tab: activeSubTab,
           machineId: selectedMachineId,
           wallet: activeWallet || undefined,
           pullId: scoutFocusPullId || proofPullId || itemPageId || undefined,
@@ -985,8 +1105,10 @@ export function App() {
           </span>
           <span className="mono text-[11px] text-slate-500">Chain ID 5042002 · USDC settlement · Walrus-sealed pools</span>
         </footer>
+          </div>
+        </main>
       </div>
-    </>
+    </div>
   );
 }
 

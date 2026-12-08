@@ -1,33 +1,37 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity,
-  Archive,
   Check,
   ChevronDown,
   Copy,
   ExternalLink,
-  Gift,
-  Layers,
   LogOut,
-  PackageOpen,
+  Menu,
   Settings2,
   Sparkles,
-  Swords,
-  Trophy,
   Wallet,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  MODULE_SUBTABS,
+  SIDEBAR_MODULES,
+  type ModuleId,
+  type SubTabId,
+} from "../config/navigation";
 import { ARC_EXPLORER_URL } from "../config/reownAppKit";
 import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
 import { cn } from "../utils/cn";
 
-export type TabId = "packs" | "battles" | "social" | "vault" | "collection" | "leaderboard" | "feed";
+export type { ModuleId, SubTabId };
 
 interface AppHeaderProps {
-  tab: TabId;
-  onTabChange: (tab: TabId) => void;
+  activeModule: ModuleId;
+  activeSubTab: SubTabId;
+  onSelectSubTab: (subTab: SubTabId) => void;
+  onGoHome: () => void;
   collectionCount: number;
+  tradesCount: number;
+  giftsCount: number;
   isWrongNetwork: boolean;
   /** Resolves true when the wallet is (now) on the Arc network. */
   onSwitchArc: () => Promise<boolean>;
@@ -39,17 +43,23 @@ interface AppHeaderProps {
   onOpenConnect: () => void;
   onDisconnect: () => void;
   onOpenScout?: () => void;
+  onOpenMobileMenu?: () => void;
 }
 
 /**
- * Full-bleed sticky header. The bar (background, blur, border) spans the whole viewport,
- * while its content is aligned to the same max-width container as the page body.
- * The right side only ever holds one fixed-size wallet button, so nothing shifts around.
+ * Sticky 56px top bar inside the right app column (.app-shell-right), modeled on jup.ag:
+ * Left: active module context pill on desktop (or hamburger + logo on mobile)
+ * Center: dynamic Level-2 pill sub-tabs for the active Sidebar module (zero duplication)
+ * Right: AI Scout + Wallet Connect
  */
 export function AppHeader({
-  tab,
-  onTabChange,
+  activeModule,
+  activeSubTab,
+  onSelectSubTab,
+  onGoHome,
   collectionCount,
+  tradesCount,
+  giftsCount,
   isWrongNetwork,
   onSwitchArc,
   isConnected,
@@ -60,23 +70,18 @@ export function AppHeader({
   onOpenConnect,
   onDisconnect,
   onOpenScout,
+  onOpenMobileMenu,
 }: AppHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [copied, setCopied] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const tabs: Array<{ id: TabId; label: string; icon: typeof PackageOpen; badge?: string; count?: number }> = [
-    { id: "packs", label: "Packs", icon: PackageOpen },
-    { id: "battles", label: "Battles", icon: Swords, badge: "P1" },
-    { id: "social", label: "Social", icon: Gift, badge: "P2" },
-    { id: "vault", label: "Grail Vault", icon: Archive },
-    { id: "collection", label: "Collection", icon: Layers, count: isConnected ? collectionCount : undefined },
-    { id: "leaderboard", label: "Leaderboard", icon: Trophy },
-    { id: "feed", label: "Live Feed", icon: Activity },
-  ];
+  const moduleMeta =
+    SIDEBAR_MODULES.find((m) => m.id === activeModule) || SIDEBAR_MODULES[0];
+  const ModuleIcon = moduleMeta.icon;
+  const subTabs = MODULE_SUBTABS[activeModule] || [];
 
-  // Close the wallet menu on outside click / Escape / disconnect
   useEffect(() => {
     if (!menuOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -123,54 +128,87 @@ export function AppHeader({
     }
   };
 
+  const resolveCount = (countKey?: "collection" | "trades" | "gifts") => {
+    if (countKey === "collection") return collectionCount;
+    if (countKey === "trades") return tradesCount;
+    if (countKey === "gifts") return giftsCount;
+    return undefined;
+  };
+
   return (
     <header className="app-header" data-testid="app-header">
       <div className="app-header-inner">
-        <a
-          href="/"
-          className="brand-group"
-          aria-label="SealPack home"
-          onClick={(e) => {
-            e.preventDefault();
-            soundEngine.playClick();
-            onTabChange("packs");
-          }}
-        >
-          <div className="brand-mark">SP</div>
-          <div className="min-w-0">
-            <div className="brand-title">SealPack</div>
-            <div className="brand-sub hidden sm:block">Arc USDC × Walrus Pre-Sealed Gacha</div>
-          </div>
-        </a>
-
-        <nav className="nav-tabs app-header-nav" aria-label="Main navigation">
-          {tabs.map(({ id, label, icon: Icon, badge, count }) => (
+        {/* Left: Active module context on desktop; mobile menu + compact logo on <768px */}
+        <div className="app-header-left">
+          {onOpenMobileMenu && (
             <button
-              key={id}
               type="button"
-              className={cn("nav-tab", tab === id && "is-active")}
+              className="header-mobile-menu"
               onClick={() => {
                 soundEngine.playClick();
-                onTabChange(id);
+                onOpenMobileMenu();
               }}
-              data-testid={`tab-${id}`}
-              aria-current={tab === id ? "page" : undefined}
-              aria-label={count !== undefined ? `${label} (${count})` : label}
-              title={count !== undefined ? `${label} (${count})` : label}
+              aria-label="Open navigation menu"
+              data-testid="header-mobile-menu-btn"
             >
-              <Icon size={15} />
-              <span className="nav-tab-label">{label}</span>
-              {count !== undefined && <span className="nav-tab-count">{count}</span>}
-              {badge && (
-                <span className="nav-tab-badge rounded-full bg-[#C7F284]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#C7F284]">
-                  {badge}
-                </span>
-              )}
+              <Menu size={17} />
             </button>
-          ))}
+          )}
+
+          <a
+            href="/"
+            className="header-mobile-brand"
+            aria-label="SealPack home"
+            onClick={(e) => {
+              e.preventDefault();
+              soundEngine.playClick();
+              onGoHome();
+            }}
+          >
+            <div className="brand-mark">SP</div>
+            <span className="brand-title">SealPack</span>
+          </a>
+
+          <div className="header-module-crumb" data-testid="header-module-crumb">
+            <ModuleIcon size={14} className="text-[#C7F284] shrink-0" />
+            <span className="font-semibold text-slate-200">{moduleMeta.label}</span>
+          </div>
+        </div>
+
+        {/* Center: Dynamic Level-2 Pill Tabs for Active Sidebar Module */}
+        <nav className="nav-tabs app-header-nav" aria-label={`${moduleMeta.label} sections`}>
+          {subTabs.map(({ id, label, icon: Icon, badge, countKey }) => {
+            const count = resolveCount(countKey);
+            const active = activeSubTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                className={cn("nav-tab", active && "is-active")}
+                onClick={() => {
+                  soundEngine.playClick();
+                  onSelectSubTab(id);
+                }}
+                data-testid={`tab-${id}`}
+                aria-current={active ? "page" : undefined}
+                aria-label={count !== undefined ? `${label} (${count})` : label}
+                title={count !== undefined ? `${label} (${count})` : label}
+              >
+                <Icon size={15} />
+                <span className="nav-tab-label">{label}</span>
+                {count !== undefined && <span className="nav-tab-count">{count}</span>}
+                {badge && (
+                  <span className="nav-tab-badge rounded-full bg-[#C7F284]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#C7F284]">
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </nav>
 
-        <div className="app-header-actions gap-2" ref={menuRef}>
+        {/* Right: AI Scout + Wallet Connect */}
+        <div className="app-header-actions" ref={menuRef}>
           {onOpenScout && (
             <button
               type="button"
@@ -180,10 +218,10 @@ export function AppHeader({
               }}
               data-testid="open-ai-scout-btn"
               title="Open AI Pack Scout & Collector Copilot"
-              className="inline-flex h-[38px] items-center gap-1.5 rounded-full border border-[#C7F284]/35 bg-[#C7F284]/10 px-3 text-[12px] font-bold text-[#C7F284] hover:bg-[#C7F284]/20 hover:border-[#C7F284]/55 transition-colors cursor-pointer shrink-0"
+              className="scout-header-btn"
             >
               <Sparkles size={14} />
-              <span className="hidden sm:inline">AI Scout</span>
+              <span className="scout-header-label">AI Scout</span>
             </button>
           )}
           {isConnected && walletAddress ? (
