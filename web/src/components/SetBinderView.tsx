@@ -152,6 +152,7 @@ export function SetBinderView({
                     display: "flex",
                     flexDirection: "column",
                     gap: 8,
+                    overflow: "hidden",
                     cursor: clickableId ? "pointer" : "default",
                     borderColor: isOwned
                       ? "rgba(199, 242, 132, 0.35)"
@@ -172,25 +173,28 @@ export function SetBinderView({
                       silhouette={!isOwned}
                     />
                   </div>
-                  <div className="mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 10.5 }}>
+                  <div className="mono card-meta-row" style={{ fontSize: 10.5 }}>
                     {isOwned ? (
-                      <span style={{ color: "#34d399", display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <CheckCircle2 size={12} /> Owned x{slot.ownedCount}
+                      <span className="inline-flex items-center gap-1 min-w-0 truncate" style={{ color: "#34d399" }}>
+                        <CheckCircle2 size={12} className="shrink-0" />
+                        <span className="truncate">Owned ×{slot.ownedCount}</span>
                       </span>
                     ) : isPrev ? (
-                      <span style={{ color: "#fbbf24", display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <History size={12} /> Previously Owned
+                      <span className="inline-flex items-center gap-1 min-w-0 truncate" style={{ color: "#fbbf24" }}>
+                        <History size={12} className="shrink-0" />
+                        <span className="truncate">Past Owned</span>
                       </span>
                     ) : (
-                      <span style={{ color: "var(--t3)", display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <Lock size={11} /> Missing
+                      <span className="inline-flex items-center gap-1 min-w-0 truncate" style={{ color: "var(--t3)" }}>
+                        <Lock size={11} className="shrink-0" />
+                        <span className="truncate">Missing</span>
                       </span>
                     )}
                     {clickableId ? (
-                      <span style={{ color: "var(--accent-2)", fontWeight: 700 }}>Inspect →</span>
+                      <span className="shrink-0" style={{ color: "var(--accent-2)", fontWeight: 700 }}>Inspect →</span>
                     ) : (
-                      <span style={{ color: "var(--t3)" }}>
-                        <Award size={11} style={{ display: "inline" }} /> #{slot.sortOrder}
+                      <span className="shrink-0 inline-flex items-center gap-1" style={{ color: "var(--t3)" }}>
+                        <Award size={11} /> #{slot.sortOrder}
                       </span>
                     )}
                   </div>

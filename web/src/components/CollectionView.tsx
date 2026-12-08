@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Award, BookOpen, Coins, ExternalLink, Flame, Grid, ShieldCheck, Trophy } from "lucide-react";
+import { Award, BookOpen, Coins, ExternalLink, FileCheck2, Flame, Grid, ShieldCheck, Trophy } from "lucide-react";
 import { api, type BinderResponse, type ProgressionResponse, type PullRecord } from "../services/api";
 import { CardSlab } from "./CardArtwork";
 import { CardDetailModal } from "./CardDetailModal";
@@ -311,7 +311,7 @@ export function CollectionView({
                   key={pull.pullId}
                   data-testid={`inventory-card-${pull.pullId}`}
                   className="panel"
-                  style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}
+                  style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10, overflow: "hidden" }}
                 >
                   <div
                     className="max-w-[200px] w-full mx-auto"
@@ -328,44 +328,53 @@ export function CollectionView({
                       silhouette={pull.status !== "OWNED"}
                     />
                   </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }} className="mono">
-                    <span style={{ color: pull.status === "OWNED" ? "#34d399" : "var(--t3)" }}>
-                      {pull.status === "OWNED" ? "HELD IN VAULT" : "BOUGHT BACK"}
+                  <div className="mono card-meta-row" style={{ fontSize: 11.5 }}>
+                    <span className="shrink-0" style={{ color: pull.status === "OWNED" ? "#34d399" : "var(--t3)" }}>
+                      {pull.status === "OWNED" ? "HELD" : "SOLD"}
                     </span>
-                    <span>
+                    <span className="truncate" style={{ color: "var(--t2)" }}>
                       {pull.buybackValueUsdc > 0 && !(pull.isDemoSponsored && pull.poolId.startsWith("vault_"))
                         ? `Buyback $${pull.buybackValueUsdc.toFixed(4)}`
-                        : "Collectible Only"}
+                        : "Collectible"}
                     </span>
                   </div>
 
-                  <div style={{ display: "flex", gap: 8 }}>
+                  <div className="card-action-row">
                     {pull.status === "OWNED" ? (
                       pull.buybackValueUsdc > 0 && !(pull.isDemoSponsored && pull.poolId.startsWith("vault_")) ? (
                         <button
                           type="button"
                           className="btn btn-gold btn-sm"
                           style={{ flex: 1 }}
+                          title={`Instant Buyback for $${pull.buybackValueUsdc.toFixed(4)} USDC`}
                           disabled={busyId === pull.pullId}
                           onClick={() => triggerBuyback(pull.pullId)}
                         >
                           <Coins size={13} />
-                          <span>{busyId === pull.pullId ? "Paying..." : "Instant Sell"}</span>
+                          <span>{busyId === pull.pullId ? "Paying..." : "Sell"}</span>
                         </button>
                       ) : (
                         <span
                           className="mono"
+                          title="Sponsored testnet slab — Collectible only (no USDC buyback)"
                           style={{
                             flex: 1,
+                            height: 32,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
                             fontSize: 10.5,
-                            padding: "5px 8px",
-                            borderRadius: 8,
+                            padding: "0 8px",
+                            borderRadius: 999,
                             border: "1px solid var(--bdr)",
                             color: "var(--t3)",
-                            textAlign: "center",
+                            minWidth: 0,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
                           }}
                         >
-                          Buyback N/A (Sponsored)
+                          Collectible Only
                         </span>
                       )
                     ) : pull.arcBuyback ? (
@@ -375,28 +384,31 @@ export function CollectionView({
                         rel="noopener noreferrer"
                         className="btn btn-sm"
                         style={{ flex: 1, textDecoration: "none" }}
+                        title="View Arc Buyback Payout Transaction"
                       >
-                        Arc Payout <ExternalLink size={12} />
+                        <ExternalLink size={12} />
+                        <span>Arc Tx</span>
                       </a>
                     ) : null}
 
                     <button
                       type="button"
-                      className="btn btn-sm"
+                      className="btn btn-sm btn-icon"
                       onClick={() => setDetailCardId(pull.pullId)}
                       title="Card Detail, Provenance & Walrus Verify"
+                      aria-label="Card Detail"
                     >
-                      <ShieldCheck size={13} style={{ color: "var(--accent-2)" }} />
-                      <span>Detail</span>
+                      <ShieldCheck size={14} style={{ color: "var(--accent-2)" }} />
                     </button>
 
                     <button
                       type="button"
-                      className="btn btn-sm"
+                      className="btn btn-sm btn-icon"
                       onClick={() => onOpenProof(pull.pullId)}
-                      title="Open Legacy Proof Modal"
+                      title="Open Quick Proof Modal"
+                      aria-label="Open Proof"
                     >
-                      <span>Proof</span>
+                      <FileCheck2 size={14} />
                     </button>
                   </div>
                 </div>

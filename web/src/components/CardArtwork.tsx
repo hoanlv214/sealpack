@@ -117,13 +117,20 @@ function parseGradeBadge(grade: string): { agency: string; score: string; tier: 
   const tokens = grade.trim().split(/\s+/);
   const agency = (tokens[0] || "PSA").toUpperCase();
   const score = tokens[1] || "10";
-  const tier = tokens.slice(2).join(" ") || "GEM";
+  const rawTier = tokens.slice(2).join(" ").toUpperCase() || "GEM";
+  const tier = rawTier.includes("BLACK")
+    ? "BLACK"
+    : rawTier.includes("GEM")
+      ? "GEM"
+      : rawTier.includes("PRISTINE")
+        ? "PRISTINE"
+        : rawTier;
   if (agency === "BGS") {
     return {
       agency,
       score,
-      tier: tier.includes("BLACK") ? "BLACK" : tier,
-      accent: tier.includes("BLACK") ? "#f59e0b" : "#94a3b8",
+      tier,
+      accent: tier === "BLACK" ? "#f59e0b" : "#94a3b8",
     };
   }
   if (agency === "CGC") {
@@ -279,12 +286,12 @@ export function CardSlab({
         {/* Top Floating Rarity & Serial Pills */}
         <div className="pointer-events-none absolute top-2 inset-x-2 z-10 flex items-center justify-between gap-1">
           <span
-            className="mono rounded-full px-2 py-[2px] text-[8px] font-black tracking-wider shadow-sm"
+            className="mono rounded-full px-2 py-[2px] text-[8px] font-black tracking-wider shadow-sm whitespace-nowrap shrink-0"
             style={{ background: meta.border, color: "#090d10" }}
           >
             {compact ? meta.shortTag : meta.tag}
           </span>
-          <span className="mono rounded-full px-1.5 py-[2px] text-[7.5px] font-semibold bg-black/65 text-slate-200 border border-white/15 backdrop-blur-xs">
+          <span className="mono rounded-full px-1.5 py-[2px] text-[7.5px] font-semibold bg-black/65 text-slate-200 border border-white/15 backdrop-blur-xs whitespace-nowrap truncate max-w-[56%]">
             {card.edition}
           </span>
         </div>

@@ -597,10 +597,12 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 6px;
     border-radius: 999px;
     font-weight: 600;
     font-size: 13px;
+    line-height: 1.15;
+    white-space: nowrap;
     padding: 9px 16px;
     border: 1px solid var(--bdr-strong);
     background: #161f27;
@@ -609,6 +611,10 @@
     transition-property: transform, background-color, border-color, color;
     transition-duration: 150ms;
     transition-timing-function: ease-out;
+  }
+
+  .btn svg {
+    flex-shrink: 0;
   }
 
   .btn:hover:not(:disabled) {
@@ -651,6 +657,37 @@
   .btn-sm {
     padding: 7px 12px;
     font-size: 12px;
+  }
+
+  .btn-icon {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 10px;
+    flex-shrink: 0;
+  }
+
+  .card-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  .card-action-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .card-action-row > .btn:not(.btn-icon) {
+    height: 32px;
+    padding: 0 10px;
+    min-width: 0;
   }
 
   .panel {
@@ -955,6 +992,10 @@
     padding: 2px 4px;
   }
 
+  .slab-score-box span {
+    white-space: nowrap;
+  }
+
   .slab-card-well {
     position: relative;
     z-index: 10;
@@ -1071,8 +1112,15 @@
 
   .collection-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(244px, 1fr));
     gap: 14px;
+  }
+
+  @media (max-width: 540px) {
+    .collection-grid {
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      gap: 12px;
+    }
   }
 
   .tx-link {
