@@ -196,9 +196,6 @@ export function useSealPackWallet() {
       if (networkConfig.isMainnet) {
         throw new Error("Promo Pass is disabled on Mainnet.");
       }
-      if (isRealWalletConnected) {
-        disconnect();
-      }
       const res = await api.redeemPromoPass(code);
       const next: StoredAuthSession = {
         wallet: res.wallet,
@@ -212,6 +209,9 @@ export function useSealPackWallet() {
       setStoredAuthSession(next);
       setPromoSession(next);
       setAuthSessionWallet(res.wallet);
+      if (isRealWalletConnected) {
+        disconnect();
+      }
       toast.success(`Promo Pass activated (${res.promoRemaining}/${res.promoMaxUses} demo actions left)`);
       return next;
     },
