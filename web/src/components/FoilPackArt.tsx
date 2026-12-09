@@ -372,6 +372,7 @@ export function FoilPackArt({
       className={cn(
         "pack-sachet relative select-none",
         resolvedState === "tear" && "is-tearing",
+        resolvedState === "opened" && "is-opened",
         resolvedState === "charge" && "is-charging",
         dims,
         className,
@@ -397,20 +398,23 @@ export function FoilPackArt({
             {face}
           </div>
 
+          {/* Flap: lifts ~9deg during the tear, then is flung away when the pack is opened */}
+          <div
+            className={cn(
+              "absolute inset-0 z-[5]",
+              resolvedState === "tear" ? "pack-strip-lift" : "pack-strip-fly",
+            )}
+            style={{ clipPath: CLIP_STRIP, transformOrigin: `100% ${TEAR_Y}%` }}
+          >
+            {face}
+          </div>
+
           {resolvedState === "tear" && (
-            <>
-              <div
-                className="pack-strip-fly absolute inset-0 z-[5]"
-                style={{ clipPath: CLIP_STRIP, transformOrigin: `0% ${TEAR_Y}%` }}
-              >
-                {face}
-              </div>
-              <div
-                aria-hidden="true"
-                className="pack-tear-line absolute z-[6]"
-                style={{ top: `${TEAR_Y - 0.6}%`, left: "-5%", right: "-5%" }}
-              />
-            </>
+            <div
+              aria-hidden="true"
+              className="pack-tear-line absolute z-[6]"
+              style={{ top: `${TEAR_Y - 0.6}%`, left: "-5%", right: "-5%" }}
+            />
           )}
         </>
       )}

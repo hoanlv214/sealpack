@@ -7,9 +7,20 @@ import { FoilPackArt } from "./FoilPackArt";
 import { cn } from "../utils/cn";
 import { friendlyError } from "../utils/errors";
 
+/**
+ * Opening choreography (modelled on the Cosmo Zoo reference):
+ *  peel        pack wobbles, flap lifts ~9deg
+ *  rise        flap is flung away, rays + ring + sparks, ALL cards rise out of the mouth and hover above
+ *              the pack while the pouch drops away
+ *  fan         cards settle into the fan with an overshoot ease
+ *  flip-seq    cards lift + flip + shine one after another (left to right)
+ *  hero-charge last card zooms to the centre while the others dim
+ *  hero-reveal flip + flash + sparks, holo tilt follows the pointer
+ *  summary     interactive fan (hover lifts, click selects) + actions
+ */
 export type VideoRevealStage =
   | "peel"
-  | "burst"
+  | "rise"
   | "fan"
   | "flip-seq"
   | "hero-charge"
@@ -94,21 +105,37 @@ function seeded(n: number): number {
   return x - Math.floor(x);
 }
 
-/** Glitter that shoots out of the torn pouch mouth during the burst stage. */
-const BURST_SPARKS = Array.from({ length: 26 }, (_, i) => {
-  const angle = Math.PI * (1.1 + 0.8 * seeded(i + 1));
-  const dist = 110 + seeded(i + 31) * 210;
+/** Glitter that shoots out of the torn pouch mouth when the flap is flung away. */
+const MOUTH_SPARKS = Array.from({ length: 44 }, (_, i) => {
+  const angle = Math.PI * (1.08 + 0.84 * seeded(i + 1));
+  const dist = 110 + seeded(i + 31) * 230;
   return {
     sx: Math.cos(angle) * dist,
     sy: Math.sin(angle) * dist * 0.92 + 24,
     delay: Math.round(seeded(i + 61) * 240),
-    dur: 720 + Math.round(seeded(i + 91) * 520),
-    size: 3 + seeded(i + 7) * 5,
+    dur: 760 + Math.round(seeded(i + 91) * 560),
+    size: 2.5 + seeded(i + 7) * 5,
+  };
+});
+
+/** Omni-directional glitter for the hero reveal flash. */
+const HERO_BURST_SPARKS = Array.from({ length: 46 }, (_, i) => {
+  const angle = seeded(i + 201) * Math.PI * 2;
+  const dist = 90 + seeded(i + 241) * 220;
+  return {
+    sx: Math.cos(angle) * dist,
+    sy: Math.sin(angle) * dist,
+    delay: Math.round(seeded(i + 281) * 180),
+    dur: 700 + Math.round(seeded(i + 321) * 600),
+    size: 2.5 + seeded(i + 361) * 5,
+    gold: i % 3 === 0,
   };
 });
 
 /** Vertical offset (px) of the torn mouth from the centre of the 330px stage (pack = 310px tall). */
 const MOUTH_OFFSET_PX = -116;
+/** Height (px) cards hover at above the pouch once they have risen out of it. */
+const RISE_Y_PX = -132;
 
 export function ComboPackReveal({
   machine,
@@ -127,6 +154,8 @@ export function ComboPackReveal({
 
   const [stage, setStage] = useState<VideoRevealStage>(() => (startAtSummary ? "summary" : "peel"));
   const [flippedCount, setFlippedCount] = useState<number>(() => (startAtSummary ? count : 0));
+  const [liftIdx, setLiftIdx] = useState(-1);
+  const [hoverIdx, setHoverIdx] = useState(-1);
   const [selectedIndex, setSelectedIndex] = useState<number>(heroIndex);
   const [busyAction, setBusyAction] = useState<"one" | "batch" | null>(null);
   const [errMsg, setErrMsg] = useState("");
@@ -135,8 +164,17 @@ export function ComboPackReveal({
   const onHeroDoneRef = useRef(onHeroRevealed);
   onHeroDoneRef.current = onHeroRevealed;
 
-  // Run the video choreography automatically:
-  // tear strip -> cards burst out of the pouch -> settle in a fan -> flip L→R -> hero charge -> hero reveal
+  const reducedMotion = useMemo(
+    () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true,
+    [],
+  );
+  /** Time scaler: Turbo ≈ 0.42x, reduced-motion = 0.4x (same factor the reference uses). */
+  const T = (ms: number) => Math.round(ms * (turboMode ? 0.42 : 1) * (reducedMotion ? 0.4 : 1));
+
+  const tiltRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const holoRefs = useRef<Array<HTMLDivElement | null>>([]);
+
+  // Run the choreography automatically
   useEffect(() => {
     if (startAtSummary) {
       setStage("summary");
@@ -153,49 +191,51 @@ export function ComboPackReveal({
       });
 
     const runSequence = async () => {
-      // Stage 1: pouch squeezes, a glowing tear line cuts across, the top strip peels off
+      // Stage 1 — wobble (±3deg, swelling to 1.04x) then the flap lifts ~9deg
       setStage("peel");
       setFlippedCount(0);
+      setLiftIdx(-1);
       soundEngine.playPackTear();
-      await wait(turboMode ? 470 : 1000);
+      await wait(T(1000));
       if (cancelled) return;
 
-      // Stage 2: cards blast out of the mouth, tumble in the air and land in a fan
-      setStage("burst");
+      // Stage 2 — flap flung away + rays/ring/sparks, cards rise out of the mouth one after another,
+      // the pouch drops away underneath them
+      setStage("rise");
       soundEngine.playPackBurst();
-      const stagger = turboMode ? 40 : 85;
       for (let i = 0; i < count; i++) {
-        timers.push(window.setTimeout(() => soundEngine.playReelTick(0.45 + i * 0.12), 140 + i * stagger));
+        timers.push(window.setTimeout(() => soundEngine.playReelTick(0.45 + i * 0.12), T(300) + i * T(90)));
       }
-      await wait(turboMode ? 740 : 1320);
+      await wait(T(1250));
       if (cancelled) return;
 
-      if (count > 1) {
-        // Stage 3: short settle beat on the face-down fan
-        setStage("fan");
-        await wait(turboMode ? 90 : 220);
-        if (cancelled) return;
+      // Stage 3 — settle into the fan with an overshoot ease
+      setStage("fan");
+      await wait(T(850) + Math.max(0, count - 1) * T(70) + T(320));
+      if (cancelled) return;
 
-        // Stage 4: Flip cards 0 .. N-2 sequentially left to right
+      // Stage 4 — lift + flip + shine, left to right (all but the hero)
+      if (count > 1) {
         setStage("flip-seq");
         for (let i = 0; i < count - 1; i++) {
+          setLiftIdx(i);
           setFlippedCount(i + 1);
           soundEngine.playCardChime(i);
-          await wait(turboMode ? 140 : 320);
+          await wait(T(480));
           if (cancelled) return;
         }
-      } else {
-        await wait(turboMode ? 60 : 160);
+        setLiftIdx(-1);
+        await wait(T(260));
         if (cancelled) return;
       }
 
-      // Stage 5: Hero card (still face-down) zooms to center + electric rim charge
+      // Stage 5 — hero card (still face-down) zooms to the centre + electric rim charge
       setStage("hero-charge");
       soundEngine.playHeroCharge();
-      await wait(turboMode ? 430 : 960);
+      await wait(T(960));
       if (cancelled) return;
 
-      // Stage 6: Boom! Flash burst + 3D 180° Hero reveal flip
+      // Stage 6 — flip + flash burst, holo tilt takes over
       setStage("hero-reveal");
       setFlashKey((k) => k + 1);
       setFlippedCount(count);
@@ -203,7 +243,7 @@ export function ComboPackReveal({
       if (heroPull) {
         soundEngine.playStatReveal(heroPull.card.rarity);
       }
-      await wait(turboMode ? 580 : 1250);
+      await wait(T(1250));
       if (cancelled) return;
 
       setStage("summary");
@@ -216,14 +256,50 @@ export function ComboPackReveal({
       cancelled = true;
       for (const id of timers) window.clearTimeout(id);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [count, heroPull, startAtSummary, turboMode]);
 
   const handleSkip = () => {
     soundEngine.playClick();
     setFlippedCount(count);
+    setLiftIdx(-1);
     setStage("summary");
     onHeroDoneRef.current();
   };
+
+  // Holographic tilt that follows the pointer (hero card after the reveal, selected card afterwards)
+  const tiltIdx =
+    stage === "hero-reveal" ? heroIndex : stage === "summary" ? (count === 1 ? 0 : selectedIndex) : -1;
+
+  useEffect(() => {
+    if (tiltIdx < 0 || reducedMotion) return;
+    const el = tiltRefs.current[tiltIdx];
+    const holo = holoRefs.current[tiltIdx];
+    if (!el) return;
+
+    let px: number | null = null;
+    let py: number | null = null;
+    let raf = 0;
+    const onMove = (e: PointerEvent) => {
+      px = e.clientX / window.innerWidth - 0.5;
+      py = e.clientY / window.innerHeight - 0.5;
+    };
+    window.addEventListener("pointermove", onMove);
+    const loop = (t: number) => {
+      const x = px === null ? Math.sin(t / 700) * 0.18 : px;
+      const y = py === null ? Math.cos(t / 900) * 0.12 : py;
+      el.style.transform = `rotateY(${(x * 24).toFixed(2)}deg) rotateX(${(-y * 24).toFixed(2)}deg)`;
+      holo?.style.setProperty("--hx", `${(50 + x * 110).toFixed(1)}%`);
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("pointermove", onMove);
+      el.style.transform = "";
+      holo?.style.removeProperty("--hx");
+    };
+  }, [tiltIdx, reducedMotion]);
 
   const selectedPull = pulls[Math.min(selectedIndex, pulls.length - 1)] || heroPull;
   const ownedPulls = useMemo(() => pulls.filter((p) => p.status === "OWNED"), [pulls]);
@@ -286,29 +362,27 @@ export function ComboPackReveal({
     return { x, y, rot, scale, z };
   };
 
-  /** CSS variables that drive the "blast out of the pouch, tumble, land in the fan" keyframes. */
-  const getFlyVars = (idx: number): CSSProperties => {
+  /** CSS variables feeding the rise / settle / lift keyframes. */
+  const getFanVars = (idx: number): CSSProperties => {
     const { x, y, rot, scale } = getFanTransform(idx, false);
-    const side = count === 1 ? 0 : (idx - (count - 1) / 2) / Math.max(1, (count - 1) / 2);
     const vars: Record<string, string> = {
       "--fx": `${x.toFixed(1)}px`,
       "--fy": `${y.toFixed(1)}px`,
       "--frot": `${rot.toFixed(1)}deg`,
       "--fs": scale.toFixed(3),
-      "--ax": `${(x * 0.5 + side * 46).toFixed(1)}px`,
-      "--ay": `${(-(98 + (idx % 2) * 28) - Math.abs(side) * 10).toFixed(1)}px`,
-      "--arot": `${(rot * 2.2 + side * 26).toFixed(1)}deg`,
-      "--arx": `${16 + (idx % 2) * 10}deg`,
-      "--ary": `${(side * 24).toFixed(1)}deg`,
-      "--fly-delay": `${idx * (turboMode ? 40 : 85)}ms`,
-      "--fly-dur": turboMode ? "520ms" : "900ms",
+      "--rise-y": `${RISE_Y_PX}px`,
+      "--rise-delay": `${T(300) + idx * T(90)}ms`,
+      "--rise-dur": `${T(560)}ms`,
+      "--settle-delay": `${idx * T(70)}ms`,
+      "--settle-dur": `${T(850)}ms`,
     };
     return vars as CSSProperties;
   };
 
-  const showPouch = stage === "peel" || stage === "burst";
+  const showPouch = stage === "peel" || stage === "rise";
   const showFan = stage !== "peel";
   const isHeroStage = stage === "hero-charge" || stage === "hero-reveal";
+  const hoverActive = stage === "summary" && hoverIdx >= 0 && count > 1;
 
   return (
     <div
@@ -336,7 +410,6 @@ export function ComboPackReveal({
           className={cn(
             "combo-fan-stage relative w-full flex items-center justify-center",
             isHeroStage ? "h-[365px]" : "h-[330px]",
-            stage === "burst" && "combo-impact-shake",
           )}
         >
           {showFan &&
@@ -346,9 +419,14 @@ export function ComboPackReveal({
               const isSelected = idx === selectedIndex && stage === "summary";
               const isHeroSpotlight = isHero && isHeroStage;
               const dimmedForHero = !isHero && isHeroStage;
-              const isFlying = stage === "burst";
+              const isRising = stage === "rise";
+              const isSettling = stage === "fan";
+              const isLifting = stage === "flip-seq" && liftIdx === idx;
+              const isHover = hoverActive && idx === hoverIdx && !isSelected;
+              const isTilt = idx === tiltIdx;
 
               const { x, y, rot, scale, z } = getFanTransform(idx, stage === "summary");
+              const shift = hoverActive && !isHover && !isSelected ? (idx < hoverIdx ? -1 : 1) * 16 : 0;
 
               const transform = isHeroSpotlight
                 ? "translate3d(0px, -6px, 90px) rotate(0deg) scale(1.12)"
@@ -356,7 +434,9 @@ export function ComboPackReveal({
                   ? `translate3d(${(x * 1.05).toFixed(1)}px, ${(y + 14).toFixed(1)}px, -80px) rotate(${rot.toFixed(1)}deg) scale(${(scale * 0.88).toFixed(3)})`
                   : isSelected && count > 1
                     ? `translate3d(${x.toFixed(1)}px, ${(y - 16).toFixed(1)}px, 40px) rotate(0deg) scale(${(scale + 0.09).toFixed(3)})`
-                    : `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0px) rotate(${rot.toFixed(1)}deg) scale(${scale.toFixed(3)})`;
+                    : isHover
+                      ? `translate3d(${x.toFixed(1)}px, ${(y - 18).toFixed(1)}px, 24px) rotate(${(rot * 0.5).toFixed(1)}deg) scale(${(scale + 0.05).toFixed(3)})`
+                      : `translate3d(${(x + shift).toFixed(1)}px, ${y.toFixed(1)}px, 0px) rotate(${rot.toFixed(1)}deg) scale(${scale.toFixed(3)})`;
 
               return (
                 <div
@@ -368,18 +448,25 @@ export function ComboPackReveal({
                       setSelectedIndex(idx);
                     }
                   }}
+                  onPointerEnter={() => {
+                    if (stage === "summary") setHoverIdx(idx);
+                  }}
+                  onPointerLeave={() => setHoverIdx((h) => (h === idx ? -1 : h))}
                   className={cn(
                     "absolute transition-[transform,opacity,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]",
                     count === 1 ? "w-[200px]" : "w-[172px]",
                     stage === "summary" && "cursor-pointer",
-                    isFlying && "combo-card-fly",
+                    isRising && "combo-card-rise",
+                    isSettling && "combo-card-settle",
+                    isLifting && "combo-card-lift",
                   )}
                   style={{
                     transform,
-                    zIndex: isHeroSpotlight ? 90 : isSelected ? 70 : z,
+                    perspective: 1100,
+                    zIndex: isHeroSpotlight ? 90 : isSelected ? 70 : isHover ? 60 : z,
                     opacity: dimmedForHero ? 0.28 : 1,
                     filter: dimmedForHero ? "blur(1.8px) brightness(0.65)" : undefined,
-                    ...(isFlying ? getFlyVars(idx) : null),
+                    ...(isRising || isSettling || isLifting ? getFanVars(idx) : null),
                   }}
                 >
                   {/* Dramatic Hero Explosion Flash */}
@@ -400,27 +487,52 @@ export function ComboPackReveal({
                     </div>
                   )}
 
-                  <div className="flip-card-3d w-full">
-                    <div
-                      className={cn(
-                        "flip-card-inner",
-                        isFlipped && "is-flipped",
-                        isHero && stage === "hero-charge" && "hero-charge-rim rounded-[16px]",
-                      )}
-                    >
-                      {/* Back Face (Hidden when flipped 180deg) */}
-                      <div className="flip-face-back">
-                        <SealPackCardBack edition={machine.config.theme} />
-                      </div>
+                  <div
+                    className="combo-tilt"
+                    ref={(el) => {
+                      tiltRefs.current[idx] = el;
+                    }}
+                  >
+                    <div className="flip-card-3d w-full">
+                      <div
+                        className={cn(
+                          "flip-card-inner",
+                          isFlipped && "is-flipped",
+                          isHero && stage === "hero-charge" && "hero-charge-rim rounded-[16px]",
+                        )}
+                      >
+                        {/* Back Face (Hidden when flipped 180deg) */}
+                        <div className="flip-face-back">
+                          <SealPackCardBack edition={machine.config.theme} />
+                        </div>
 
-                      {/* Front Face (Revealed Collector Slab) */}
-                      <div className="flip-face-front">
-                        <CardSlab
-                          card={pull.card}
-                          slotIndex={pull.slotIndex}
-                          compact={count > 1 && !isHeroSpotlight}
-                          interactive={isHeroSpotlight || (stage === "summary" && (count === 1 || isSelected))}
-                        />
+                        {/* Front Face (Revealed Collector Slab) */}
+                        <div className="flip-face-front">
+                          <CardSlab
+                            card={pull.card}
+                            slotIndex={pull.slotIndex}
+                            compact={count > 1 && !isHeroSpotlight}
+                            interactive={isHeroSpotlight || (stage === "summary" && (count === 1 || isSelected))}
+                          />
+                          {/* Holographic foil that slides with the tilt */}
+                          <div
+                            aria-hidden="true"
+                            className={cn("combo-holo", isTilt && "is-active")}
+                            ref={(el) => {
+                              holoRefs.current[idx] = el;
+                            }}
+                          />
+                          {/* One-shot shine sweep right after the flip */}
+                          <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 z-30 overflow-hidden rounded-[15px]"
+                          >
+                            <div
+                              key={isFlipped ? "shine-on" : "shine-off"}
+                              className={cn("combo-shine", isFlipped && "is-on")}
+                            />
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -428,15 +540,41 @@ export function ComboPackReveal({
               );
             })}
 
-          {/* Burst FX: light beam + glitter shooting out of the torn mouth */}
-          {stage === "burst" && (
+          {/* Hero reveal burst: omni-directional glitter in two colours */}
+          {stage === "hero-reveal" && (
+            <div key={`hero-fx-${flashKey}`} className="pointer-events-none absolute inset-0 z-[80]" aria-hidden="true">
+              {HERO_BURST_SPARKS.map((sp, i) => (
+                <span
+                  key={i}
+                  className="combo-spark"
+                  style={
+                    {
+                      left: "50%",
+                      top: "50%",
+                      width: sp.size,
+                      height: sp.size,
+                      "--sx": `${sp.sx.toFixed(1)}px`,
+                      "--sy": `${sp.sy.toFixed(1)}px`,
+                      "--sd": `${T(sp.dur)}ms`,
+                      "--sdelay": `${T(sp.delay)}ms`,
+                      "--spark-color": sp.gold ? "#ffd36a" : heroColor,
+                    } as CSSProperties
+                  }
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Mouth FX when the flap is flung away: rays + expanding ring + light beam + glitter */}
+          {stage === "rise" && (
             <div className="pointer-events-none absolute inset-0 z-[55]" aria-hidden="true">
               <div className="combo-mouth-beam" style={{ top: `calc(50% + ${MOUTH_OFFSET_PX}px)` }} />
               <div
                 className="combo-ray-burst absolute left-1/2 w-[460px] h-[460px] rounded-full"
                 style={{ top: `calc(50% + ${MOUTH_OFFSET_PX}px)`, marginLeft: -230, marginTop: -230 }}
               />
-              {BURST_SPARKS.map((sp, i) => (
+              <div className="combo-ring" style={{ top: `calc(50% + ${MOUTH_OFFSET_PX}px)` }} />
+              {MOUTH_SPARKS.map((sp, i) => (
                 <span
                   key={i}
                   className="combo-spark"
@@ -448,8 +586,8 @@ export function ComboPackReveal({
                       height: sp.size,
                       "--sx": `${sp.sx.toFixed(1)}px`,
                       "--sy": `${sp.sy.toFixed(1)}px`,
-                      "--sd": `${turboMode ? Math.round(sp.dur * 0.6) : sp.dur}ms`,
-                      "--sdelay": `${turboMode ? Math.round(sp.delay * 0.5) : sp.delay}ms`,
+                      "--sd": `${T(sp.dur)}ms`,
+                      "--sdelay": `${T(sp.delay)}ms`,
                       "--spark-color": sparkColor,
                     } as CSSProperties
                   }
@@ -458,18 +596,18 @@ export function ComboPackReveal({
             </div>
           )}
 
-          {/* Candy-wrapper pouch: squeezes, tears open, then collapses away while the cards fly out */}
+          {/* Candy-wrapper pouch: wobbles, flap lifts, flap is flung away, then the pouch drops while the cards hover above */}
           {showPouch && (
             <div
               className="pointer-events-none absolute inset-0 z-[60] flex items-center justify-center"
               data-testid="combo-stage-pouch"
             >
               <div
-                className={cn(stage === "burst" && "combo-pouch-collapse")}
+                className={cn(stage === "rise" && "combo-pouch-collapse")}
                 style={
                   {
-                    "--collapse-delay": turboMode ? "170ms" : "380ms",
-                    "--collapse-dur": turboMode ? "380ms" : "640ms",
+                    "--collapse-delay": `${T(520)}ms`,
+                    "--collapse-dur": `${T(1000)}ms`,
                   } as CSSProperties
                 }
               >

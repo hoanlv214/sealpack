@@ -324,36 +324,45 @@
 
 @keyframes sachetAnticipate {
   0% {
-    transform: translateY(0) scale(1);
+    transform: rotate(0deg) scale(1);
   }
-  18% {
-    transform: translateY(3px) scale(1.04, 0.955) rotate(-1.2deg);
+  22% {
+    transform: rotate(-3deg) scale(1.02);
   }
-  36% {
-    transform: translateY(-3px) scale(0.972, 1.034) rotate(1.2deg);
+  44% {
+    transform: rotate(3deg) scale(1.03);
   }
-  56% {
-    transform: translateY(1px) scale(1.032, 0.972) rotate(-0.9deg);
+  66% {
+    transform: rotate(-3.5deg) scale(1.04);
   }
-  78% {
-    transform: translateY(-1px) scale(0.99, 1.016) rotate(0.5deg);
+  86% {
+    transform: rotate(3.5deg) scale(1.04);
   }
   100% {
-    transform: translateY(0) scale(1);
+    transform: rotate(0deg) scale(1.04);
   }
 }
 
-@keyframes sachetStripPeel {
+/* Flap lifts ~9deg (pivot bottom-right) ... */
+@keyframes sachetStripLift {
   0% {
-    transform: translate3d(0, 0, 0) rotate(0deg);
-    opacity: 1;
-  }
-  22% {
-    transform: translate3d(2px, -7px, 0) rotate(-5deg);
+    transform: rotate(0deg);
     opacity: 1;
   }
   100% {
-    transform: translate3d(86px, -150px, 0) rotate(-38deg) scale(0.92);
+    transform: rotate(9deg);
+    opacity: 1;
+  }
+}
+
+/* ... then is flung away up-right while spinning (like the reference flap) */
+@keyframes sachetStripFly {
+  0% {
+    transform: translate(0%, 0%) rotate(9deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(80%, -42%) rotate(62deg);
     opacity: 0;
   }
 }
@@ -398,6 +407,59 @@
   }
   50% {
     filter: drop-shadow(0 16px 18px rgba(0, 0, 0, 0.6)) drop-shadow(0 0 26px color-mix(in srgb, var(--pack-accent, #c7f284) 92%, #ffffff));
+  }
+}
+
+@keyframes comboCardRise {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(0.9);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, var(--rise-y, -132px), 0) rotate(0deg) scale(0.82);
+  }
+}
+
+@keyframes comboCardSettle {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, var(--rise-y, -132px), 0) rotate(0deg) scale(0.82);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(var(--fx, 0px), var(--fy, 0px), 0) rotate(var(--frot, 0deg)) scale(var(--fs, 1));
+  }
+}
+
+@keyframes comboCardLift {
+  0%,
+  100% {
+    transform: translate3d(var(--fx, 0px), var(--fy, 0px), 0) rotate(var(--frot, 0deg)) scale(var(--fs, 1));
+  }
+  30%,
+  68% {
+    transform: translate3d(var(--fx, 0px), calc(var(--fy, 0px) - 26px), 0) rotate(var(--frot, 0deg)) scale(calc(var(--fs, 1) * 1.08));
+  }
+}
+
+@keyframes comboShine {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(120%);
+  }
+}
+
+@keyframes comboRing {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.6);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.6);
   }
 }
 
@@ -450,15 +512,11 @@
 
 @keyframes comboPouchCollapse {
   0% {
-    transform: translateY(0) scale(1);
-    opacity: 1;
-  }
-  22% {
-    transform: translateY(8px) scale(1.04, 0.9);
+    transform: translateY(0) scale(1.04);
     opacity: 1;
   }
   100% {
-    transform: translateY(210px) scale(0.78, 0.66) rotate(4deg);
+    transform: translateY(290px) scale(1.04);
     opacity: 0;
   }
 }
@@ -1854,7 +1912,7 @@
     );
     -webkit-mask-image: radial-gradient(circle, #000 18%, transparent 70%);
     mask-image: radial-gradient(circle, #000 18%, transparent 70%);
-    animation: rayBurstGlow 0.9s ease-out forwards;
+    animation: rayBurstGlow 1.5s ease-out forwards;
   }
 
   .combo-pouch-drop {
@@ -1872,7 +1930,11 @@
   }
 
   .pack-sachet.is-tearing {
-    animation: sachetAnticipate 0.46s ease-in-out both;
+    animation: sachetAnticipate 0.7s ease-in-out both;
+  }
+
+  .pack-sachet.is-opened {
+    transform: scale(1.04);
   }
 
   .pack-sachet.is-charging {
@@ -1881,8 +1943,13 @@
       sachetChargeGlow 0.8s ease-in-out infinite;
   }
 
+  .pack-strip-lift {
+    animation: sachetStripLift 0.26s ease-out 0.7s both;
+    will-change: transform, opacity;
+  }
+
   .pack-strip-fly {
-    animation: sachetStripPeel 0.7s cubic-bezier(0.3, 0, 0.2, 1) 0.24s both;
+    animation: sachetStripFly 0.65s cubic-bezier(0.5, 0, 0.9, 0.5) both;
     will-change: transform, opacity;
   }
 
@@ -1901,7 +1968,7 @@
     box-shadow:
       0 0 18px 4px var(--pack-accent, #c7f284),
       0 0 42px 9px color-mix(in srgb, var(--pack-accent, #c7f284) 55%, transparent);
-    animation: sachetTearLine 0.62s cubic-bezier(0.3, 0.7, 0.3, 1) both;
+    animation: sachetTearLine 0.5s cubic-bezier(0.3, 0.7, 0.3, 1) 0.7s both;
     pointer-events: none;
   }
 
@@ -1914,11 +1981,11 @@
     );
     filter: blur(3px);
     transform-origin: 50% 100%;
-    animation: sachetMouthGlow 0.5s ease-out 0.3s both;
+    animation: sachetMouthGlow 0.5s ease-out 0.82s both;
     pointer-events: none;
   }
 
-  /* ---- Combo card burst out of the torn pouch ---- */
+  /* ---- Reference choreography: cards rise out of the mouth, pouch drops, cards settle in a fan ---- */
   .combo-fan-stage {
     perspective: 1100px;
   }
@@ -1930,15 +1997,83 @@
     }
   }
 
-  .combo-card-fly {
-    animation: comboCardFly var(--fly-dur, 880ms) cubic-bezier(0.2, 0.85, 0.3, 1) both;
-    animation-delay: var(--fly-delay, 0ms);
+  .combo-card-rise {
+    animation: comboCardRise var(--rise-dur, 560ms) cubic-bezier(0.3, 0.7, 0.2, 1) var(--rise-delay, 300ms) both;
     transition: none !important;
     will-change: transform, opacity;
   }
 
+  .combo-card-settle {
+    animation: comboCardSettle var(--settle-dur, 850ms) cubic-bezier(0.2, 0.9, 0.3, 1.15) var(--settle-delay, 0ms) both;
+    transition: none !important;
+    will-change: transform, opacity;
+  }
+
+  .combo-card-lift {
+    animation: comboCardLift 0.8s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+
   .combo-pouch-collapse {
-    animation: comboPouchCollapse var(--collapse-dur, 640ms) cubic-bezier(0.4, 0, 0.2, 1) var(--collapse-delay, 360ms) both;
+    animation: comboPouchCollapse var(--collapse-dur, 1000ms) cubic-bezier(0.5, 0, 0.8, 0.4) var(--collapse-delay, 520ms) both;
+  }
+
+  .combo-shine {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    pointer-events: none;
+    background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, 0.4) 50%, transparent 65%);
+    transform: translateX(-120%);
+  }
+
+  .combo-shine.is-on {
+    animation: comboShine 0.7s ease-out 0.33s both;
+  }
+
+  .combo-tilt {
+    position: relative;
+    will-change: transform;
+  }
+
+  .combo-holo {
+    position: absolute;
+    inset: 0;
+    z-index: 28;
+    border-radius: 15px;
+    mix-blend-mode: color-dodge;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.4s ease;
+    background: linear-gradient(
+      115deg,
+      transparent 15%,
+      #ff5ad9 30%,
+      #5affea 42%,
+      #fff27a 54%,
+      #7a8bff 66%,
+      transparent 82%
+    );
+    background-size: 260% 100%;
+    background-position: var(--hx, 50%) 0;
+  }
+
+  .combo-holo.is-active {
+    opacity: 0.45;
+  }
+
+  .combo-ring {
+    position: absolute;
+    left: 50%;
+    width: 216px;
+    height: 216px;
+    margin: -108px 0 0 -108px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, var(--pack-accent, #c7f284) 60%, #ffffff);
+    box-shadow:
+      0 0 40px var(--pack-accent, #c7f284),
+      inset 0 0 40px var(--pack-accent, #c7f284);
+    animation: comboRing 0.9s ease-out both;
+    pointer-events: none;
   }
 
   .combo-spark {
@@ -1977,21 +2112,26 @@
   }
 
   [data-turbo="true"] .pack-sachet.is-tearing {
-    animation-duration: 0.24s;
+    animation-duration: 0.3s;
+  }
+
+  [data-turbo="true"] .pack-strip-lift {
+    animation-duration: 0.12s;
+    animation-delay: 0.3s;
   }
 
   [data-turbo="true"] .pack-strip-fly {
-    animation-duration: 0.36s;
-    animation-delay: 0.1s;
+    animation-duration: 0.28s;
   }
 
   [data-turbo="true"] .pack-tear-line {
-    animation-duration: 0.32s;
+    animation-duration: 0.24s;
+    animation-delay: 0.3s;
   }
 
   [data-turbo="true"] .pack-mouth-glow {
-    animation-duration: 0.26s;
-    animation-delay: 0.12s;
+    animation-duration: 0.24s;
+    animation-delay: 0.35s;
   }
 
   .flip-card-3d {
@@ -2074,14 +2214,21 @@
     .combo-pouch-collapse,
     .combo-spark,
     .combo-mouth-beam,
-    .combo-impact-shake {
+    .combo-impact-shake,
+    .combo-card-rise,
+    .combo-card-settle,
+    .combo-card-lift,
+    .combo-shine.is-on,
+    .combo-ring {
       animation: none !important;
     }
 
+    .pack-strip-lift,
     .pack-strip-fly,
     .pack-tear-line,
     .combo-mouth-beam,
-    .combo-spark {
+    .combo-spark,
+    .combo-ring {
       display: none !important;
     }
   }
