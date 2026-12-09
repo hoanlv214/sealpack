@@ -4,7 +4,7 @@ Default local base URL: `http://127.0.0.1:4100` (proxied from Vite frontend via 
 
 ## Network Discovery & Routing Headers
 
-- **`GET /api/config`:** Public, network-agnostic runtime discovery returning `defaultNetwork`, `walletConnectProjectId`, and non-secret metadata for both `testnet` (`5042002`) and `mainnet` (`5042`), including `enabled` (`mainnet.enabled === false` while audit is pending) and `statusLabel` (`"Coming Soon · Security Audit"`).
+- **`GET /api/config`:** Public, network-agnostic runtime discovery returning `defaultNetwork`, `walletConnectProjectId`, and non-secret metadata for both `testnet` (`5042002`) and `mainnet` (`5042`), including `arc.vaultRouterAddress`, `arc.slabContractAddress`, `ready.vaultRouterConfigured`, `enabled` (`mainnet.enabled === false` while pending third-party audit & Mainnet multisig setup), and `statusLabel` (`"Coming Soon · Security Audit"`).
 - **`X-SealPack-Network: testnet | mainnet` (or `?network=`):** Routes `/api/*` requests to the matching isolated runtime context.
   - Unrecognized network values return `400 INVALID_NETWORK`.
   - Requests targeting `mainnet` while `SEALPACK_MAINNET_ENABLED !== "true"` return `503 MAINNET_COMING_SOON`.

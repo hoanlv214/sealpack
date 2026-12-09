@@ -11,6 +11,7 @@ export interface PublicNetworkConfig {
     arcTreasuryConfigured: boolean;
     morseConfigured: boolean;
     slabNftConfigured: boolean;
+    vaultRouterConfigured?: boolean;
     sponsoredDemoAvailable: boolean;
     storageBackend: "postgres" | "json_file";
   };
@@ -23,6 +24,7 @@ export interface PublicNetworkConfig {
     faucetUrl: string | null;
     treasuryAddress: string;
     slabContractAddress: string | null;
+    vaultRouterAddress?: string | null;
   };
   walrus: {
     network: NetworkId;

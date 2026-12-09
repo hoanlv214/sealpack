@@ -141,6 +141,10 @@ export interface TreasuryStatus {
   treasuryAddress: string;
   treasuryBalanceUsdc: number;
   sponsoredDemoAvailable: boolean;
+  vaultRouterAddress?: string | null;
+  routerAvailableLiquidityUsdc?: number;
+  routerLockedEscrowUsdc?: number;
+  routerIsSolvent?: boolean;
 }
 
 export interface VaultState {

@@ -125,10 +125,17 @@ Database triggers in `005_onchain_nft_schema.ts` and repo guards enforce invaria
 
 ---
 
-## 7. Parallel Dual-Network Isolation & Mainnet Roadmap
+## 7. On-Chain Payment Escrow (`SealPackVaultRouter`) & Dual-Network Roadmap
+
+SealPack eliminates direct EOA treasury transfers in favor of [SealPackVaultRouter.sol](../server/contracts/SealPackVaultRouter.sol) (`0xe0c656c83c4e194121ac7379ddb6ab5beff981e1` on Arc Testnet) alongside the audited [SealPackSlab.sol](../server/contracts/SealPackSlab.sol) (`0x05b312154c4763e46934fb1e1e2449833dea5d8f`). See [docs/audit/sealpack-contracts-audit.md](audit/sealpack-contracts-audit.md) for the full internal security review (`262/262` Foundry unit/fuzz/invariant passes, `45/45` Arc Testnet fork checks, Slither `0 High`).
+
+- **1-Tx Escrow & Permissionless Refunds:** Users call `openPack`, `contributeVault`, `createBattle`, `joinBattle`, or `createGiftPack` in a single native Arc USDC transaction (emitting `OrderEscrowed`). Backend fulfillment verifies `OrderEscrowed` on-chain (`verifyInboundPayment`) and calls `settleOrder(orderId, walrusRevealSha256)`. If fulfillment fails or expires, `claimRefund` refunds 100% of locked principal even while the contract is paused.
+- **Escrow Isolation & Buyback Caps:** `executeBuyback` and `withdrawSurplus` draw strictly from `availableLiquidityUsdc6` (never `lockedEscrowUsdc6`), bounded by per-pull (`100 USDC` default) and rolling 24h (`1,000 USDC` default) caps.
+
+## 8. Parallel Dual-Network Isolation & Mainnet Roadmap
 
 SealPack eliminates hardcoded chain/explorer/Walrus constants from frontend code via runtime configuration served by `GET /api/config`:
 
 1. **Isolated Server Contexts (`NetworkRuntimeContext`):** `createApp()` maintains dedicated, non-overlapping `testnet` (`5042002`) and `mainnet` (`5042`) service graphs (`ArcUsdcService`, `MorseWalrusService`, `ArcSlabNftService`, `SealPackStore`, `WalletAuthService`), reading separate env vars (`ARC_TESTNET_*` / `TESTNET_DATABASE_URL` vs `ARC_MAINNET_*` / `MAINNET_DATABASE_URL`) so Mainnet never falls back to Testnet RPCs, keys, or databases.
-2. **Mainnet Security Audit Gate (`SEALPACK_MAINNET_ENABLED=false`):** While `SealPackSlab.sol` awaits external security review, Mainnet remains disabled at both the API middleware (`503 MAINNET_COMING_SOON`) and UI switcher (`Soon` badge + Coming Soon roadmap notice). Additionally, `demoSponsored: true` is unconditionally blocked on Mainnet (`403 MAINNET_SPONSORED_DISABLED`).
+2. **Mainnet Security Audit Gate (`SEALPACK_MAINNET_ENABLED=false`):** Mainnet remains disabled behind `SEALPACK_MAINNET_ENABLED=false` (`503 MAINNET_COMING_SOON` + `Soon` UI badge) until external third-party audit and Mainnet multisig role separation (`DEFAULT_ADMIN_ROLE` / `vaultCustodian` multisig vs isolated `RELAYER_ROLE` / `PAUSER_ROLE`) are completed. Additionally, `demoSponsored: true` is unconditionally blocked on Mainnet (`403 MAINNET_SPONSORED_DISABLED`).
 3. **Walrus Mainnet Commitment Support:** Because Walrus Mainnet Seal servers are commercial, `MorseWalrusService` automatically supports both Mysten `MAINNET_SEAL_COMMITTEE` (when `MORSE_MAINNET_SEAL_API_KEY` is supplied) and trustless public SHA-256 commitment pre-seals (`addEntryFromBytes`) paired with configurable `uploadRelay` tips (`MORSE_MAINNET_UPLOAD_RELAY_URL`).

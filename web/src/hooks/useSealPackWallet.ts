@@ -11,6 +11,11 @@ import {
   useWriteContract,
 } from "wagmi";
 import { ERC20_USDC_ABI, openAppKitModal } from "../config/reownAppKit";
+import {
+  SEALPACK_VAULT_ROUTER_ABI,
+  machineIdToIndex,
+  toBytes32Anchor,
+} from "../config/vaultRouterAbi";
 import { useNetwork } from "../context/NetworkContext";
 import {
   api,
@@ -24,6 +29,7 @@ export function useSealPackWallet() {
   const targetChainId = networkConfig.arc.chainId;
   const targetChainName = networkConfig.arc.chainName;
   const targetUsdcAddress = networkConfig.arc.usdcAddress;
+  const targetVaultRouter = networkConfig.arc.vaultRouterAddress || null;
 
   const { address: wagmiAddress, isConnected } = useAccount();
   const chainId = useChainId();
@@ -173,6 +179,150 @@ export function useSealPackWallet() {
     ],
   );
 
+  const sendNativeRouterTx = useCallback(
+    async (params: {
+      functionName: "openPack" | "contributeVault" | "createBattle" | "joinBattle" | "createGiftPack";
+      args: readonly unknown[];
+      amountUsdc: number;
+      fallbackTreasury: string;
+    }): Promise<string> => {
+      if (!targetVaultRouter || !/^0x[0-9a-fA-F]{40}$/.test(targetVaultRouter)) {
+        return sendArcUsdc(params.fallbackTreasury, params.amountUsdc);
+      }
+      if (!isConnected || !wagmiAddress) {
+        await openAppKitModal("Connect");
+        throw new Error(`Connect your wallet first to pay with ${targetChainName} USDC.`);
+      }
+      if (chainId !== targetChainId) {
+        await switchChainAsync({ chainId: targetChainId });
+      }
+      const valueWei = parseUnits(params.amountUsdc.toFixed(6), 18);
+      const txHash = await writeContractAsync({
+        address: targetVaultRouter as `0x${string}`,
+        abi: SEALPACK_VAULT_ROUTER_ABI,
+        functionName: params.functionName,
+        args: params.args as never,
+        value: valueWei,
+        chainId: targetChainId,
+      });
+      void refetchBalance();
+      return txHash;
+    },
+    [
+      chainId,
+      isConnected,
+      refetchBalance,
+      sendArcUsdc,
+      switchChainAsync,
+      targetChainId,
+      targetChainName,
+      targetVaultRouter,
+      wagmiAddress,
+      writeContractAsync,
+    ],
+  );
+
+  const openPackViaRouter = useCallback(
+    async (params: {
+      machineId: "spark" | "nova" | "sovereign";
+      packCount: 1 | 3 | 5;
+      poolId: string;
+      walrusCommitHash?: string | null;
+      totalCostUsdc: number;
+      fallbackTreasury: string;
+    }): Promise<string> =>
+      sendNativeRouterTx({
+        functionName: "openPack",
+        args: [
+          machineIdToIndex(params.machineId),
+          params.packCount,
+          toBytes32Anchor(params.poolId),
+          toBytes32Anchor(params.walrusCommitHash || params.poolId),
+        ],
+        amountUsdc: params.totalCostUsdc,
+        fallbackTreasury: params.fallbackTreasury,
+      }),
+    [sendNativeRouterTx],
+  );
+
+  const contributeVaultViaRouter = useCallback(
+    async (params: {
+      vaultId: string;
+      walrusCommitHash?: string | null;
+      amountUsdc: number;
+      fallbackTreasury: string;
+    }): Promise<string> =>
+      sendNativeRouterTx({
+        functionName: "contributeVault",
+        args: [
+          toBytes32Anchor(params.vaultId),
+          toBytes32Anchor(params.walrusCommitHash || params.vaultId),
+        ],
+        amountUsdc: params.amountUsdc,
+        fallbackTreasury: params.fallbackTreasury,
+      }),
+    [sendNativeRouterTx],
+  );
+
+  const createBattleViaRouter = useCallback(
+    async (params: {
+      battleRef: string;
+      machineId: "spark" | "nova" | "sovereign";
+      packCount: 1 | 3 | 5;
+      entryCostUsdc: number;
+      fallbackTreasury: string;
+    }): Promise<string> =>
+      sendNativeRouterTx({
+        functionName: "createBattle",
+        args: [
+          toBytes32Anchor(params.battleRef),
+          machineIdToIndex(params.machineId),
+          params.packCount,
+        ],
+        amountUsdc: params.entryCostUsdc,
+        fallbackTreasury: params.fallbackTreasury,
+      }),
+    [sendNativeRouterTx],
+  );
+
+  const joinBattleViaRouter = useCallback(
+    async (params: {
+      battleId: string;
+      entryCostUsdc: number;
+      fallbackTreasury: string;
+    }): Promise<string> =>
+      sendNativeRouterTx({
+        functionName: "joinBattle",
+        args: [toBytes32Anchor(params.battleId)],
+        amountUsdc: params.entryCostUsdc,
+        fallbackTreasury: params.fallbackTreasury,
+      }),
+    [sendNativeRouterTx],
+  );
+
+  const createGiftPackViaRouter = useCallback(
+    async (params: {
+      giftRef: string;
+      recipient: string;
+      machineId: "spark" | "nova" | "sovereign";
+      packCount: 1 | 3 | 5;
+      totalCostUsdc: number;
+      fallbackTreasury: string;
+    }): Promise<string> =>
+      sendNativeRouterTx({
+        functionName: "createGiftPack",
+        args: [
+          toBytes32Anchor(params.giftRef),
+          params.recipient as `0x${string}`,
+          machineIdToIndex(params.machineId),
+          params.packCount,
+        ],
+        amountUsdc: params.totalCostUsdc,
+        fallbackTreasury: params.fallbackTreasury,
+      }),
+    [sendNativeRouterTx],
+  );
+
   return {
     address,
     isConnected,
@@ -186,5 +336,10 @@ export function useSealPackWallet() {
     disconnectWallet,
     ensureWalletSession,
     sendArcUsdc,
+    openPackViaRouter,
+    contributeVaultViaRouter,
+    createBattleViaRouter,
+    joinBattleViaRouter,
+    createGiftPackViaRouter,
   };
 }

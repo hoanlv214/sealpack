@@ -103,7 +103,11 @@ export function App() {
     switchToArc,
     disconnectWallet,
     ensureWalletSession,
-    sendArcUsdc,
+    openPackViaRouter,
+    contributeVaultViaRouter,
+    createBattleViaRouter,
+    joinBattleViaRouter,
+    createGiftPackViaRouter,
   } = useSealPackWallet();
 
   const [collection, setCollection] = useState<{
@@ -296,7 +300,13 @@ export function App() {
       params.fillWithBot ? "Launching Battle vs House Bot on Arc + Walrus..." : "Creating Open Battle Lobby...",
     );
     try {
-      const txHash = await sendArcUsdc(treasury.treasuryAddress, params.entryCostUsdc);
+      const txHash = await createBattleViaRouter({
+        battleRef: `${params.machineId}:${params.mode}:${params.packsPerPlayer}:${walletAddress}:${Date.now()}`,
+        machineId: params.machineId,
+        packCount: params.packsPerPlayer as 1 | 3 | 5,
+        entryCostUsdc: params.entryCostUsdc,
+        fallbackTreasury: treasury.treasuryAddress,
+      });
       const res = await api.createBattle({
         machineId: params.machineId,
         mode: params.mode,
@@ -341,7 +351,11 @@ export function App() {
         await ensureWalletSession();
         res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, demoSponsored: true });
       } else {
-        const txHash = await sendArcUsdc(treasury!.treasuryAddress, battle.entryCostUsdc);
+        const txHash = await joinBattleViaRouter({
+          battleId: battle.battleId,
+          entryCostUsdc: battle.entryCostUsdc,
+          fallbackTreasury: treasury!.treasuryAddress,
+        });
         res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, txHash });
       }
       toast.success(
@@ -397,7 +411,14 @@ export function App() {
     try {
       let res: { ok: boolean; gift: GiftPackDTO };
       if (!params.useSponsored && treasury) {
-        const txHash = await sendArcUsdc(treasury.treasuryAddress, params.totalCostUsdc);
+        const txHash = await createGiftPackViaRouter({
+          giftRef: `${params.machineId}:${params.quantity}:${walletAddress}:${params.recipientWallet}:${Date.now()}`,
+          recipient: params.recipientWallet,
+          machineId: params.machineId,
+          packCount: params.quantity,
+          totalCostUsdc: params.totalCostUsdc,
+          fallbackTreasury: treasury.treasuryAddress,
+        });
         res = await api.createGiftPack({
           machineId: params.machineId,
           quantity: params.quantity,
@@ -546,9 +567,16 @@ export function App() {
     soundEngine.playPackTear();
     setLandedPulls([]);
     setReelPhase("spinning");
-    const toastId = toast.loading("Confirm Arc USDC transfer in your wallet...");
+    const toastId = toast.loading("Confirm SealPackVaultRouter escrow tx in your wallet...");
     try {
-      const txHash = await sendArcUsdc(treasury.treasuryAddress, totalCost);
+      const txHash = await openPackViaRouter({
+        machineId: selectedMachine.config.id,
+        packCount: packQuantity,
+        poolId: selectedMachine.stats.poolId,
+        walrusCommitHash: selectedMachine.walrusSeal?.contentSha256 || selectedMachine.merkleRoot,
+        totalCostUsdc: totalCost,
+        fallbackTreasury: treasury.treasuryAddress,
+      });
       toast.loading("Confirming on Arc Testnet (~0.5s)...", { id: toastId });
       const res = await api.ripPack({
         machineId: selectedMachine.config.id,
@@ -720,7 +748,12 @@ export function App() {
     }
     const toastId = toast.loading(`Contributing $${amountUsdc.toFixed(2)} USDC to Grail Vault...`);
     try {
-      const txHash = await sendArcUsdc(treasury.treasuryAddress, amountUsdc);
+      const txHash = await contributeVaultViaRouter({
+        vaultId,
+        walrusCommitHash: vault?.walrusSeal?.contentSha256 || vault?.secretCommitment,
+        amountUsdc,
+        fallbackTreasury: treasury.treasuryAddress,
+      });
       const res = await api.contributeVault(vaultId, {
         contributorWallet: walletAddress,
         txHash,

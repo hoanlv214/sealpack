@@ -252,11 +252,14 @@ export class ArcSlabNftService implements IArcSlabNftService {
       ),
     });
 
+    const recipientAddr = params.recipientWallet as `0x${string}`;
+    const recipientCode = await this.publicClient.getCode({ address: recipientAddr }).catch(() => "0x");
+    const useSafeWithdraw = Boolean(recipientCode && recipientCode !== "0x");
     const txHash = await walletClient.writeContract({
       address: contractAddress,
       abi: SEALPACK_SLAB_ABI,
-      functionName: "withdrawToWallet",
-      args: [BigInt(params.tokenId), params.recipientWallet as `0x${string}`],
+      functionName: useSafeWithdraw ? "safeWithdrawToWallet" : "withdrawToWallet",
+      args: [BigInt(params.tokenId), recipientAddr],
       nonce: params.nonce,
     });
     const receipt = await this.publicClient.waitForTransactionReceipt({
@@ -264,7 +267,7 @@ export class ArcSlabNftService implements IArcSlabNftService {
       timeout: 45_000,
     });
     if (receipt.status !== "success") {
-      throw new Error(`ERC-721 withdrawToWallet tx ${txHash} reverted.`);
+      throw new Error(`ERC-721 ${useSafeWithdraw ? "safeWithdrawToWallet" : "withdrawToWallet"} tx ${txHash} reverted.`);
     }
     return {
       txHash: txHash.toLowerCase(),

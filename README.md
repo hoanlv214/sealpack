@@ -20,9 +20,9 @@ Every 100-slot pack pool and Crowd-Funded Grail Vault crate is shuffled, salted,
 ## Key Capabilities
 
 - **Pre-Sealed Machine Pools (`Walrus · Morse Seal rev 0`):** Three 100-slot machines — **Spark** (`$0.10 USDC`, `90%` buyback), **Nova** (`$0.25 USDC`, `90%` buyback), and **Sovereign** (`$0.50 USDC`, `92%` buyback) — with deterministic live odds recalculation as slots are drawn. Supports single and combo (`1x` / `3x` / `5x`) opens with optional **Turbo Auto-Buyback**.
-- **Two-Way Arc Testnet USDC Settlement:** Pay inbound USDC on Arc (`Chain ID 5042002`) with replay protection (`sealpack_used_tx_hashes`) and claim **Instant Buyback (`90%–92% FMV`)** within a 7-day window via serialized Treasury payout nonces.
+- **Two-Way Arc Testnet USDC Settlement via `SealPackVaultRouter`:** Players pay in **1 transaction** directly into the audited [SealPackVaultRouter.sol](server/contracts/SealPackVaultRouter.sol) escrow contract (supports native Arc USDC & ERC-20 `0x3600...0000` on Arc's unified balance pool). Orders enforce replay protection (`sealpack_used_tx_hashes`), permissionless timeout refunds (`claimRefund` even while paused), and **Instant Buyback (`90%–92% FMV`)** within a 7-day window bounded by strict available-liquidity isolation plus single-tx and 24h caps.
 - **Strict Economic Isolation (`P0.1`):** Every card tracks authoritative `funding_source` (`REAL_USDC`, `SPONSORED_DEMO`, `HOUSE_BOT`, `UNKNOWN_LEGACY`). Real USDC buyback is strictly restricted to verified `REAL_USDC` cards, even under P2P swaps or row-level tampering attempts.
-- **Custodial Arc ERC-721 Graded Slabs (`SealPackSlab`):** Revealed cards enqueue custodial on-chain ERC-721 minting (`MINT_ARC_ERC721`), support permanent collector withdrawal to an external EVM wallet (`WITHDRAW_PENDING -> WITHDRAWN`), and automatically enqueue on-chain burn on real USDC buyback (`BURN_ARC_ERC721`).
+- **Audited Custodial Arc ERC-721 Graded Slabs (`SealPackSlab`):** Hardened with 2-step custodian handoff (`setVaultCustodian` / `acceptVaultCustodian`), `Pausable`, `ReentrancyGuard`, ERC-4906 metadata events, burned-card replay protection, and `safeWithdrawToWallet` for smart-contract wallets. Revealed cards enqueue custodial on-chain ERC-721 minting (`MINT_ARC_ERC721`), support permanent collector withdrawal (`WITHDRAW_PENDING -> WITHDRAWN`), and automatically enqueue on-chain burn on real USDC buyback (`BURN_ARC_ERC721`).
 - **Crowd-Funded Grail Vault:** Multiple players pool USDC contributions toward a shared Mythic Grail crate pre-sealed on Walrus (`rev 0`). At 100% funded, deterministic entropy selects a weighted winner and unseals the crate on Walrus (`rev 1`), protected against mixed real/sponsored funding and concurrent rotation races.
 - **Pack Battles & Collector Leaderboard:** Winner-takes-all `1V1`, `3P`, and `4P` duels (`HIGHEST_FMV` or `LOWEST_FMV` Crazy Mode) with instant House Bot fills (`creator`-only), strict lobby funding isolation, and live `Score v1` / XP / wins leaderboards.
 - **Social Exchange, Set Binder & Missions:** Sealed **Gift Packs** (`1x`/`3x`/`5x` to recipient wallets), atomic **P2P Card Swaps** with `TRADE_PENDING` escrow locks, Set Binder completion bonuses, daily/weekly/milestone Missions, unlockable Cosmetics (Frames & Badges), and a **Unified Activity Feed**.
@@ -37,8 +37,9 @@ Every 100-slot pack pool and Crowd-Funded Grail Vault crate is shuffled, salted,
 | Artifact | Network / Target | Identifier / Address |
 | :--- | :--- | :--- |
 | **Arc Testnet USDC** | Arc Testnet (`Chain ID 5042002`) | `0x3600000000000000000000000000000000000000` |
-| **SealPack Treasury / Vault Custodian** | Arc Testnet | `0xf5987818EBBEe812EB730B6a395d66e664412cf5` |
-| **SealPackSlab ERC-721 Contract** | Arc Testnet | `0x54f076c2bb8b634751d5ab6bea09d0e617b81b74` |
+| **SealPackVaultRouter (Escrow + Buyback)** | Arc Testnet | `0xe0c656c83c4e194121ac7379ddb6ab5beff981e1` |
+| **SealPackSlab ERC-721 (Audited)** | Arc Testnet | `0x05b312154c4763e46934fb1e1e2449833dea5d8f` |
+| **SealPack Relayer / Vault Custodian** | Arc Testnet | `0xf5987818EBBEe812EB730B6a395d66e664412cf5` |
 | **Morse dCMS Publication (`sealpack-gacha-vault`)** | Sui Testnet + Walrus Testnet | `0x8079f1410895dbda1362ae01ddd97527617d8e43144cd013e90c9b029d813286` |
 | **Morse Entry `#2` (`Nova Pack Pool`)** | Walrus Testnet Blob | `BblmamMd3vKiZQAHqcDSPOAtOhyvGjceJnCEXrmieGg` |
 | **Morse Entry `#3` (`Sovereign Pack Pool`)** | Walrus Testnet Blob | `QEEwwE80K3jlwzw9PJt7_T7JIEZo_4w3sfG6zsABATA` |
@@ -63,6 +64,7 @@ flowchart LR
 Deep-dive documentation:
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Provenance isolation, concurrency locking, PostgreSQL Outbox, ERC-721 state machine, and auth model.
 - [docs/API.md](docs/API.md) — Complete REST & SSE endpoint reference, auth requirements, and payloads.
+- [docs/audit/sealpack-contracts-audit.md](docs/audit/sealpack-contracts-audit.md) — Internal security review of `SealPackVaultRouter.sol` & hardened `SealPackSlab.sol` (`262/262` Foundry tests, `45/45` Arc Testnet fork checks, Slither `0 High`).
 
 ---
 

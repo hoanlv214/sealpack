@@ -80,6 +80,7 @@ export interface NetworkRuntimeConfig {
     faucetUrl: string | null;
     treasuryPrivateKey: string;
     slabContractAddress: string;
+    vaultRouterContractAddress: string;
     allowPublicSponsoredDemo: boolean;
   };
   morse: {
@@ -121,6 +122,7 @@ export interface PublicNetworkConfig {
     arcTreasuryConfigured: boolean;
     morseConfigured: boolean;
     slabNftConfigured: boolean;
+    vaultRouterConfigured: boolean;
     sponsoredDemoAvailable: boolean;
     storageBackend: "postgres" | "json_file";
   };
@@ -133,6 +135,7 @@ export interface PublicNetworkConfig {
     faucetUrl: string | null;
     treasuryAddress: string;
     slabContractAddress: string | null;
+    vaultRouterAddress: string | null;
   };
   walrus: {
     network: NetworkId;
@@ -160,6 +163,7 @@ const NETWORK_PRESETS: Record<
     usdcAddress: `0x${string}`;
     explorerUrl: string;
     faucetUrl: string | null;
+    vaultRouterContractAddress: string;
     aggregatorUrl: string;
     suiExplorerUrl: string;
     defaultEpochs: number;
@@ -174,6 +178,7 @@ const NETWORK_PRESETS: Record<
     usdcAddress: "0x3600000000000000000000000000000000000000",
     explorerUrl: "https://testnet.arcscan.app",
     faucetUrl: "https://faucet.circle.com",
+    vaultRouterContractAddress: "0xe0c656c83c4e194121ac7379ddb6ab5beff981e1",
     aggregatorUrl: "https://aggregator.walrus-testnet.walrus.space",
     suiExplorerUrl: "https://suiscan.xyz/testnet",
     defaultEpochs: 3,
@@ -187,6 +192,7 @@ const NETWORK_PRESETS: Record<
     usdcAddress: "0x3600000000000000000000000000000000000000",
     explorerUrl: "https://explorer.arc.io",
     faucetUrl: null,
+    vaultRouterContractAddress: "",
     aggregatorUrl: "https://aggregator.walrus-mainnet.walrus.space",
     suiExplorerUrl: "https://suiscan.xyz/mainnet",
     defaultEpochs: 1,
@@ -262,6 +268,9 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
         faucetUrl: preset.faucetUrl,
         treasuryPrivateKey: envFirst("ARC_TESTNET_TREASURY_PRIVATE_KEY", "ARC_TREASURY_PRIVATE_KEY"),
         slabContractAddress: envFirst("ARC_TESTNET_SLAB_ERC721_CONTRACT", "ARC_SLAB_ERC721_CONTRACT"),
+        vaultRouterContractAddress:
+          envFirst("ARC_TESTNET_VAULT_ROUTER_CONTRACT", "ARC_VAULT_ROUTER_CONTRACT") ||
+          preset.vaultRouterContractAddress,
         allowPublicSponsoredDemo,
       },
       morse: {
@@ -328,6 +337,7 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
       faucetUrl: null,
       treasuryPrivateKey: envFirst("ARC_MAINNET_TREASURY_PRIVATE_KEY"),
       slabContractAddress: envFirst("ARC_MAINNET_SLAB_ERC721_CONTRACT"),
+      vaultRouterContractAddress: envFirst("ARC_MAINNET_VAULT_ROUTER_CONTRACT"),
       allowPublicSponsoredDemo: false,
     },
     morse: {
@@ -382,9 +392,11 @@ export function toPublicNetworkConfig(
     publicationId?: string | null;
     sponsoredDemoAvailable?: boolean;
     slabContractAddress?: string | null;
+    vaultRouterContractAddress?: string | null;
   },
 ): PublicNetworkConfig {
   const slabAddr = overrides?.slabContractAddress ?? (net.arc.slabContractAddress || null);
+  const routerAddr = overrides?.vaultRouterContractAddress ?? (net.arc.vaultRouterContractAddress || null);
   return {
     id: net.id,
     label: net.label,
@@ -396,6 +408,7 @@ export function toPublicNetworkConfig(
       arcTreasuryConfigured: Boolean(net.arc.treasuryPrivateKey || overrides?.treasuryAddress),
       morseConfigured: overrides?.morseConfigured ?? Boolean(net.morse.privateKey),
       slabNftConfigured: Boolean(slabAddr),
+      vaultRouterConfigured: Boolean(routerAddr),
       sponsoredDemoAvailable:
         overrides?.sponsoredDemoAvailable ??
         Boolean(!net.isMainnet && net.arc.treasuryPrivateKey && net.arc.allowPublicSponsoredDemo),
@@ -410,6 +423,7 @@ export function toPublicNetworkConfig(
       faucetUrl: net.arc.faucetUrl,
       treasuryAddress: overrides?.treasuryAddress || "",
       slabContractAddress: slabAddr,
+      vaultRouterAddress: routerAddr,
     },
     walrus: {
       network: net.morse.network,
@@ -462,6 +476,7 @@ export const CONFIG = {
   arcExplorerUrl: activeNet.arc.explorerUrl,
   arcTreasuryPrivateKey: activeNet.arc.treasuryPrivateKey,
   arcSlabContractAddress: activeNet.arc.slabContractAddress,
+  arcVaultRouterContractAddress: activeNet.arc.vaultRouterContractAddress,
   publicApiBaseUrl: String(process.env.PUBLIC_API_BASE_URL || process.env.RENDER_EXTERNAL_URL || "http://127.0.0.1:4100").trim().replace(/\/$/, ""),
   arcFaucetUrl: activeNet.arc.faucetUrl || "https://faucet.circle.com",
   morseNetwork: activeNet.morse.network,

@@ -32,6 +32,8 @@ services:
         sync: false
       - key: ARC_TESTNET_TREASURY_PRIVATE_KEY
         sync: false
+      - key: ARC_TESTNET_VAULT_ROUTER_CONTRACT
+        value: "0xe0c656c83c4e194121ac7379ddb6ab5beff981e1"
       - key: ARC_TESTNET_SLAB_ERC721_CONTRACT
         sync: false
       - key: MORSE_TESTNET_PRIVATE_KEY

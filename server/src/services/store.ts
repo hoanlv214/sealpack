@@ -238,6 +238,18 @@ export class SealPackStore {
     }
   }
 
+  private scheduleOrderSettlement(payment: ArcPaymentProof, anchorRef: string): void {
+    if (!payment.orderId || !this.arc.settleEscrowedOrder) return;
+    void this.arc
+      .settleEscrowedOrder(payment.orderId, anchorRef)
+      .catch((err) => {
+        console.warn(
+          `[SealPackStore] Async VaultRouter settleOrder failed (${payment.orderId}):`,
+          err instanceof Error ? err.message : err,
+        );
+      });
+  }
+
   async processOutboxOnce(): Promise<number> {
     return this.outboxWorker.processAllPending(20);
   }
@@ -703,6 +715,8 @@ export class SealPackStore {
         throw err;
       }
 
+      this.scheduleOrderSettlement(payment, initialStagedAnchor.contentSha256);
+
       if (this.repo.claimNextOutboxJob) {
         this.kickOutboxAnchor(
           batchPulls.map((p) => p.pullId),
@@ -810,6 +824,8 @@ export class SealPackStore {
               toAddress: cleanWallet,
               amountUsdc: reserved.totalPayoutUsdc,
               nonce: reserved.nonce,
+              payoutId: reserved.payoutId,
+              walrusRevealSha256: reserved.payoutId,
             });
           } catch (signErr) {
             // Definitive pre-broadcast failure before anything hit RPC mempool
@@ -1394,6 +1410,7 @@ export class SealPackStore {
         activePool,
       });
       state.usedTxHashes[txKey] = `battle:${battleId}:s0`;
+      this.scheduleOrderSettlement(payment, `battle:${battleId}`);
       if (res.settled) {
         this.syncBattleSettlementInMemory(machine.id, res);
       }
@@ -1475,6 +1492,7 @@ export class SealPackStore {
         activePool,
       });
       state.usedTxHashes[txKey] = `battle:${params.battleId}`;
+      this.scheduleOrderSettlement(payment, `battle:${params.battleId}:join`);
       if (res.settled) {
         this.syncBattleSettlementInMemory(existing.machineId, res);
       }
@@ -1611,6 +1629,7 @@ export class SealPackStore {
         payment,
       });
       state.usedTxHashes[txKey] = `gift:${giftId}`;
+      this.scheduleOrderSettlement(payment, `gift:${giftId}`);
       const detail = await this.repo.getGiftDetail(giftId);
       if (!detail) throw new Error(`Created gift ${giftId} could not be loaded.`);
       return detail;
@@ -2212,6 +2231,8 @@ export class SealPackStore {
         }
         throw err;
       }
+
+      this.scheduleOrderSettlement(payment, vault.walrusReveal?.contentSha256 || contribId);
 
       if (repoRes && "vault" in repoRes) {
         state.activeVault = repoRes.vault;
