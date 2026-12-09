@@ -106,7 +106,7 @@ function seeded(n: number): number {
 }
 
 /** Glitter that shoots out of the torn pouch mouth when the flap is flung away. */
-const MOUTH_SPARKS = Array.from({ length: 44 }, (_, i) => {
+const MOUTH_SPARKS = Array.from({ length: 30 }, (_, i) => {
   const angle = Math.PI * (1.08 + 0.84 * seeded(i + 1));
   const dist = 110 + seeded(i + 31) * 230;
   return {
@@ -119,7 +119,7 @@ const MOUTH_SPARKS = Array.from({ length: 44 }, (_, i) => {
 });
 
 /** Omni-directional glitter for the hero reveal flash. */
-const HERO_BURST_SPARKS = Array.from({ length: 46 }, (_, i) => {
+const HERO_BURST_SPARKS = Array.from({ length: 32 }, (_, i) => {
   const angle = seeded(i + 201) * Math.PI * 2;
   const dist = 90 + seeded(i + 241) * 220;
   return {
@@ -136,6 +136,74 @@ const HERO_BURST_SPARKS = Array.from({ length: 46 }, (_, i) => {
 const MOUTH_OFFSET_PX = -116;
 /** Height (px) cards hover at above the pouch once they have risen out of it. */
 const RISE_Y_PX = -132;
+
+/**
+ * Card choreography is driven imperatively with the Web Animations API (like the Cosmo Zoo reference):
+ * every move starts from the card's *current* computed pose, so interrupting / chaining moves never snaps,
+ * and transform + opacity run on the compositor instead of re-rendering React per frame.
+ */
+interface Pose {
+  x: number;
+  y: number;
+  z: number;
+  r: number;
+  s: number;
+  o: number;
+}
+type PoseEl = HTMLDivElement & { __pose?: Pose; __anim?: Animation | null };
+
+const START_POSE: Pose = { x: 0, y: 0, z: 0, r: 0, s: 0.9, o: 0 };
+const HERO_POSE: Pose = { x: 0, y: -6, z: 90, r: 0, s: 1.12, o: 1 };
+const EASE_RISE = "cubic-bezier(0.3, 0.7, 0.2, 1)";
+const EASE_SETTLE = "cubic-bezier(0.2, 0.9, 0.3, 1.15)";
+const EASE_HERO = "cubic-bezier(0.3, 0.8, 0.2, 1)";
+const EASE_SOFT = "cubic-bezier(0.2, 0.8, 0.2, 1)";
+
+const poseCss = (p: Pose) => `translate3d(${p.x}px, ${p.y}px, ${p.z}px) rotate(${p.r}deg) scale(${p.s})`;
+
+function setPose(el: PoseEl, pose: Pose) {
+  el.__anim?.cancel();
+  el.__anim = null;
+  el.__pose = pose;
+  el.style.transform = poseCss(pose);
+  el.style.opacity = String(pose.o);
+}
+
+function moveTo(el: PoseEl, to: Partial<Pose>, ms: number, easing: string, delay = 0): Promise<void> {
+  const prev = el.__pose ?? START_POSE;
+  const next: Pose = { ...prev, ...to };
+  if (typeof el.animate !== "function") {
+    setPose(el, next);
+    return Promise.resolve();
+  }
+  let from = poseCss(prev);
+  let fromOpacity = prev.o;
+  if (el.__anim && el.__anim.playState === "running") {
+    const cs = getComputedStyle(el);
+    from = cs.transform === "none" ? from : cs.transform;
+    fromOpacity = Number.parseFloat(cs.opacity);
+    el.__anim.cancel();
+  }
+  el.__pose = next;
+  const anim = el.animate(
+    [
+      { transform: from, opacity: fromOpacity },
+      { transform: poseCss(next), opacity: next.o },
+    ],
+    { duration: Math.max(0, ms), delay: Math.max(0, delay), easing, fill: "both" },
+  );
+  el.__anim = anim;
+  return anim.finished.then(
+    () => {
+      if (el.__anim !== anim) return;
+      el.style.transform = poseCss(next);
+      el.style.opacity = String(next.o);
+      anim.cancel();
+      el.__anim = null;
+    },
+    () => undefined,
+  );
+}
 
 export function ComboPackReveal({
   machine,
@@ -154,7 +222,6 @@ export function ComboPackReveal({
 
   const [stage, setStage] = useState<VideoRevealStage>(() => (startAtSummary ? "summary" : "peel"));
   const [flippedCount, setFlippedCount] = useState<number>(() => (startAtSummary ? count : 0));
-  const [liftIdx, setLiftIdx] = useState(-1);
   const [hoverIdx, setHoverIdx] = useState(-1);
   const [selectedIndex, setSelectedIndex] = useState<number>(heroIndex);
   const [busyAction, setBusyAction] = useState<"one" | "batch" | null>(null);
@@ -173,6 +240,9 @@ export function ComboPackReveal({
 
   const tiltRefs = useRef<Array<HTMLDivElement | null>>([]);
   const holoRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const cardEls = useRef<Array<PoseEl | null>>([]);
+  const abortRef = useRef<(() => void) | null>(null);
+  const summaryEnteredRef = useRef(false);
 
   // Run the choreography automatically
   useEffect(() => {
@@ -184,17 +254,25 @@ export function ComboPackReveal({
 
     let cancelled = false;
     const timers: number[] = [];
+    abortRef.current = () => {
+      cancelled = true;
+      for (const id of timers) window.clearTimeout(id);
+    };
     const wait = (ms: number) =>
       new Promise<void>((resolve) => {
         const id = window.setTimeout(resolve, ms);
         timers.push(id);
       });
+    const each = (fn: (el: PoseEl, i: number) => void) =>
+      cardEls.current.forEach((el, i) => {
+        if (el && i < count) fn(el, i);
+      });
 
     const runSequence = async () => {
-      // Stage 1 — wobble (±3deg, swelling to 1.04x) then the flap lifts ~9deg
+      // Stage 1 — wobble (±3deg, swelling to 1.04x) then the flap lifts ~9deg; cards wait hidden under the pouch
       setStage("peel");
       setFlippedCount(0);
-      setLiftIdx(-1);
+      each((el) => setPose(el, START_POSE));
       soundEngine.playPackTear();
       await wait(T(1000));
       if (cancelled) return;
@@ -203,14 +281,16 @@ export function ComboPackReveal({
       // the pouch drops away underneath them
       setStage("rise");
       soundEngine.playPackBurst();
-      for (let i = 0; i < count; i++) {
+      each((el, i) => {
+        void moveTo(el, { x: 0, y: RISE_Y_PX, z: 0, r: 0, s: 0.82, o: 1 }, T(560), EASE_RISE, T(300) + i * T(90));
         timers.push(window.setTimeout(() => soundEngine.playReelTick(0.45 + i * 0.12), T(300) + i * T(90)));
-      }
+      });
       await wait(T(1250));
       if (cancelled) return;
 
       // Stage 3 — settle into the fan with an overshoot ease
       setStage("fan");
+      each((el, i) => void moveTo(el, fanPose(i), T(850), EASE_SETTLE, i * T(70)));
       await wait(T(850) + Math.max(0, count - 1) * T(70) + T(320));
       if (cancelled) return;
 
@@ -218,20 +298,33 @@ export function ComboPackReveal({
       if (count > 1) {
         setStage("flip-seq");
         for (let i = 0; i < count - 1; i++) {
-          setLiftIdx(i);
-          setFlippedCount(i + 1);
-          soundEngine.playCardChime(i);
+          const el = cardEls.current[i];
+          if (el) void moveTo(el, liftPose(i), T(240), EASE_SOFT);
+          timers.push(
+            window.setTimeout(() => {
+              setFlippedCount(i + 1);
+              soundEngine.playCardChime(i);
+            }, T(120)),
+          );
+          timers.push(
+            window.setTimeout(() => {
+              if (el) void moveTo(el, fanPose(i), T(320), EASE_SOFT);
+            }, T(330)),
+          );
           await wait(T(480));
           if (cancelled) return;
         }
-        setLiftIdx(-1);
         await wait(T(260));
         if (cancelled) return;
       }
 
-      // Stage 5 — hero card (still face-down) zooms to the centre + electric rim charge
+      // Stage 5 — hero card (still face-down) zooms to the centre + electric rim charge, the rest dim back
       setStage("hero-charge");
       soundEngine.playHeroCharge();
+      each((el, i) => {
+        if (i === heroIndex) void moveTo(el, HERO_POSE, T(900), EASE_HERO);
+        else void moveTo(el, dimPose(i), T(700), EASE_HERO);
+      });
       await wait(T(960));
       if (cancelled) return;
 
@@ -254,6 +347,7 @@ export function ComboPackReveal({
 
     return () => {
       cancelled = true;
+      abortRef.current = null;
       for (const id of timers) window.clearTimeout(id);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -261,11 +355,25 @@ export function ComboPackReveal({
 
   const handleSkip = () => {
     soundEngine.playClick();
+    abortRef.current?.();
     setFlippedCount(count);
-    setLiftIdx(-1);
     setStage("summary");
     onHeroDoneRef.current();
   };
+
+  // Summary: hover lifts, click selects. Every change is one smooth move from wherever each card currently is.
+  useEffect(() => {
+    if (stage !== "summary") {
+      summaryEnteredRef.current = false;
+      return;
+    }
+    const ms = summaryEnteredRef.current ? 300 : T(700);
+    summaryEnteredRef.current = true;
+    cardEls.current.forEach((el, i) => {
+      if (el && i < count) void moveTo(el, summaryPose(i), ms, EASE_SOFT);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage, hoverIdx, selectedIndex, count, turboMode]);
 
   // Holographic tilt that follows the pointer — only for rare+ cards (hero after the reveal, selected card afterwards)
   const tiltCandidate =
@@ -369,25 +477,31 @@ export function ComboPackReveal({
     return { x, y, rot, scale, z };
   };
 
-  /** CSS variables feeding the rise / settle / lift keyframes. */
-  const getFanVars = (idx: number): CSSProperties => {
-    const { x, y, rot, scale } = getFanTransform(idx, false);
-    const vars: Record<string, string> = {
-      "--fx": `${x.toFixed(1)}px`,
-      "--fy": `${y.toFixed(1)}px`,
-      "--frot": `${rot.toFixed(1)}deg`,
-      "--fs": scale.toFixed(3),
-      "--rise-y": `${RISE_Y_PX}px`,
-      "--rise-delay": `${T(300) + idx * T(90)}ms`,
-      "--rise-dur": `${T(560)}ms`,
-      "--settle-delay": `${idx * T(70)}ms`,
-      "--settle-dur": `${T(850)}ms`,
-    };
-    return vars as CSSProperties;
+  const fanPose = (idx: number): Pose => {
+    const f = getFanTransform(idx, false);
+    return { x: f.x, y: f.y, z: 0, r: f.rot, s: f.scale, o: 1 };
+  };
+  const liftPose = (idx: number): Pose => {
+    const p = fanPose(idx);
+    return { ...p, y: p.y - 26, s: p.s * 1.08 };
+  };
+  const dimPose = (idx: number): Pose => {
+    const f = getFanTransform(idx, false);
+    return { x: f.x * 1.05, y: f.y + 14, z: -80, r: f.rot, s: f.scale * 0.88, o: 0.28 };
+  };
+  /** Resting / hover / selected pose once the opening is finished. */
+  const summaryPose = (idx: number): Pose => {
+    const { x, y, rot, scale } = getFanTransform(idx, true);
+    const multi = count > 1;
+    const isSelected = idx === selectedIndex;
+    const isHover = multi && hoverIdx >= 0 && idx === hoverIdx && !isSelected;
+    const shift = multi && hoverIdx >= 0 && !isHover && !isSelected ? (idx < hoverIdx ? -1 : 1) * 16 : 0;
+    if (isSelected && multi) return { x, y: y - 16, z: 40, r: 0, s: scale + 0.09, o: 1 };
+    if (isHover) return { x, y: y - 18, z: 24, r: rot * 0.5, s: scale + 0.05, o: 1 };
+    return { x: x + shift, y, z: 0, r: rot, s: scale, o: 1 };
   };
 
   const showPouch = stage === "peel" || stage === "rise";
-  const showFan = stage !== "peel";
   const isHeroStage = stage === "hero-charge" || stage === "hero-reveal";
   const hoverActive = stage === "summary" && hoverIdx >= 0 && count > 1;
 
@@ -415,40 +529,28 @@ export function ComboPackReveal({
         <div
           data-testid="combo-card-fan"
           className={cn(
-            "combo-fan-stage relative w-full flex items-center justify-center",
-            isHeroStage ? "h-[365px]" : "h-[330px]",
+            "combo-fan-stage relative w-full flex items-center justify-center h-[365px]",
           )}
         >
-          {showFan &&
-            pulls.map((pull, idx) => {
+          {pulls.map((pull, idx) => {
               const isHero = idx === heroIndex;
               const isFlipped = idx < flippedCount;
               const isSelected = idx === selectedIndex && stage === "summary";
               const isHeroSpotlight = isHero && isHeroStage;
-              const dimmedForHero = !isHero && isHeroStage;
-              const isRising = stage === "rise";
-              const isSettling = stage === "fan";
-              const isLifting = stage === "flip-seq" && liftIdx === idx;
               const isHover = hoverActive && idx === hoverIdx && !isSelected;
               const isTilt = idx === tiltIdx;
-
-              const { x, y, rot, scale, z } = getFanTransform(idx, stage === "summary");
-              const shift = hoverActive && !isHover && !isSelected ? (idx < hoverIdx ? -1 : 1) * 16 : 0;
-
-              const transform = isHeroSpotlight
-                ? "translate3d(0px, -6px, 90px) rotate(0deg) scale(1.12)"
-                : dimmedForHero
-                  ? `translate3d(${(x * 1.05).toFixed(1)}px, ${(y + 14).toFixed(1)}px, -80px) rotate(${rot.toFixed(1)}deg) scale(${(scale * 0.88).toFixed(3)})`
-                  : isSelected && count > 1
-                    ? `translate3d(${x.toFixed(1)}px, ${(y - 16).toFixed(1)}px, 40px) rotate(0deg) scale(${(scale + 0.09).toFixed(3)})`
-                    : isHover
-                      ? `translate3d(${x.toFixed(1)}px, ${(y - 18).toFixed(1)}px, 24px) rotate(${(rot * 0.5).toFixed(1)}deg) scale(${(scale + 0.05).toFixed(3)})`
-                      : `translate3d(${(x + shift).toFixed(1)}px, ${y.toFixed(1)}px, 0px) rotate(${rot.toFixed(1)}deg) scale(${scale.toFixed(3)})`;
+              const { z } = getFanTransform(idx, stage === "summary");
 
               return (
                 <div
                   key={pull.pullId}
                   data-testid={`combo-card-${idx}`}
+                  ref={(el) => {
+                    const node = el as PoseEl | null;
+                    cardEls.current[idx] = node;
+                    // First mount: park the card hidden under the pouch (or at its resting pose when resuming at summary)
+                    if (node && !node.__pose) setPose(node, startAtSummary ? summaryPose(idx) : START_POSE);
+                  }}
                   onClick={() => {
                     if (stage === "summary") {
                       soundEngine.playClick();
@@ -460,20 +562,13 @@ export function ComboPackReveal({
                   }}
                   onPointerLeave={() => setHoverIdx((h) => (h === idx ? -1 : h))}
                   className={cn(
-                    "absolute transition-[transform,opacity,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                    "absolute will-change-transform",
                     count === 1 ? "w-[200px]" : "w-[172px]",
                     stage === "summary" && "cursor-pointer",
-                    isRising && "combo-card-rise",
-                    isSettling && "combo-card-settle",
-                    isLifting && "combo-card-lift",
                   )}
                   style={{
-                    transform,
                     perspective: 1100,
                     zIndex: isHeroSpotlight ? 90 : isSelected ? 70 : isHover ? 60 : z,
-                    opacity: dimmedForHero ? 0.28 : 1,
-                    filter: dimmedForHero ? "blur(1.8px) brightness(0.65)" : undefined,
-                    ...(isRising || isSettling || isLifting ? getFanVars(idx) : null),
                   }}
                 >
                   {/* Dramatic Hero Explosion Flash (muted for common / uncommon) */}
@@ -524,8 +619,8 @@ export function ComboPackReveal({
                           <CardSlab
                             card={pull.card}
                             slotIndex={pull.slotIndex}
-                            compact={count > 1 && !isHeroSpotlight}
-                            interactive={isHeroSpotlight || (stage === "summary" && (count === 1 || isSelected))}
+                            compact={count > 1}
+                            interactive={false}
                           />
                           {/* Holographic foil — rare+ only, tinted to match the card's rarity */}
                           {RARITY_TIER[pull.card.rarity] >= 2 && (
@@ -642,7 +737,7 @@ export function ComboPackReveal({
         {stage === "summary" && selectedPull && (
           <div
             data-testid="reel-revealed-spotlight"
-            className="stat-reveal relative z-30 mt-3 w-full rounded-2xl border border-white/10 bg-[#0C1116]/92 p-4 backdrop-blur-md"
+            className="stat-reveal relative z-30 mt-3 w-full rounded-2xl border border-white/10 bg-[#0C1116]/95 p-4"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">

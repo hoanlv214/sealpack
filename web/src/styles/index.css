@@ -276,19 +276,12 @@
 @keyframes heroChargePulse {
   0%,
   100% {
-    box-shadow:
-      0 0 26px 3px color-mix(in srgb, var(--hero-glow, #c7f284) 65%, transparent),
-      0 0 68px 10px rgba(255, 255, 255, 0.22);
     transform: scale(1.06);
   }
   50% {
-    box-shadow:
-      0 0 42px 8px color-mix(in srgb, var(--hero-glow, #c7f284) 92%, #ffffff),
-      0 0 96px 18px rgba(255, 255, 255, 0.38);
     transform: scale(1.095) rotate(-0.8deg);
   }
 }
-
 @keyframes heroSparkFloat {
   0% {
     transform: translateY(18px) scale(0.5);
@@ -410,72 +403,40 @@
   }
 }
 
-@property --slab-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
-
-@keyframes slabTrail {
+@keyframes slabSpin {
   to {
-    --slab-angle: 360deg;
+    transform: translate(-50%, -50%) rotate(360deg);
   }
 }
 
 @keyframes slabSheenDrift {
   from {
-    background-position: 0% 0;
+    transform: translateX(-14%);
   }
   to {
-    background-position: 100% 0;
+    transform: translateX(14%);
   }
 }
 
-@keyframes heroChargeSoft {
+@keyframes heroChargeGlow {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes heroChargeSoftScale {
   0%,
   100% {
     transform: scale(1.04);
-    box-shadow: 0 0 22px 2px rgba(255, 255, 255, 0.1);
   }
   50% {
     transform: scale(1.065);
-    box-shadow: 0 0 30px 4px rgba(255, 255, 255, 0.18);
   }
 }
-
-@keyframes comboCardRise {
-  0% {
-    opacity: 0;
-    transform: translate3d(0, 0, 0) rotate(0deg) scale(0.9);
-  }
-  100% {
-    opacity: 1;
-    transform: translate3d(0, var(--rise-y, -132px), 0) rotate(0deg) scale(0.82);
-  }
-}
-
-@keyframes comboCardSettle {
-  0% {
-    opacity: 1;
-    transform: translate3d(0, var(--rise-y, -132px), 0) rotate(0deg) scale(0.82);
-  }
-  100% {
-    opacity: 1;
-    transform: translate3d(var(--fx, 0px), var(--fy, 0px), 0) rotate(var(--frot, 0deg)) scale(var(--fs, 1));
-  }
-}
-
-@keyframes comboCardLift {
-  0%,
-  100% {
-    transform: translate3d(var(--fx, 0px), var(--fy, 0px), 0) rotate(var(--frot, 0deg)) scale(var(--fs, 1));
-  }
-  30%,
-  68% {
-    transform: translate3d(var(--fx, 0px), calc(var(--fy, 0px) - 26px), 0) rotate(var(--frot, 0deg)) scale(calc(var(--fs, 1) * 1.08));
-  }
-}
-
 @keyframes comboShine {
   0% {
     transform: translateX(-120%);
@@ -1804,12 +1765,13 @@
 
   .slab-foil-sheen {
     position: absolute;
-    inset: 0;
+    top: 0;
+    bottom: 0;
+    left: -60%;
+    width: 220%;
     pointer-events: none;
-    mix-blend-mode: screen;
     opacity: 0.3;
-    background-size: 240% 100%;
-    background-position: 30% 0;
+    will-change: transform;
   }
 
   /* Foil: one hue per rarity, thin soft band (no rainbow) - rare = ice blue, epic = violet, mythic = champagne gold */
@@ -1854,7 +1816,8 @@
     animation: slabSheenDrift 4.8s ease-in-out infinite alternate;
   }
 
-  /* Edge light that travels around epic / mythic slabs (visible while revealing or hovering) */
+  /* Edge light that travels around epic / mythic slabs (visible while revealing or hovering).
+     A static conic gradient is rotated with transform, so it runs on the compositor. */
   .slab-trail {
     display: none;
     position: absolute;
@@ -1862,14 +1825,8 @@
     z-index: 26;
     border-radius: inherit;
     padding: 2px;
+    overflow: hidden;
     pointer-events: none;
-    background: conic-gradient(
-      from var(--slab-angle),
-      transparent 0 58%,
-      color-mix(in srgb, var(--trail-color, #ffffff) 92%, transparent) 84%,
-      #ffffff 95%,
-      transparent 100%
-    );
     -webkit-mask:
       linear-gradient(#fff 0 0) content-box,
       linear-gradient(#fff 0 0);
@@ -1878,18 +1835,42 @@
       linear-gradient(#fff 0 0) content-box,
       linear-gradient(#fff 0 0);
     mask-composite: exclude;
-    animation: slabTrail 3.2s linear infinite;
   }
 
-  .collector-slab.rarity-mythic .slab-trail {
+  .slab-trail::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 210%;
+    aspect-ratio: 1;
+    background: conic-gradient(
+      from 0deg,
+      transparent 0 58%,
+      color-mix(in srgb, var(--trail-color, #ffffff) 92%, transparent) 84%,
+      #ffffff 95%,
+      transparent 100%
+    );
+    transform: translate(-50%, -50%) rotate(0deg);
+    animation: slabSpin 3.2s linear infinite;
+    will-change: transform;
+  }
+
+  .collector-slab.rarity-mythic .slab-trail::before {
     animation-duration: 2.8s;
     background: conic-gradient(
-      from var(--slab-angle),
+      from 0deg,
       transparent 0 62%,
       rgba(251, 191, 36, 0.85) 86%,
       #fff7d6 95%,
       transparent 100%
     );
+  }
+
+  /* Face that is turned away never needs to animate */
+  .flip-card-inner:not(.is-flipped) .slab-trail,
+  .flip-card-inner:not(.is-flipped) .slab-foil-sheen {
+    display: none !important;
   }
 
   .combo-fan-stage .collector-slab .slab-trail,
@@ -2105,22 +2086,6 @@
     }
   }
 
-  .combo-card-rise {
-    animation: comboCardRise var(--rise-dur, 560ms) cubic-bezier(0.3, 0.7, 0.2, 1) var(--rise-delay, 300ms) both;
-    transition: none !important;
-    will-change: transform, opacity;
-  }
-
-  .combo-card-settle {
-    animation: comboCardSettle var(--settle-dur, 850ms) cubic-bezier(0.2, 0.9, 0.3, 1.15) var(--settle-delay, 0ms) both;
-    transition: none !important;
-    will-change: transform, opacity;
-  }
-
-  .combo-card-lift {
-    animation: comboCardLift 0.8s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-  }
-
   .combo-pouch-collapse {
     animation: comboPouchCollapse var(--collapse-dur, 1000ms) cubic-bezier(0.5, 0, 0.8, 0.4) var(--collapse-delay, 520ms) both;
   }
@@ -2148,7 +2113,6 @@
     inset: 0;
     z-index: 28;
     border-radius: 15px;
-    mix-blend-mode: screen;
     pointer-events: none;
     opacity: 0;
     transition: opacity 0.4s ease;
@@ -2197,7 +2161,18 @@
   }
   /* Common / uncommon hero: calm, non-coloured charge */
   .hero-charge-soft {
-    animation: heroChargeSoft 0.8s ease-in-out infinite;
+    position: relative;
+    animation: heroChargeSoftScale 0.8s ease-in-out infinite;
+  }
+
+  .hero-charge-soft::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 16px;
+    pointer-events: none;
+    box-shadow: 0 0 30px 4px rgba(255, 255, 255, 0.18);
+    animation: heroChargeGlow 0.8s ease-in-out infinite;
   }
 
   .hero-flash-burst.is-soft {
@@ -2315,9 +2290,21 @@
   }
 
   .hero-charge-rim {
+    position: relative;
     animation: heroChargePulse 0.48s ease-in-out infinite;
   }
 
+  .hero-charge-rim::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 16px;
+    pointer-events: none;
+    box-shadow:
+      0 0 42px 8px color-mix(in srgb, var(--hero-glow, #c7f284) 92%, #ffffff),
+      0 0 96px 18px rgba(255, 255, 255, 0.38);
+    animation: heroChargeGlow 0.48s ease-in-out infinite;
+  }
   .hero-spark {
     position: absolute;
     width: 5px;
@@ -2359,12 +2346,11 @@
     .combo-spark,
     .combo-mouth-beam,
     .combo-impact-shake,
-    .combo-card-rise,
-    .combo-card-settle,
-    .combo-card-lift,
     .combo-shine.is-on,
+    .hero-charge-rim::after,
+    .hero-charge-soft::after,
     .combo-ring,
-    .slab-trail,
+    .slab-trail::before,
     .slab-foil-sheen,
     .hero-charge-soft {
       animation: none !important;
