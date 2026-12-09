@@ -1812,40 +1812,40 @@
     background-position: 30% 0;
   }
 
-  /* Foil is tinted by the card's own rarity: rare = cool blue, epic = violet/magenta, mythic = gold prism */
+  /* Foil: one hue per rarity, thin soft band (no rainbow) - rare = ice blue, epic = violet, mythic = champagne gold */
   .collector-slab.rarity-rare .slab-foil-sheen {
-    opacity: 0.34;
+    opacity: 0.28;
     background-image: linear-gradient(
       118deg,
-      transparent 22%,
-      rgba(56, 189, 248, 0.38) 44%,
-      rgba(186, 230, 253, 0.44) 52%,
-      transparent 74%
+      transparent 38%,
+      rgba(125, 211, 252, 0.34) 47%,
+      rgba(224, 242, 254, 0.42) 50%,
+      rgba(125, 211, 252, 0.34) 53%,
+      transparent 62%
     );
   }
 
   .collector-slab.rarity-epic .slab-foil-sheen {
-    opacity: 0.4;
+    opacity: 0.32;
     background-image: linear-gradient(
       118deg,
-      transparent 14%,
-      rgba(168, 85, 247, 0.42) 34%,
-      rgba(236, 72, 153, 0.36) 48%,
-      rgba(56, 189, 248, 0.3) 62%,
-      transparent 82%
+      transparent 36%,
+      rgba(167, 139, 250, 0.34) 46%,
+      rgba(237, 233, 254, 0.42) 50%,
+      rgba(167, 139, 250, 0.34) 54%,
+      transparent 64%
     );
   }
 
   .collector-slab.rarity-mythic .slab-foil-sheen {
-    opacity: 0.52;
+    opacity: 0.36;
     background-image: linear-gradient(
       118deg,
-      transparent 10%,
-      rgba(255, 214, 102, 0.46) 26%,
-      rgba(255, 120, 200, 0.32) 40%,
-      rgba(120, 255, 235, 0.34) 54%,
-      rgba(140, 160, 255, 0.34) 68%,
-      transparent 88%
+      transparent 34%,
+      rgba(251, 191, 36, 0.32) 45%,
+      rgba(255, 247, 214, 0.46) 50%,
+      rgba(251, 191, 36, 0.32) 55%,
+      transparent 66%
     );
   }
 
@@ -1882,14 +1882,12 @@
   }
 
   .collector-slab.rarity-mythic .slab-trail {
-    animation-duration: 2.5s;
+    animation-duration: 2.8s;
     background: conic-gradient(
       from var(--slab-angle),
-      transparent 0 48%,
-      #ffd36a 68%,
-      #ff5ad9 76%,
-      #5affea 84%,
-      #ffffff 94%,
+      transparent 0 62%,
+      rgba(251, 191, 36, 0.85) 86%,
+      #fff7d6 95%,
       transparent 100%
     );
   }
@@ -2150,7 +2148,7 @@
     inset: 0;
     z-index: 28;
     border-radius: 15px;
-    mix-blend-mode: color-dodge;
+    mix-blend-mode: screen;
     pointer-events: none;
     opacity: 0;
     transition: opacity 0.4s ease;
@@ -2162,49 +2160,41 @@
   .combo-holo.holo-rare {
     background-image: linear-gradient(
       115deg,
-      transparent 22%,
-      rgba(56, 189, 248, 0.9) 42%,
-      rgba(224, 242, 254, 0.95) 52%,
-      transparent 72%
+      transparent 38%,
+      rgba(125, 211, 252, 0.55) 47%,
+      rgba(224, 242, 254, 0.7) 50%,
+      rgba(125, 211, 252, 0.55) 53%,
+      transparent 62%
     );
   }
 
   .combo-holo.holo-epic {
     background-image: linear-gradient(
       115deg,
-      transparent 15%,
-      #a855f7 32%,
-      #ec4899 46%,
-      #38bdf8 60%,
-      transparent 80%
+      transparent 36%,
+      rgba(167, 139, 250, 0.55) 46%,
+      rgba(237, 233, 254, 0.7) 50%,
+      rgba(167, 139, 250, 0.55) 54%,
+      transparent 64%
     );
   }
 
   .combo-holo.holo-mythic {
     background-image: linear-gradient(
       115deg,
-      transparent 12%,
-      #ffd36a 26%,
-      #ff5ad9 38%,
-      #5affea 50%,
-      #7a8bff 62%,
-      #fff27a 74%,
-      transparent 88%
+      transparent 34%,
+      rgba(251, 191, 36, 0.5) 45%,
+      rgba(255, 247, 214, 0.75) 50%,
+      rgba(251, 191, 36, 0.5) 55%,
+      transparent 66%
     );
   }
 
-  .combo-holo.holo-rare.is-active {
-    opacity: 0.3;
-  }
-
-  .combo-holo.holo-epic.is-active {
-    opacity: 0.4;
-  }
-
+  .combo-holo.holo-rare.is-active,
+  .combo-holo.holo-epic.is-active,
   .combo-holo.holo-mythic.is-active {
-    opacity: 0.52;
+    opacity: 0.32;
   }
-
   /* Common / uncommon hero: calm, non-coloured charge */
   .hero-charge-soft {
     animation: heroChargeSoft 0.8s ease-in-out infinite;
