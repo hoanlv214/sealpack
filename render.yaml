@@ -4,7 +4,7 @@ services:
     runtime: node
     plan: free
     region: oregon
-    buildCommand: npm install -g bun && bun install --frozen-lockfile && bun --filter @sealpack/server build
+    buildCommand: (command -v bun >/dev/null 2>&1 || npm install -g bun) && bun install --frozen-lockfile && bun --filter @sealpack/server build
     startCommand: node server/dist/index.js
     healthCheckPath: /api/config
     envVars:
@@ -12,8 +12,6 @@ services:
         value: production
       - key: HOST
         value: 0.0.0.0
-      - key: PORT
-        value: "4100"
       - key: TRUST_PROXY
         value: "1"
       - key: SEALPACK_DEFAULT_NETWORK

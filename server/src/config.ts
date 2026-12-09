@@ -462,7 +462,7 @@ export const CONFIG = {
   arcExplorerUrl: activeNet.arc.explorerUrl,
   arcTreasuryPrivateKey: activeNet.arc.treasuryPrivateKey,
   arcSlabContractAddress: activeNet.arc.slabContractAddress,
-  publicApiBaseUrl: String(process.env.PUBLIC_API_BASE_URL || "http://127.0.0.1:4100").trim().replace(/\/$/, ""),
+  publicApiBaseUrl: String(process.env.PUBLIC_API_BASE_URL || process.env.RENDER_EXTERNAL_URL || "http://127.0.0.1:4100").trim().replace(/\/$/, ""),
   arcFaucetUrl: activeNet.arc.faucetUrl || "https://faucet.circle.com",
   morseNetwork: activeNet.morse.network,
   morseSuiRpcUrl: activeNet.morse.suiRpcUrl,

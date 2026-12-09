@@ -7,3 +7,4 @@ dist/
 data/*.json
 *.tsbuildinfo
 .neon
+.vercel
