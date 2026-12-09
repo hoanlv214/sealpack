@@ -10,12 +10,8 @@ import {
   useSwitchChain,
   useWriteContract,
 } from "wagmi";
-import {
-  ARC_CHAIN_ID,
-  ARC_USDC_ADDRESS,
-  ERC20_USDC_ABI,
-  openAppKitModal,
-} from "../config/reownAppKit";
+import { ERC20_USDC_ABI, openAppKitModal } from "../config/reownAppKit";
+import { useNetwork } from "../context/NetworkContext";
 import {
   api,
   clearStoredAuthSession,
@@ -24,6 +20,11 @@ import {
 } from "../services/api";
 
 export function useSealPackWallet() {
+  const { activeNetwork, networkConfig } = useNetwork();
+  const targetChainId = networkConfig.arc.chainId;
+  const targetChainName = networkConfig.arc.chainName;
+  const targetUsdcAddress = networkConfig.arc.usdcAddress;
+
   const { address: wagmiAddress, isConnected } = useAccount();
   const chainId = useChainId();
   const { switchChainAsync } = useSwitchChain();
@@ -36,14 +37,14 @@ export function useSealPackWallet() {
   const authPromiseRef = useRef<Promise<string> | null>(null);
 
   const address = wagmiAddress ?? "";
-  const isWrongNetwork = Boolean(isConnected && chainId !== ARC_CHAIN_ID);
+  const isWrongNetwork = Boolean(isConnected && chainId !== targetChainId);
 
   const { data: rawBalance, refetch: refetchBalance } = useReadContract({
-    address: ARC_USDC_ADDRESS,
+    address: targetUsdcAddress,
     abi: ERC20_USDC_ABI,
     functionName: "balanceOf",
     args: wagmiAddress ? [wagmiAddress] : undefined,
-    chainId: ARC_CHAIN_ID,
+    chainId: targetChainId,
     query: {
       enabled: Boolean(wagmiAddress),
     },
@@ -57,10 +58,10 @@ export function useSealPackWallet() {
   const prevConnectedRef = useRef<boolean>(isConnected);
   useEffect(() => {
     if (!prevConnectedRef.current && isConnected && wagmiAddress) {
-      toast.success("Wallet connected on Arc Testnet");
+      toast.success(`Wallet connected on ${targetChainName}`);
     }
     prevConnectedRef.current = isConnected;
-  }, [isConnected, wagmiAddress]);
+  }, [isConnected, wagmiAddress, targetChainName]);
 
   const openConnectModal = useCallback(async () => {
     await openAppKitModal("Connect");
@@ -71,17 +72,17 @@ export function useSealPackWallet() {
   }, []);
 
   const switchToArc = useCallback(async () => {
-    await switchChainAsync({ chainId: ARC_CHAIN_ID });
-    toast.success("Switched network to Arc Testnet");
-  }, [switchChainAsync]);
+    await switchChainAsync({ chainId: targetChainId });
+    toast.success(`Switched network to ${targetChainName}`);
+  }, [switchChainAsync, targetChainId, targetChainName]);
 
   useEffect(() => {
     const existing = getStoredAuthSession();
     if (!isConnected || !wagmiAddress) {
       if (existing) {
         clearStoredAuthSession();
-        setAuthSessionWallet(null);
       }
+      setAuthSessionWallet(null);
       return;
     }
     const lower = wagmiAddress.toLowerCase();
@@ -90,8 +91,10 @@ export function useSealPackWallet() {
       setAuthSessionWallet(null);
     } else if (existing && existing.wallet === lower) {
       setAuthSessionWallet(lower);
+    } else {
+      setAuthSessionWallet(null);
     }
-  }, [isConnected, wagmiAddress]);
+  }, [activeNetwork, isConnected, wagmiAddress]);
 
   const disconnectWallet = useCallback(() => {
     void api.logoutAuth().catch(() => undefined);
@@ -126,7 +129,7 @@ export function useSealPackWallet() {
         expiresAt: verified.expiresAt,
       });
       setAuthSessionWallet(verified.wallet);
-      toast.success("Wallet session verified (24h)");
+      toast.success(`Wallet session verified on ${targetChainName} (24h)`);
       return verified.token;
     })();
 
@@ -136,28 +139,38 @@ export function useSealPackWallet() {
     } finally {
       authPromiseRef.current = null;
     }
-  }, [isConnected, signMessageAsync, wagmiAddress]);
+  }, [isConnected, signMessageAsync, targetChainName, wagmiAddress]);
 
   const sendArcUsdc = useCallback(
     async (treasuryAddress: string, amountUsdc: number): Promise<string> => {
       if (!isConnected || !wagmiAddress) {
         await openAppKitModal("Connect");
-        throw new Error("Connect your wallet first to pay with Arc USDC.");
+        throw new Error(`Connect your wallet first to pay with ${targetChainName} USDC.`);
       }
-      if (chainId !== ARC_CHAIN_ID) {
-        await switchChainAsync({ chainId: ARC_CHAIN_ID });
+      if (chainId !== targetChainId) {
+        await switchChainAsync({ chainId: targetChainId });
       }
       const txHash = await writeContractAsync({
-        address: ARC_USDC_ADDRESS,
+        address: targetUsdcAddress,
         abi: ERC20_USDC_ABI,
         functionName: "transfer",
         args: [treasuryAddress as `0x${string}`, parseUnits(amountUsdc.toFixed(6), 6)],
-        chainId: ARC_CHAIN_ID,
+        chainId: targetChainId,
       });
       void refetchBalance();
       return txHash;
     },
-    [chainId, isConnected, refetchBalance, switchChainAsync, wagmiAddress, writeContractAsync],
+    [
+      chainId,
+      isConnected,
+      refetchBalance,
+      switchChainAsync,
+      targetChainId,
+      targetChainName,
+      targetUsdcAddress,
+      wagmiAddress,
+      writeContractAsync,
+    ],
   );
 
   return {

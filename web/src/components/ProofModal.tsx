@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, ExternalLink, ShieldCheck, Sparkles, X } from "lucide-react";
 import { toast } from "sonner";
+import { useNetwork } from "../context/NetworkContext";
 import { api, type PullRecord } from "../services/api";
 import { friendlyError } from "../utils/errors";
 
@@ -11,6 +12,7 @@ interface ProofModalProps {
 }
 
 export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
+  const { networkConfig } = useNetwork();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [data, setData] = useState<{
@@ -127,10 +129,10 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
               )}
             </div>
 
-            {/* Step 2: Arc Testnet USDC Payment */}
+            {/* Step 2: Arc USDC Payment */}
             <div style={{ padding: 12, borderRadius: 12, border: "1px solid var(--bdr)", background: "rgba(255,255,255,0.02)" }}>
               <div className="mono" style={{ fontSize: 11, color: "var(--t3)", marginBottom: 4 }}>
-                2 · ARC TESTNET USDC SETTLEMENT &amp; SLOT ENTROPY
+                2 · {networkConfig.arc.chainName.toUpperCase()} USDC SETTLEMENT &amp; SLOT ENTROPY
               </div>
               <div style={{ fontSize: 12.5 }}>
                 Amount: <strong className="mono">${data.pull.arcPayment.amountUsdc.toFixed(4)} USDC</strong> · Block #{data.pull.arcPayment.blockNumber}

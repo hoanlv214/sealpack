@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { Lock, Sparkles, Wallet, X } from "lucide-react";
+import { useNetwork } from "../context/NetworkContext";
 import type { MachineSummary } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { cn } from "../utils/cn";
@@ -28,6 +29,7 @@ export function PackConnectModal({
   onConfirmBuy,
   onClose,
 }: PackConnectModalProps) {
+  const { networkConfig } = useNetwork();
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -54,7 +56,7 @@ export function PackConnectModal({
         <div className="flex items-center justify-between gap-2 mb-4">
           <span className="mono inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0B1015] px-2.5 py-1 text-[10.5px] font-semibold text-emerald-300">
             <Lock size={11} />
-            <span>WALRUS PRE-SEALED · ARC TESTNET</span>
+            <span>WALRUS PRE-SEALED · {networkConfig.arc.chainName.toUpperCase()}</span>
           </span>
           <button
             type="button"
@@ -174,7 +176,7 @@ export function PackConnectModal({
               <Sparkles size={15} />
               <span>
                 {busy
-                  ? "Confirming on Arc Testnet..."
+                  ? `Confirming on ${networkConfig.arc.chainName}...`
                   : `Buy & Open ${quantity > 1 ? `${quantity}x Combo` : "Pack"} · $${totalPrice.toFixed(2)} USDC`}
               </span>
             </button>

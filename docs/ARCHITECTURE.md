@@ -118,3 +118,13 @@ Database triggers in `005_onchain_nft_schema.ts` and repo guards enforce invaria
   5. `evaluate_slab_decision` (Hold vs Buyback net economics + binder impact + `fundingSource` eligibility)
   6. `get_live_market_pulse`
 - The model has **zero mutation tools**: every state-changing action (ripping packs, buybacks, minting, withdrawing, battles, trades) requires explicit user confirmation and wallet auth in the web UI.
+
+---
+
+## 7. Parallel Dual-Network Isolation & Mainnet Roadmap
+
+SealPack eliminates hardcoded chain/explorer/Walrus constants from frontend code via runtime configuration served by `GET /api/config`:
+
+1. **Isolated Server Contexts (`NetworkRuntimeContext`):** `createApp()` maintains dedicated, non-overlapping `testnet` (`5042002`) and `mainnet` (`5042`) service graphs (`ArcUsdcService`, `MorseWalrusService`, `ArcSlabNftService`, `SealPackStore`, `WalletAuthService`), reading separate env vars (`ARC_TESTNET_*` / `TESTNET_DATABASE_URL` vs `ARC_MAINNET_*` / `MAINNET_DATABASE_URL`) so Mainnet never falls back to Testnet RPCs, keys, or databases.
+2. **Mainnet Security Audit Gate (`SEALPACK_MAINNET_ENABLED=false`):** While `SealPackSlab.sol` awaits external security review, Mainnet remains disabled at both the API middleware (`503 MAINNET_COMING_SOON`) and UI switcher (`Soon` badge + Coming Soon roadmap notice). Additionally, `demoSponsored: true` is unconditionally blocked on Mainnet (`403 MAINNET_SPONSORED_DISABLED`).
+3. **Walrus Mainnet Commitment Support:** Because Walrus Mainnet Seal servers are commercial, `MorseWalrusService` automatically supports both Mysten `MAINNET_SEAL_COMMITTEE` (when `MORSE_MAINNET_SEAL_API_KEY` is supplied) and trustless public SHA-256 commitment pre-seals (`addEntryFromBytes`) paired with configurable `uploadRelay` tips (`MORSE_MAINNET_UPLOAD_RELAY_URL`).

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { CheckCircle2, ChevronDown, Coins, Lock, Sparkles, X, Zap } from "lucide-react";
+import { useNetwork } from "../context/NetworkContext";
 import type { MachineSummary, TreasuryStatus, VaultState } from "../services/api";
 import { FoilPackArt } from "./FoilPackArt";
 import { OddsPanel } from "./OddsPanel";
@@ -102,6 +103,7 @@ export function PackControlSidebar({
   onOpenVaultTab,
   onAskScout,
 }: PackControlSidebarProps) {
+  const { networkConfig, isMainnet } = useNetwork();
   const [promoVisible, setPromoVisible] = useState(true);
   const [oddsOpen, setOddsOpen] = useState(false);
 
@@ -248,13 +250,13 @@ export function PackControlSidebar({
             className="btn btn-primary w-full py-3 text-[14px] font-bold"
           >
             {busy
-              ? "Confirming on Arc Testnet..."
+              ? `Confirming on ${networkConfig.arc.chainName}...`
               : walletAddress
                 ? `Rip ${quantity > 1 ? `${quantity}x Combo` : "Pack"} · $${totalPrice.toFixed(2)} USDC`
                 : "Connect wallet to open"}
           </button>
 
-          {Boolean(walletAddress && treasury?.sponsoredDemoAvailable) ? (
+          {Boolean(!isMainnet && walletAddress && treasury?.sponsoredDemoAvailable) ? (
             <button
               type="button"
               onClick={onRipSponsored}

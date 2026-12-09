@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { getAllCollectionCardSeeds, P0_COLLECTIONS, type RarityTier } from "../catalog/cards.js";
-import { CONFIG } from "../config.js";
+import { CONFIG, getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { computeCardIndividualScoreV1, computeCollectionScoreV1 } from "../services/progression.js";
 import { canonicalJson, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
 import { resolvePullFundingSource } from "../services/provenance.js";
@@ -48,6 +48,7 @@ export async function dualWriteRevealedPullsTx(
       receiptPayload: Record<string, unknown>;
     };
   },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<void> {
   if (params.pulls.length === 0) return;
   const touchedWallets = new Set<string>();
@@ -193,7 +194,7 @@ export async function dualWriteRevealedPullsTx(
         pull.walrusPullProof?.walrusUrl || null,
         pull.walrusPullProof?.mode || "local_staged",
         pull.walrusPullProof?.entryName || pull.pullId,
-        pull.walrusPullProof?.collection || CONFIG.morseCollections.packPulls,
+        pull.walrusPullProof?.collection || netCfg.morse.collections.packPulls,
         JSON.stringify(pull.walrusPullProof || { pullId: pull.pullId, contentSha256: receiptSha }),
         pull.createdAt,
       ],
@@ -211,7 +212,7 @@ export async function dualWriteRevealedPullsTx(
       createdAt: pull.createdAt,
     });
 
-    await enqueueSlabMintJobTx(client, pull.pullId);
+    await enqueueSlabMintJobTx(client, pull.pullId, netCfg);
   }
 
   if (params.isCombo && params.pulls.length > 1) {
@@ -559,6 +560,7 @@ export async function finalizePayoutConfirmedSql(
       pulls: PullRecord[];
     }) => StagedBuybackAnchorPayload;
   },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{ updatedPulls: PullRecord[]; stagedAnchor: StagedBuybackAnchorPayload }> {
   const payoutRes = await client.query<{
     payout_id: string;
@@ -736,7 +738,7 @@ export async function finalizePayoutConfirmedSql(
       createdAt: params.boughtBackAt,
     });
 
-    if (row.mint_status === "MINTED_ONCHAIN" && row.erc721_token_id && CONFIG.arcSlabContractAddress) {
+    if (row.mint_status === "MINTED_ONCHAIN" && row.erc721_token_id && netCfg.arc.slabContractAddress) {
       await client.query(
         `
         INSERT INTO sealpack_outbox_jobs (
@@ -1027,7 +1029,11 @@ export async function getBinderDataSql(pool: Pool, wallet: string): Promise<Bind
   return { wallet: walletLower, score, collections };
 }
 
-export async function getCardDetailSql(pool: Pool, cardInstanceId: string): Promise<CardInstanceDetailDTO | null> {
+export async function getCardDetailSql(
+  pool: Pool,
+  cardInstanceId: string,
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
+): Promise<CardInstanceDetailDTO | null> {
   const res = await pool.query<{
     card_instance_id: string;
     legacy_pull_id: string;
@@ -1167,21 +1173,21 @@ export async function getCardDetailSql(pool: Pool, cardInstanceId: string): Prom
     parallelLabel: row.parallel_label || deriveParallelLabel(row.rarity),
     releaseYear: row.release_year || 2026,
     nftStandard: row.nft_standard || "ERC-721",
-    blockchainName: "Arc Testnet",
-    chainId: CONFIG.arcChainId,
+    blockchainName: netCfg.arc.chainName,
+    chainId: netCfg.arc.chainId,
     tokenUri: row.token_uri || `${CONFIG.publicApiBaseUrl}/api/nft/metadata/${encodeURIComponent(row.card_instance_id)}`,
-    mintExplorerUrl: row.mint_tx_hash ? `${CONFIG.arcExplorerUrl}/tx/${row.mint_tx_hash}` : null,
+    mintExplorerUrl: row.mint_tx_hash ? `${netCfg.arc.explorerUrl}/tx/${row.mint_tx_hash}` : null,
     tokenExplorerUrl:
       row.erc721_contract && row.erc721_token_id
-        ? `${CONFIG.arcExplorerUrl}/token/${row.erc721_contract}/instance/${row.erc721_token_id}`
+        ? `${netCfg.arc.explorerUrl}/token/${row.erc721_contract}/instance/${row.erc721_token_id}`
         : null,
     contractExplorerUrl: row.erc721_contract
-      ? `${CONFIG.arcExplorerUrl}/address/${row.erc721_contract}`
-      : CONFIG.arcSlabContractAddress
-        ? `${CONFIG.arcExplorerUrl}/address/${CONFIG.arcSlabContractAddress.toLowerCase()}`
+      ? `${netCfg.arc.explorerUrl}/address/${row.erc721_contract}`
+      : netCfg.arc.slabContractAddress
+        ? `${netCfg.arc.explorerUrl}/address/${netCfg.arc.slabContractAddress.toLowerCase()}`
         : null,
     withdrawTxHash: row.withdraw_tx_hash,
-    withdrawExplorerUrl: row.withdraw_tx_hash ? `${CONFIG.arcExplorerUrl}/tx/${row.withdraw_tx_hash}` : null,
+    withdrawExplorerUrl: row.withdraw_tx_hash ? `${netCfg.arc.explorerUrl}/tx/${row.withdraw_tx_hash}` : null,
     burnTxHash: row.burn_tx_hash,
     custodyMode: deriveCustodyMode({ ownershipState: row.ownership_state, burnTxHash: row.burn_tx_hash }),
     arcRevealTxHash: row.arc_reveal_tx_hash,

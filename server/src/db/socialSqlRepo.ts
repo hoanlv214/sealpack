@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { MACHINE_MAP, type CardTemplate, type MachineConfig, type MachineId, type RarityTier } from "../catalog/cards.js";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
 import type { PullRecord } from "../services/store.js";
@@ -105,6 +105,7 @@ export async function claimGiftPackSql(
     claimerWallet: string;
     activePool: MachinePool;
   },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
   updatedPool: MachinePool;
   createdPulls: PullRecord[];
@@ -319,8 +320,8 @@ export async function claimGiftPackSql(
       walrusPoolSeal: workingPool.walrusSeal,
       walrusPullProof: {
         mode: "local_staged",
-        publicationSlug: CONFIG.morsePublicationSlug,
-        collection: CONFIG.morseCollections.packPulls,
+        publicationSlug: netCfg.morse.publicationSlug,
+        collection: netCfg.morse.collections.packPulls,
         entryName: params.giftId,
         entryId: null,
         revisionId: 0,
@@ -417,7 +418,7 @@ export async function claimGiftPackSql(
       ],
     );
 
-    await enqueueSlabMintJobTx(client, d.pullId);
+    await enqueueSlabMintJobTx(client, d.pullId, netCfg);
 
     await client.query(
       `
@@ -452,7 +453,7 @@ export async function claimGiftPackSql(
         d.pullId,
         receiptContentSha256,
         params.giftId,
-        CONFIG.morseCollections.packPulls,
+        netCfg.morse.collections.packPulls,
         JSON.stringify(legacyRecord.walrusPullProof),
         now,
       ],
@@ -489,7 +490,7 @@ export async function claimGiftPackSql(
       JSON.stringify({
         giftId: params.giftId,
         cardInstanceIds: revealedIds,
-        collection: CONFIG.morseCollections.packPulls,
+        collection: netCfg.morse.collections.packPulls,
         entryName: params.giftId,
         receiptContentSha256,
         receiptPayload: giftReceiptPayload,
@@ -909,6 +910,7 @@ export async function createTradeOfferSql(
 export async function acceptTradeOfferSql(
   client: PoolClient,
   params: { tradeId: string; counterpartyWallet: string },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{ updatedPulls: PullRecord[]; tradeOutboxJobId: string }> {
   const actorLower = params.counterpartyWallet.trim().toLowerCase();
   const tradeRes = await client.query<{
@@ -1063,10 +1065,10 @@ export async function acceptTradeOfferSql(
         item.card_instance_id,
         receiptContentSha256,
         params.tradeId,
-        CONFIG.morseCollections.packPulls,
+        netCfg.morse.collections.packPulls,
         JSON.stringify({
           mode: "local_staged",
-          collection: CONFIG.morseCollections.packPulls,
+          collection: netCfg.morse.collections.packPulls,
           entryName: params.tradeId,
           contentSha256: receiptContentSha256,
           sealedAt: now,
@@ -1091,7 +1093,7 @@ export async function acceptTradeOfferSql(
       JSON.stringify({
         tradeId: params.tradeId,
         cardInstanceIds: allSortedIds,
-        collection: CONFIG.morseCollections.packPulls,
+        collection: netCfg.morse.collections.packPulls,
         entryName: params.tradeId,
         receiptContentSha256,
         receiptPayload: tradeReceiptPayload,

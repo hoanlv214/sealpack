@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPublicClient, createWalletClient, defineChain, fallback, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, parseNetworkId } from "../config.js";
 
 const require = createRequire(import.meta.url);
 const solc = require("solc") as {
@@ -70,23 +70,29 @@ async function main() {
     return;
   }
 
-  const rawKey = CONFIG.arcTreasuryPrivateKey;
+  const netArgIdx = process.argv.indexOf("--network");
+  const targetNetId = parseNetworkId(
+    netArgIdx >= 0 ? process.argv[netArgIdx + 1] : process.env.SEALPACK_NETWORK,
+  );
+  const netCfg = getNetworkConfig(targetNetId);
+
+  const rawKey = netCfg.arc.treasuryPrivateKey;
   if (!rawKey) {
-    throw new Error("ARC_TREASURY_PRIVATE_KEY is required in .env to deploy SealPackSlab.");
+    throw new Error(`Treasury private key is required in .env to deploy SealPackSlab on ${netCfg.arc.chainName}.`);
   }
   const normalizedKey = (rawKey.startsWith("0x") ? rawKey : `0x${rawKey}`) as `0x${string}`;
   const account = privateKeyToAccount(normalizedKey);
 
   const chain = defineChain({
-    id: CONFIG.arcChainId,
-    name: "Arc Testnet",
+    id: netCfg.arc.chainId,
+    name: netCfg.arc.chainName,
     nativeCurrency: { name: "USDC", symbol: "USDC", decimals: 18 },
-    rpcUrls: { default: { http: [CONFIG.arcRpcUrl] } },
-    blockExplorers: { default: { name: "ArcScan", url: CONFIG.arcExplorerUrl } },
+    rpcUrls: { default: { http: netCfg.arc.rpcUrls } },
+    blockExplorers: { default: { name: "ArcScan", url: netCfg.arc.explorerUrl } },
   });
 
   const transport = fallback(
-    CONFIG.arcRpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
+    netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
   );
   const publicClient = createPublicClient({ chain, transport });
   const walletClient = createWalletClient({ account, chain, transport });
@@ -94,7 +100,7 @@ async function main() {
   const baseApiUrl = (process.env.PUBLIC_API_BASE_URL || "http://127.0.0.1:4100").trim().replace(/\/$/, "");
   const initialBaseUri = `${baseApiUrl}/api/nft/metadata/`;
 
-  console.log(`[SealPackSlab] Deploying from Treasury ${account.address} on Arc Testnet (chainId=${CONFIG.arcChainId})...`);
+  console.log(`[SealPackSlab] Deploying from Treasury ${account.address} on ${netCfg.arc.chainName} (chainId=${netCfg.arc.chainId})...`);
   const txHash = await walletClient.deployContract({
     abi,
     bytecode,
@@ -117,12 +123,14 @@ async function main() {
     JSON.stringify(
       {
         ok: true,
+        network: netCfg.id,
+        chainId: netCfg.arc.chainId,
         contractAddress: receipt.contractAddress,
         deployTxHash: txHash,
         blockNumber: Number(receipt.blockNumber),
         vaultCustodian: account.address,
-        explorerUrl: `${CONFIG.arcExplorerUrl}/address/${receipt.contractAddress}`,
-        txExplorerUrl: `${CONFIG.arcExplorerUrl}/tx/${txHash}`,
+        explorerUrl: `${netCfg.arc.explorerUrl}/address/${receipt.contractAddress}`,
+        txExplorerUrl: `${netCfg.arc.explorerUrl}/tx/${txHash}`,
       },
       null,
       2,

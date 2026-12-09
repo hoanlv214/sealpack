@@ -1,3 +1,5 @@
+import { apiUrl, getActiveNetworkId } from "../config/networkConfig";
+
 export interface RarityRow {
   rarity: "common" | "uncommon" | "rare" | "epic" | "mythic";
   label: string;
@@ -171,7 +173,9 @@ export interface VaultState {
   maskedPrize: { rarity: string; grade: string; estimatedFmvUsdc: number } | null;
 }
 
-const AUTH_SESSION_STORAGE_KEY = "sealpack_wallet_session_v1";
+function authSessionStorageKey(): string {
+  return `sealpack_wallet_session_v1:${getActiveNetworkId()}`;
+}
 
 interface StoredAuthSession {
   wallet: string;
@@ -182,12 +186,13 @@ interface StoredAuthSession {
 export function getStoredAuthSession(): StoredAuthSession | null {
   try {
     if (typeof window === "undefined") return null;
-    const raw = window.localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    const key = authSessionStorageKey();
+    const raw = window.localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as StoredAuthSession;
     if (!parsed?.wallet || !parsed?.token) return null;
     if (parsed.expiresAt && Date.parse(parsed.expiresAt) <= Date.now()) {
-      window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+      window.localStorage.removeItem(key);
       return null;
     }
     return parsed;
@@ -200,7 +205,7 @@ export function setStoredAuthSession(session: StoredAuthSession): void {
   try {
     if (typeof window === "undefined") return;
     window.localStorage.setItem(
-      AUTH_SESSION_STORAGE_KEY,
+      authSessionStorageKey(),
       JSON.stringify({
         wallet: session.wallet.toLowerCase(),
         token: session.token,
@@ -215,7 +220,7 @@ export function setStoredAuthSession(session: StoredAuthSession): void {
 export function clearStoredAuthSession(): void {
   try {
     if (typeof window === "undefined") return;
-    window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    window.localStorage.removeItem(authSessionStorageKey());
   } catch {
     // ignore
   }
@@ -226,10 +231,11 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const authHeader: Record<string, string> = session?.token
     ? { Authorization: `Bearer ${session.token}` }
     : {};
-  const res = await fetch(url, {
+  const res = await fetch(apiUrl(url), {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      "X-SealPack-Network": getActiveNetworkId(),
       ...authHeader,
       ...(init?.headers || {}),
     },

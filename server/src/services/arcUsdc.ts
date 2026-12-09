@@ -13,7 +13,7 @@ import {
   parseUnits,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 
 const ERC20_ABI = parseAbi([
   "function balanceOf(address owner) view returns (uint256)",
@@ -21,17 +21,21 @@ const ERC20_ABI = parseAbi([
   "event Transfer(address indexed from, address indexed to, uint256 value)",
 ]);
 
-export const arcTestnetChain = defineChain({
-  id: CONFIG.arcChainId,
-  name: "Arc Testnet",
-  nativeCurrency: { name: "USDC", symbol: "USDC", decimals: 18 },
-  rpcUrls: {
-    default: { http: [CONFIG.arcRpcUrl] },
-  },
-  blockExplorers: {
-    default: { name: "ArcScan", url: CONFIG.arcExplorerUrl },
-  },
-});
+export function buildArcChain(netCfg: NetworkRuntimeConfig) {
+  return defineChain({
+    id: netCfg.arc.chainId,
+    name: netCfg.arc.chainName,
+    nativeCurrency: { name: "USDC", symbol: "USDC", decimals: 18 },
+    rpcUrls: {
+      default: { http: netCfg.arc.rpcUrls },
+    },
+    blockExplorers: {
+      default: { name: "ArcScan", url: netCfg.arc.explorerUrl },
+    },
+  });
+}
+
+export const arcTestnetChain = buildArcChain(getNetworkConfig("testnet"));
 
 export interface ArcPaymentProof {
   payer: string;
@@ -107,15 +111,23 @@ export interface IArcUsdcService {
 }
 
 export class ArcUsdcService implements IArcUsdcService {
-  private publicClient = createPublicClient({
-    chain: arcTestnetChain,
-    pollingInterval: 300,
-    transport: fallback(
-      CONFIG.arcRpcUrls.map((url) => http(url, { timeout: 20_000, retryCount: 2 })),
-    ),
-  });
+  private readonly netCfg: NetworkRuntimeConfig;
+  private readonly chain: ReturnType<typeof buildArcChain>;
+  private publicClient;
 
   private writeQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
+    this.netCfg = netCfg;
+    this.chain = buildArcChain(netCfg);
+    this.publicClient = createPublicClient({
+      chain: this.chain,
+      pollingInterval: 300,
+      transport: fallback(
+        this.netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 20_000, retryCount: 2 })),
+      ),
+    });
+  }
 
   private async broadcastUsdcTransfer(
     account: ReturnType<typeof privateKeyToAccount>,
@@ -123,16 +135,16 @@ export class ArcUsdcService implements IArcUsdcService {
     rawValue: bigint,
   ): Promise<{ txHash: `0x${string}`; blockNumber: number; blockHash: string }> {
     let lastError: unknown;
-    for (const rpcUrl of CONFIG.arcRpcUrls) {
+    for (const rpcUrl of this.netCfg.arc.rpcUrls) {
       const walletClient = createWalletClient({
         account,
-        chain: arcTestnetChain,
+        chain: this.chain,
         transport: http(rpcUrl, { timeout: 25_000, retryCount: 1 }),
       });
       let txHash: `0x${string}`;
       try {
         txHash = await walletClient.writeContract({
-          address: CONFIG.arcUsdcAddress,
+          address: this.netCfg.arc.usdcAddress,
           abi: ERC20_ABI,
           functionName: "transfer",
           args: [toAddress, rawValue],
@@ -142,7 +154,7 @@ export class ArcUsdcService implements IArcUsdcService {
         const msg = err instanceof Error ? err.message : String(err);
         // Only fail over to next RPC when broadcast itself failed / method unsupported
         if (/method not supported|does not exist|fetch failed|timeout|502|503|429|network/i.test(msg)) {
-          console.warn(`[ArcUsdc] Write RPC ${rpcUrl} failed (${msg}), trying next RPC...`);
+          console.warn(`[ArcUsdc:${this.netCfg.id}] Write RPC ${rpcUrl} failed (${msg}), trying next RPC...`);
           continue;
         }
         throw err;
@@ -163,7 +175,7 @@ export class ArcUsdcService implements IArcUsdcService {
         blockHash: receipt.blockHash,
       };
     }
-    throw lastError instanceof Error ? lastError : new Error("All Arc Testnet RPCs failed to send raw transaction.");
+    throw lastError instanceof Error ? lastError : new Error(`All ${this.netCfg.arc.chainName} RPCs failed to send raw transaction.`);
   }
 
   private withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -176,12 +188,9 @@ export class ArcUsdcService implements IArcUsdcService {
   }
 
   private getTreasuryAccount() {
-    if (!CONFIG.arcTreasuryPrivateKey) return null;
-    const norm = (
-      CONFIG.arcTreasuryPrivateKey.startsWith("0x")
-        ? CONFIG.arcTreasuryPrivateKey
-        : `0x${CONFIG.arcTreasuryPrivateKey}`
-    ) as `0x${string}`;
+    const pk = this.netCfg.arc.treasuryPrivateKey;
+    if (!pk) return null;
+    const norm = (pk.startsWith("0x") ? pk : `0x${pk}`) as `0x${string}`;
     return privateKeyToAccount(norm);
   }
 
@@ -196,7 +205,7 @@ export class ArcUsdcService implements IArcUsdcService {
     if (treasuryAddress !== "0x0000000000000000000000000000000000000000") {
       try {
         const raw = await this.publicClient.readContract({
-          address: CONFIG.arcUsdcAddress,
+          address: this.netCfg.arc.usdcAddress,
           abi: ERC20_ABI,
           functionName: "balanceOf",
           args: [treasuryAddress as `0x${string}`],
@@ -207,14 +216,14 @@ export class ArcUsdcService implements IArcUsdcService {
       }
     }
     return {
-      chainId: CONFIG.arcChainId,
-      chainName: "Arc Testnet",
-      usdcAddress: CONFIG.arcUsdcAddress,
-      explorerUrl: CONFIG.arcExplorerUrl,
-      faucetUrl: CONFIG.arcFaucetUrl,
+      chainId: this.netCfg.arc.chainId,
+      chainName: this.netCfg.arc.chainName,
+      usdcAddress: this.netCfg.arc.usdcAddress,
+      explorerUrl: this.netCfg.arc.explorerUrl,
+      faucetUrl: this.netCfg.arc.faucetUrl || "",
       treasuryAddress,
       treasuryBalanceUsdc: Math.round(balance * 10000) / 10000,
-      sponsoredDemoAvailable: Boolean(this.getTreasuryAccount()) && balance >= 0.5,
+      sponsoredDemoAvailable: Boolean(!this.netCfg.isMainnet && this.getTreasuryAccount()) && balance >= 0.5,
     };
   }
 
@@ -239,7 +248,7 @@ export class ArcUsdcService implements IArcUsdcService {
 
     // 1. Check ERC-20 USDC Transfer logs to treasury
     for (const log of receipt.logs) {
-      if (log.address.toLowerCase() !== CONFIG.arcUsdcAddress.toLowerCase()) continue;
+      if (log.address.toLowerCase() !== this.netCfg.arc.usdcAddress.toLowerCase()) continue;
       try {
         const decoded = decodeEventLog({
           abi: ERC20_ABI,
@@ -283,7 +292,7 @@ export class ArcUsdcService implements IArcUsdcService {
       txHash: hash,
       blockNumber: Number(receipt.blockNumber),
       blockHash: receipt.blockHash,
-      explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${hash}`,
+      explorerUrl: `${this.netCfg.arc.explorerUrl}/tx/${hash}`,
       sponsored: false,
     };
   }
@@ -294,11 +303,11 @@ export class ArcUsdcService implements IArcUsdcService {
     }
     const account = this.getTreasuryAccount();
     if (!account) {
-      throw new Error("ARC_TREASURY_PRIVATE_KEY is not configured for instant buyback.");
+      throw new Error(`Treasury private key is not configured for ${this.netCfg.arc.chainName} buyback.`);
     }
     const cleanAmount = Math.round(amountUsdc * 1_000_000) / 1_000_000;
     if (cleanAmount <= 0 || cleanAmount > 25) {
-      throw new Error(`Buyback payout amount ${cleanAmount} USDC out of safe testnet range.`);
+      throw new Error(`Buyback payout amount ${cleanAmount} USDC out of safe range.`);
     }
 
     return this.withWriteLock(async () => {
@@ -310,7 +319,7 @@ export class ArcUsdcService implements IArcUsdcService {
       );
       return {
         txHash,
-        explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${txHash}`,
+        explorerUrl: `${this.netCfg.arc.explorerUrl}/tx/${txHash}`,
         amountUsdc: cleanAmount,
         recipient: toAddress,
         blockNumber,
@@ -319,9 +328,12 @@ export class ArcUsdcService implements IArcUsdcService {
   }
 
   async executeSponsoredDemoPayment(amountUsdc: number): Promise<ArcPaymentProof> {
+    if (this.netCfg.isMainnet) {
+      throw new Error("Sponsored demo execution is strictly disabled on Arc Mainnet.");
+    }
     const account = this.getTreasuryAccount();
     if (!account) {
-      throw new Error("ARC_TREASURY_PRIVATE_KEY not configured for sponsored testnet execution.");
+      throw new Error("Treasury private key not configured for sponsored testnet execution.");
     }
     const cleanAmount = Math.round(amountUsdc * 1_000_000) / 1_000_000;
     if (cleanAmount <= 0 || cleanAmount > 2.5) {
@@ -342,7 +354,7 @@ export class ArcUsdcService implements IArcUsdcService {
         txHash,
         blockNumber,
         blockHash,
-        explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${txHash}`,
+        explorerUrl: `${this.netCfg.arc.explorerUrl}/tx/${txHash}`,
         sponsored: true,
       };
     });
@@ -370,11 +382,11 @@ export class ArcUsdcService implements IArcUsdcService {
     }
     const account = this.getTreasuryAccount();
     if (!account) {
-      throw new Error("ARC_TREASURY_PRIVATE_KEY is not configured for instant buyback.");
+      throw new Error(`Treasury private key is not configured for ${this.netCfg.arc.chainName} buyback.`);
     }
     const cleanAmount = Math.round(params.amountUsdc * 1_000_000) / 1_000_000;
     if (cleanAmount <= 0 || cleanAmount > 25) {
-      throw new Error(`Buyback payout amount ${cleanAmount} USDC out of safe testnet range.`);
+      throw new Error(`Buyback payout amount ${cleanAmount} USDC out of safe range.`);
     }
 
     const rawValue = parseUnits(cleanAmount.toFixed(6), 6);
@@ -386,23 +398,23 @@ export class ArcUsdcService implements IArcUsdcService {
 
     const prepared = await this.publicClient.prepareTransactionRequest({
       account,
-      to: CONFIG.arcUsdcAddress,
+      to: this.netCfg.arc.usdcAddress,
       data,
       value: 0n,
       nonce: params.nonce,
-      chain: arcTestnetChain,
+      chain: this.chain,
     });
 
     const rawSignedTx = await account.signTransaction(prepared as Parameters<typeof account.signTransaction>[0]);
     const txHash = keccak256(rawSignedTx);
     const txFingerprint = createHash("sha256")
       .update(
-        `${CONFIG.arcChainId}:${account.address.toLowerCase()}:${params.toAddress.toLowerCase()}:${rawValue.toString()}:${params.nonce}:${data}`,
+        `${this.netCfg.arc.chainId}:${account.address.toLowerCase()}:${params.toAddress.toLowerCase()}:${rawValue.toString()}:${params.nonce}:${data}`,
       )
       .digest("hex");
 
     return {
-      chainId: CONFIG.arcChainId,
+      chainId: this.netCfg.arc.chainId,
       fromAddress: account.address.toLowerCase(),
       toAddress: params.toAddress.toLowerCase(),
       amountUsdc: cleanAmount,
@@ -411,16 +423,16 @@ export class ArcUsdcService implements IArcUsdcService {
       txHash,
       txFingerprint,
       rawSignedTx,
-      explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${txHash}`,
+      explorerUrl: `${this.netCfg.arc.explorerUrl}/tx/${txHash}`,
     };
   }
 
   async broadcastRawSignedTransaction(rawSignedTx: `0x${string}`): Promise<{ txHash: `0x${string}` }> {
     const expectedHash = keccak256(rawSignedTx);
     let lastError: unknown;
-    for (const rpcUrl of CONFIG.arcRpcUrls) {
+    for (const rpcUrl of this.netCfg.arc.rpcUrls) {
       const client = createPublicClient({
-        chain: arcTestnetChain,
+        chain: this.chain,
         transport: http(rpcUrl, { timeout: 25_000, retryCount: 1 }),
       });
       try {
@@ -498,7 +510,7 @@ export class ArcUsdcService implements IArcUsdcService {
         const expectedVal = BigInt(params.valueAtomic);
         let logMatched = false;
         for (const log of receipt.logs) {
-          if (log.address.toLowerCase() !== CONFIG.arcUsdcAddress.toLowerCase()) continue;
+          if (log.address.toLowerCase() !== this.netCfg.arc.usdcAddress.toLowerCase()) continue;
           try {
             const decoded = decodeEventLog({
               abi: ERC20_ABI,

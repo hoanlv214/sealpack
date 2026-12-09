@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { canonicalJson, roundUsdc, sha256Hex, type WalrusSealAnchor } from "../services/poolEngine.js";
 import type { GrailVaultState, PullRecord, VaultContribution } from "../services/store.js";
 import { dualWriteRevealedPullsTx } from "./ledgerSqlRepo.js";
@@ -17,6 +17,7 @@ export async function saveVaultContributionSql(
     insertUsedTxHash: (txHash: string, consumedFor: string) => Promise<void>;
     upsertPull: (pull: PullRecord) => Promise<void>;
   },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{ vault: GrailVaultState; prizePull?: PullRecord; outboxJobId?: string }> {
   const lockedRes = await client.query<{
     vault_id: string;
@@ -132,13 +133,13 @@ export async function saveVaultContributionSql(
       contributionsCount: freshVault.contributions.length,
       revealedAt,
     };
-    const collection = CONFIG.morseCollections.grailVaults;
+    const collection = netCfg.morse.collections.grailVaults;
     const entryName = `${freshVault.vaultId}-reveal`;
     const receiptSha = sha256Hex(canonicalJson(revealPayload));
 
     freshVault.walrusReveal = {
       mode: "local_staged",
-      publicationSlug: CONFIG.morsePublicationSlug,
+      publicationSlug: netCfg.morse.publicationSlug,
       collection,
       entryName:
         freshVault.walrusSeal?.mode === "live_walrus_morse" && freshVault.walrusSeal.entryId !== null

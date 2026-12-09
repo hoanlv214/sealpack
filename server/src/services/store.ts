@@ -8,7 +8,7 @@ import {
   type MachineId,
   type RarityTier,
 } from "../catalog/cards.js";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type {
   ActivityCategory,
   ActivityEventDTO,
@@ -132,9 +132,11 @@ export interface StoreDeps {
   stateFilePath?: string;
   repo?: IStateRepository;
   disableOutboxTimer?: boolean;
+  networkConfig?: NetworkRuntimeConfig;
 }
 
 export class SealPackStore {
+  private readonly netCfg: NetworkRuntimeConfig;
   private arc: IArcUsdcService;
   private morse: IMorseWalrusService;
   private slabNft: IArcSlabNftService;
@@ -150,18 +152,19 @@ export class SealPackStore {
   private pendingWalrusAnchors = new Map<string, Promise<void>>();
 
   constructor(deps: StoreDeps) {
+    this.netCfg = deps.networkConfig || getNetworkConfig();
     this.arc = deps.arc;
     this.morse = deps.morse;
-    this.slabNft = deps.slabNft || new ArcSlabNftService();
+    this.slabNft = deps.slabNft || new ArcSlabNftService(this.netCfg);
     this.disableOutboxTimer = Boolean(deps.disableOutboxTimer);
     if (deps.repo) {
       this.repo = deps.repo;
     } else if (deps.stateFilePath) {
-      this.repo = new JsonFileRepository(deps.stateFilePath);
-    } else if (CONFIG.databaseUrl) {
-      this.repo = new PostgresRepository(CONFIG.databaseUrl);
+      this.repo = new JsonFileRepository(deps.stateFilePath, this.netCfg);
+    } else if (this.netCfg.storage.databaseUrl) {
+      this.repo = new PostgresRepository(this.netCfg.storage.databaseUrl, this.netCfg);
     } else {
-      this.repo = new JsonFileRepository(resolve(CONFIG.dataDir, "state.json"));
+      this.repo = new JsonFileRepository(this.netCfg.storage.stateFilePath, this.netCfg);
     }
 
     this.outboxWorker = new OutboxWorker(
@@ -171,10 +174,11 @@ export class SealPackStore {
       {
         onPullsUpdated: (pulls) => this.syncPullsIntoMemory(pulls),
         onVaultUpdated: (vault) => this.syncVaultIntoMemory(vault),
-        buildBuybackPayload: (ctx) => buildBuybackAnchorPayload(ctx),
+        buildBuybackPayload: (ctx) => buildBuybackAnchorPayload(ctx, this.netCfg),
       },
       undefined,
       this.slabNft,
+      this.netCfg,
     );
   }
 
@@ -266,7 +270,7 @@ export class SealPackStore {
     onAnchored: (anchor: WalrusSealAnchor) => PullRecord[],
   ): WalrusSealAnchor {
     const keyList = Array.isArray(keys) ? keys : [keys];
-    const staged = buildStagedWalrusAnchor(collection, entryName, payload);
+    const staged = buildStagedWalrusAnchor(collection, entryName, payload, this.netCfg);
 
     const anchorPromise = this.morse
       .publishPublicEntry(collection, entryName, payload)
@@ -316,7 +320,7 @@ export class SealPackStore {
       })),
     };
     pool.walrusSeal = await this.morse.sealEntry(
-      CONFIG.morseCollections.packPools,
+      this.netCfg.morse.collections.packPools,
       `${pool.poolId}`,
       sealPayload,
     );
@@ -325,7 +329,7 @@ export class SealPackStore {
 
   private async sealVaultToWalrus(vault: GrailVaultState): Promise<GrailVaultState> {
     vault.walrusSeal = await this.morse.sealEntry(
-      CONFIG.morseCollections.grailVaults,
+      this.netCfg.morse.collections.grailVaults,
       vault.vaultId,
       {
         schema: "sealpack.grail-vault.sealed.v1",
@@ -655,9 +659,10 @@ export class SealPackStore {
             };
 
       const initialStagedAnchor = buildStagedWalrusAnchor(
-        CONFIG.morseCollections.packPulls,
+        this.netCfg.morse.collections.packPulls,
         comboEntryName,
         comboReceiptPayload,
+        this.netCfg,
       );
       for (const p of batchPulls) {
         p.walrusPullProof = initialStagedAnchor;
@@ -678,7 +683,7 @@ export class SealPackStore {
           revealOutbox: {
             jobId: revealJobId,
             idempotencyKey: `walrus_reveal:${comboEntryName}`,
-            collection: CONFIG.morseCollections.packPulls,
+            collection: this.netCfg.morse.collections.packPulls,
             entryName: comboEntryName,
             receiptContentSha256: initialStagedAnchor.contentSha256,
             receiptPayload: comboReceiptPayload as Record<string, unknown>,
@@ -709,7 +714,7 @@ export class SealPackStore {
       } else {
         this.enqueueWalrusReceiptAnchor(
           batchPulls.map((p) => p.pullId),
-          CONFIG.morseCollections.packPulls,
+          this.netCfg.morse.collections.packPulls,
           comboEntryName,
           comboReceiptPayload,
           (anchor) => {
@@ -787,7 +792,7 @@ export class SealPackStore {
           pullIds: uniqueIds,
           playerWallet: cleanWallet,
           idempotencyKey,
-          chainId: CONFIG.arcChainId,
+          chainId: this.netCfg.arc.chainId,
           fromAddress,
           onChainPendingNonce,
           stateSnapshot: state,
@@ -991,9 +996,10 @@ export class SealPackStore {
             };
 
       const stagedBuybackAnchor = buildStagedWalrusAnchor(
-        CONFIG.morseCollections.packPulls,
+        this.netCfg.morse.collections.packPulls,
         batchBuybackKey,
         buybackPayload,
+        this.netCfg,
       );
 
       for (const pull of targets) {
@@ -1007,7 +1013,7 @@ export class SealPackStore {
 
       this.enqueueWalrusReceiptAnchor(
         targets.map((p) => `${p.pullId}-buyback`),
-        CONFIG.morseCollections.packPulls,
+        this.netCfg.morse.collections.packPulls,
         batchBuybackKey,
         buybackPayload,
         (anchor) => {
@@ -1847,7 +1853,7 @@ export class SealPackStore {
     const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
     const reserved = await this.repo.reserveSlabMint({
       cardInstanceId,
-      chainId: CONFIG.arcChainId,
+      chainId: this.netCfg.arc.chainId,
       fromAddress: info.vaultCustodian,
       contractAddress: info.contractAddress,
       onChainPendingNonce,
@@ -1864,7 +1870,7 @@ export class SealPackStore {
         });
         await this.repo.finalizeSlabMintConfirmed({
           cardInstanceId: reserved.cardInstanceId,
-          chainId: CONFIG.arcChainId,
+          chainId: this.netCfg.arc.chainId,
           fromAddress: info.vaultCustodian,
           nonce: reserved.nonce,
           contractAddress: receipt.contractAddress,
@@ -1877,7 +1883,7 @@ export class SealPackStore {
         const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
         await this.repo.finalizeSlabMintFailed({
           cardInstanceId: reserved.cardInstanceId,
-          chainId: CONFIG.arcChainId,
+          chainId: this.netCfg.arc.chainId,
           fromAddress: info.vaultCustodian,
           nonce: reserved.nonce,
           reason: msg,
@@ -1927,7 +1933,7 @@ export class SealPackStore {
       cardInstanceId: params.cardInstanceId,
       ownerWallet: cleanOwner,
       recipientWallet: cleanRecipient,
-      chainId: CONFIG.arcChainId,
+      chainId: this.netCfg.arc.chainId,
       fromAddress: info.vaultCustodian,
       contractAddress: info.contractAddress,
       onChainPendingNonce,
@@ -1941,7 +1947,7 @@ export class SealPackStore {
       });
       const updatedLegacy = await this.repo.finalizeSlabWithdrawConfirmed({
         cardInstanceId: reserved.cardInstanceId,
-        chainId: CONFIG.arcChainId,
+        chainId: this.netCfg.arc.chainId,
         fromAddress: info.vaultCustodian,
         nonce: reserved.nonce,
         recipientWallet: reserved.recipientWallet,
@@ -1957,7 +1963,7 @@ export class SealPackStore {
       const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
       await this.repo.finalizeSlabWithdrawFailed({
         cardInstanceId: reserved.cardInstanceId,
-        chainId: CONFIG.arcChainId,
+        chainId: this.netCfg.arc.chainId,
         fromAddress: info.vaultCustodian,
         nonce: reserved.nonce,
         reason: msg,
@@ -2130,9 +2136,10 @@ export class SealPackStore {
           revealedAt,
         };
         vault.walrusReveal = buildStagedWalrusAnchor(
-          CONFIG.morseCollections.grailVaults,
+          this.netCfg.morse.collections.grailVaults,
           `${vault.vaultId}-reveal`,
           candidateRevealPayload,
+          this.netCfg,
         );
 
         const allContribsVerifiedReal =
@@ -2224,13 +2231,13 @@ export class SealPackStore {
         if (candidateRevealPayload) {
           if (vault.walrusSeal?.mode === "live_walrus_morse" && vault.walrusSeal.entryId !== null) {
             vault.walrusReveal = await this.morse.revealEntryDirect(
-              CONFIG.morseCollections.grailVaults,
+              this.netCfg.morse.collections.grailVaults,
               vault.walrusSeal.entryId,
               candidateRevealPayload,
             );
           } else {
             vault.walrusReveal = await this.morse.publishPublicEntry(
-              CONFIG.morseCollections.grailVaults,
+              this.netCfg.morse.collections.grailVaults,
               `${vault.vaultId}-reveal`,
               candidateRevealPayload,
             );

@@ -1,4 +1,4 @@
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { IStateRepository } from "../db/repository.js";
 import type { StagedBuybackAnchorPayload } from "../db/types.js";
 import type { IArcUsdcService } from "./arcUsdc.js";
@@ -33,6 +33,7 @@ export class OutboxWorker {
     private readonly callbacks: OutboxWorkerCallbacks,
     workerId?: string,
     private readonly slabNft?: IArcSlabNftService,
+    private readonly netCfg: NetworkRuntimeConfig = getNetworkConfig(),
   ) {
     this.workerId = workerId || `worker_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
   }
@@ -83,7 +84,7 @@ export class OutboxWorker {
         const cardInstanceIds = Array.isArray(job.payload.cardInstanceIds)
           ? job.payload.cardInstanceIds.map(String)
           : [];
-        const collection = String(job.payload.collection || CONFIG.morseCollections.packPulls);
+        const collection = String(job.payload.collection || this.netCfg.morse.collections.packPulls);
         const entryName = String(job.payload.entryName || job.jobId);
         const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
         const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
@@ -127,7 +128,7 @@ export class OutboxWorker {
         const cardInstanceIds = Array.isArray(job.payload.cardInstanceIds)
           ? job.payload.cardInstanceIds.map(String)
           : [];
-        const collection = String(job.payload.collection || CONFIG.morseCollections.packPulls);
+        const collection = String(job.payload.collection || this.netCfg.morse.collections.packPulls);
         const entryName = String(job.payload.entryName || battleId || job.jobId);
         const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
         const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
@@ -170,7 +171,7 @@ export class OutboxWorker {
         const cardInstanceIds = Array.isArray(job.payload.cardInstanceIds)
           ? job.payload.cardInstanceIds.map(String)
           : [];
-        const collection = String(job.payload.collection || CONFIG.morseCollections.packPulls);
+        const collection = String(job.payload.collection || this.netCfg.morse.collections.packPulls);
         const entryName = String(job.payload.entryName || giftId || job.jobId);
         const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
         const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
@@ -213,7 +214,7 @@ export class OutboxWorker {
         const cardInstanceIds = Array.isArray(job.payload.cardInstanceIds)
           ? job.payload.cardInstanceIds.map(String)
           : [];
-        const collection = String(job.payload.collection || CONFIG.morseCollections.packPulls);
+        const collection = String(job.payload.collection || this.netCfg.morse.collections.packPulls);
         const entryName = String(job.payload.entryName || tradeId || job.jobId);
         const receiptPayload = (job.payload.receiptPayload as Record<string, unknown>) || {};
         const computedPayloadSha = sha256Hex(canonicalJson(receiptPayload));
@@ -253,7 +254,7 @@ export class OutboxWorker {
         const cardInstanceIds = Array.isArray(job.payload.cardInstanceIds)
           ? job.payload.cardInstanceIds.map(String)
           : [];
-        const collection = String(job.payload.collection || CONFIG.morseCollections.grailVaults);
+        const collection = String(job.payload.collection || this.netCfg.morse.collections.grailVaults);
         const entryName = String(job.payload.entryName || `${vaultId}-reveal`);
         const rawEntryId = job.payload.entryId;
         const entryId = rawEntryId !== null && rawEntryId !== undefined && Number.isFinite(Number(rawEntryId))
@@ -339,7 +340,7 @@ export class OutboxWorker {
             payoutId: payout.payoutId,
             txHash: rec.txHash,
             blockNumber: rec.blockNumber ?? 0,
-            explorerUrl: payout.explorerUrl || `${CONFIG.arcExplorerUrl}/tx/${rec.txHash}`,
+            explorerUrl: payout.explorerUrl || `${this.netCfg.arc.explorerUrl}/tx/${rec.txHash}`,
             boughtBackAt,
             buildBuybackPayload: this.callbacks.buildBuybackPayload,
           });
@@ -375,7 +376,7 @@ export class OutboxWorker {
         const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
         const reserved = await this.repo.reserveSlabMint({
           cardInstanceId,
-          chainId: CONFIG.arcChainId,
+          chainId: this.netCfg.arc.chainId,
           fromAddress: info.vaultCustodian,
           contractAddress: info.contractAddress,
           onChainPendingNonce,
@@ -395,7 +396,7 @@ export class OutboxWorker {
           });
           await this.repo.finalizeSlabMintConfirmed({
             cardInstanceId: reserved.cardInstanceId,
-            chainId: CONFIG.arcChainId,
+            chainId: this.netCfg.arc.chainId,
             fromAddress: info.vaultCustodian,
             nonce: reserved.nonce,
             contractAddress: receipt.contractAddress,
@@ -410,7 +411,7 @@ export class OutboxWorker {
           const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
           await this.repo.finalizeSlabMintFailed({
             cardInstanceId: reserved.cardInstanceId,
-            chainId: CONFIG.arcChainId,
+            chainId: this.netCfg.arc.chainId,
             fromAddress: info.vaultCustodian,
             nonce: reserved.nonce,
             reason: msg,
@@ -433,7 +434,7 @@ export class OutboxWorker {
         const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
         const reserved = await this.repo.reserveSlabBurn({
           cardInstanceId,
-          chainId: CONFIG.arcChainId,
+          chainId: this.netCfg.arc.chainId,
           fromAddress: info.vaultCustodian,
           contractAddress: info.contractAddress,
           onChainPendingNonce,
@@ -449,7 +450,7 @@ export class OutboxWorker {
           });
           await this.repo.finalizeSlabBurnConfirmed({
             cardInstanceId: reserved.cardInstanceId,
-            chainId: CONFIG.arcChainId,
+            chainId: this.netCfg.arc.chainId,
             fromAddress: info.vaultCustodian,
             nonce: reserved.nonce,
             txHash: receipt.txHash,
@@ -460,7 +461,7 @@ export class OutboxWorker {
           const msg = err instanceof Error ? err.message : String(err);
           const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
           await this.repo.finalizeSlabBurnFailed({
-            chainId: CONFIG.arcChainId,
+            chainId: this.netCfg.arc.chainId,
             fromAddress: info.vaultCustodian,
             nonce: reserved.nonce,
             txBroadcasted: maybeBroadcasted,

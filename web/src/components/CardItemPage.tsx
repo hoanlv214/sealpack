@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useNetwork } from "../context/NetworkContext";
 import { api, isCardBuybackEligible, type CardInstanceDetail, type OnChainVerificationResult } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
@@ -45,6 +46,7 @@ export function CardItemPage({
   onEnsureSession,
   onAskScout,
 }: CardItemPageProps) {
+  const { networkConfig } = useNetwork();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [detail, setDetail] = useState<CardInstanceDetail | null>(null);
@@ -96,12 +98,12 @@ export function CardItemPage({
   const handleMintOnChain = async () => {
     if (!detail) return;
     setMinting(true);
-    const toastId = toast.loading("Minting SealPackSlab ERC-721 on Arc Testnet...");
+    const toastId = toast.loading(`Minting SealPackSlab ERC-721 on ${networkConfig.arc.chainName}...`);
     try {
       await onEnsureSession?.();
       const res = await api.mintCardOnChain(detail.cardInstanceId);
       setDetail(res.card);
-      toast.success(`Minted ERC-721 Token #${res.card.erc721TokenId} on Arc Testnet`, { id: toastId });
+      toast.success(`Minted ERC-721 Token #${res.card.erc721TokenId} on ${networkConfig.arc.chainName}`, { id: toastId });
       onUpdated?.();
     } catch (err) {
       toast.error(friendlyError(err, "ERC-721 mint failed"), { id: toastId });

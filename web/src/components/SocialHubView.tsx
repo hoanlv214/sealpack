@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeftRight, CheckCircle2, ExternalLink, Gift, Lock, RefreshCw, Send, Sparkles, Wallet, XCircle } from "lucide-react";
 import { toast } from "sonner";
+import { useNetwork } from "../context/NetworkContext";
 import {
   api,
   type GiftPackDTO,
@@ -80,6 +81,7 @@ export function SocialHubView({
   onSubTabChange,
   hideInternalTabs = false,
 }: SocialHubViewProps) {
+  const { isMainnet } = useNetwork();
   const [internalSubTab, setInternalSubTab] = useState<"gifts" | "trades">("gifts");
   const subTab = activeSubTab ?? internalSubTab;
   const setSubTab = (next: "gifts" | "trades") => {
@@ -382,7 +384,7 @@ export function SocialHubView({
                     <Send size={14} />
                     <span>{giftBusy ? "Sending..." : `Pay $${giftCostUsdc.toFixed(2)} USDC`}</span>
                   </button>
-                  {treasury?.sponsoredDemoAvailable && (
+                  {!isMainnet && treasury?.sponsoredDemoAvailable && (
                     <button
                       type="button"
                       data-testid="gift-send-sponsored-btn"

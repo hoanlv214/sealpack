@@ -1,17 +1,21 @@
 import { createPublicClient, fallback, formatUnits, http } from "viem";
-import {
-  ARC_EXPLORER_URL,
-  ARC_RPC_FALLBACK,
-  ARC_RPC_PRIMARY,
-  ARC_USDC_ADDRESS,
-  ERC20_USDC_ABI,
-} from "../config/reownAppKit";
+import { getNetworkConfig, type NetworkId } from "../config/networkConfig";
+import { ERC20_USDC_ABI } from "../config/reownAppKit";
 
-export { ARC_EXPLORER_URL };
+const clientCache = new Map<string, ReturnType<typeof createPublicClient>>();
 
-const arcReadClient = createPublicClient({
-  transport: fallback([http(ARC_RPC_PRIMARY), http(ARC_RPC_FALLBACK)]),
-});
+function getReadClient(networkId?: NetworkId) {
+  const net = getNetworkConfig(networkId);
+  const cacheKey = `${net.id}:${net.arc.chainId}:${net.arc.rpcUrls.join(",")}`;
+  const existing = clientCache.get(cacheKey);
+  if (existing) return existing;
+
+  const client = createPublicClient({
+    transport: fallback(net.arc.rpcUrls.map((url) => http(url))),
+  });
+  clientCache.set(cacheKey, client);
+  return client;
+}
 
 export function shortAddr(addr?: string | null): string {
   if (!addr) return "—";
@@ -19,15 +23,21 @@ export function shortAddr(addr?: string | null): string {
   return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
 }
 
-export function arcTxUrl(txHash: string): string {
-  return `${ARC_EXPLORER_URL}/tx/${txHash}`;
+export function arcTxUrl(txHash: string, networkId?: NetworkId): string {
+  const net = getNetworkConfig(networkId);
+  return `${net.arc.explorerUrl}/tx/${txHash}`;
 }
 
-export async function fetchWalletUsdcBalance(address: string): Promise<number> {
+export async function fetchWalletUsdcBalance(
+  address: string,
+  networkId?: NetworkId,
+): Promise<number> {
   if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return 0;
   try {
-    const raw = await arcReadClient.readContract({
-      address: ARC_USDC_ADDRESS,
+    const net = getNetworkConfig(networkId);
+    const client = getReadClient(net.id);
+    const raw = await client.readContract({
+      address: net.arc.usdcAddress,
       abi: ERC20_USDC_ABI,
       functionName: "balanceOf",
       args: [address as `0x${string}`],

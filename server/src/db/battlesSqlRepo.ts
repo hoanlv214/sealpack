@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { MACHINE_MAP, type CardTemplate, type MachineConfig, type MachineId, type RarityTier } from "../catalog/cards.js";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { computeCollectionScoreV1 } from "../services/progression.js";
 import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type MachinePool } from "../services/poolEngine.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
@@ -52,6 +52,7 @@ export async function createBattleSql(
     fillWithBot: boolean;
     activePool: MachinePool;
   },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
   settled: boolean;
   updatedPool: MachinePool | null;
@@ -115,7 +116,7 @@ export async function createBattleSql(
     const res = await fillBotsAndResolveSql(client, {
       battleId: params.battleId,
       activePool: params.activePool,
-    });
+    }, netCfg);
     return {
       settled: true,
       updatedPool: res.updatedPool,
@@ -136,6 +137,7 @@ export async function joinBattleSql(
     payment: ArcPaymentProof;
     activePool: MachinePool;
   },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
   settled: boolean;
   updatedPool: MachinePool | null;
@@ -207,7 +209,7 @@ export async function joinBattleSql(
   );
 
   if (nextSeat + 1 >= battle.max_players) {
-    const resolved = await resolveBattleLockedSql(client, battle.battle_id, params.activePool);
+    const resolved = await resolveBattleLockedSql(client, battle.battle_id, params.activePool, netCfg);
     return {
       settled: true,
       updatedPool: resolved.updatedPool,
@@ -225,6 +227,7 @@ export async function fillBotsAndResolveSql(
     battleId: string;
     activePool: MachinePool;
   },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
   updatedPool: MachinePool;
   createdPulls: PullRecord[];
@@ -269,13 +272,14 @@ export async function fillBotsAndResolveSql(
     );
   }
 
-  return resolveBattleLockedSql(client, params.battleId, params.activePool);
+  return resolveBattleLockedSql(client, params.battleId, params.activePool, netCfg);
 }
 
 async function resolveBattleLockedSql(
   client: PoolClient,
   battleId: string,
   activePool: MachinePool,
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
   updatedPool: MachinePool;
   createdPulls: PullRecord[];
@@ -610,14 +614,14 @@ async function resolveBattleLockedSql(
         txHash: d.participant.arc_tx_hash,
         blockNumber: Number(d.participant.arc_block_number || 0),
         blockHash: d.participant.arc_block_hash,
-        explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${d.participant.arc_tx_hash}`,
+        explorerUrl: `${netCfg.arc.explorerUrl}/tx/${d.participant.arc_tx_hash}`,
         sponsored: d.isDemoSponsored,
       },
       walrusPoolSeal: workingPool.walrusSeal,
       walrusPullProof: {
         mode: "local_staged",
-        publicationSlug: CONFIG.morsePublicationSlug,
-        collection: CONFIG.morseCollections.packPulls,
+        publicationSlug: netCfg.morse.publicationSlug,
+        collection: netCfg.morse.collections.packPulls,
         entryName: battleId,
         entryId: null,
         revisionId: 0,
@@ -717,7 +721,7 @@ async function resolveBattleLockedSql(
       ],
     );
 
-    await enqueueSlabMintJobTx(client, d.pullId);
+    await enqueueSlabMintJobTx(client, d.pullId, netCfg);
 
     // Append-only ownership events: REVEALED + (if winner != drawer) BATTLE_WON_TRANSFER
     await client.query(
@@ -781,7 +785,7 @@ async function resolveBattleLockedSql(
         d.pullId,
         receiptContentSha256,
         battleId,
-        CONFIG.morseCollections.packPulls,
+        netCfg.morse.collections.packPulls,
         JSON.stringify(legacyRecord.walrusPullProof),
         now,
       ],
@@ -821,7 +825,7 @@ async function resolveBattleLockedSql(
       JSON.stringify({
         battleId,
         cardInstanceIds: drawnCards.map((d) => d.pullId),
-        collection: CONFIG.morseCollections.packPulls,
+        collection: netCfg.morse.collections.packPulls,
         entryName: battleId,
         receiptContentSha256,
         receiptPayload: battleReceiptPayload,

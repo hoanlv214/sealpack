@@ -9,16 +9,18 @@ import {
   stringToBytes,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { SEALPACK_SLAB_ABI } from "../contracts/SealPackSlabArtifact.js";
 
-const slabChain = defineChain({
-  id: CONFIG.arcChainId,
-  name: "Arc Testnet",
-  nativeCurrency: { name: "USDC", symbol: "USDC", decimals: 18 },
-  rpcUrls: { default: { http: [CONFIG.arcRpcUrl] } },
-  blockExplorers: { default: { name: "ArcScan", url: CONFIG.arcExplorerUrl } },
-});
+function buildSlabChain(netCfg: NetworkRuntimeConfig) {
+  return defineChain({
+    id: netCfg.arc.chainId,
+    name: netCfg.arc.chainName,
+    nativeCurrency: { name: "USDC", symbol: "USDC", decimals: 18 },
+    rpcUrls: { default: { http: netCfg.arc.rpcUrls } },
+    blockExplorers: { default: { name: "ArcScan", url: netCfg.arc.explorerUrl } },
+  });
+}
 
 export interface SlabContractInfo {
   enabled: boolean;
@@ -89,33 +91,41 @@ function normalizeBytes32(raw: string): `0x${string}` {
 }
 
 export class ArcSlabNftService implements IArcSlabNftService {
-  private publicClient = createPublicClient({
-    chain: slabChain,
-    pollingInterval: 350,
-    transport: fallback(
-      CONFIG.arcRpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
-    ),
-  });
+  private readonly netCfg: NetworkRuntimeConfig;
+  private readonly chain: ReturnType<typeof buildSlabChain>;
+  private publicClient;
+
+  constructor(netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
+    this.netCfg = netCfg;
+    this.chain = buildSlabChain(netCfg);
+    this.publicClient = createPublicClient({
+      chain: this.chain,
+      pollingInterval: 350,
+      transport: fallback(
+        this.netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
+      ),
+    });
+  }
 
   private getVaultAccount() {
-    const pk = CONFIG.arcTreasuryPrivateKey;
-    if (!pk) throw new Error("ARC_TREASURY_PRIVATE_KEY is required for on-chain ERC-721 transactions.");
+    const pk = this.netCfg.arc.treasuryPrivateKey;
+    if (!pk) throw new Error("Treasury private key is required for on-chain ERC-721 transactions.");
     return privateKeyToAccount((pk.startsWith("0x") ? pk : `0x${pk}`) as `0x${string}`);
   }
 
   private getContractAddress(): `0x${string}` {
-    const addr = CONFIG.arcSlabContractAddress;
+    const addr = this.netCfg.arc.slabContractAddress;
     if (!addr || !/^0x[0-9a-fA-F]{40}$/.test(addr)) {
-      throw new Error("ARC_SLAB_ERC721_CONTRACT is not configured.");
+      throw new Error(`ERC-721 contract address is not configured for ${this.netCfg.arc.chainName}.`);
     }
     return addr as `0x${string}`;
   }
 
   getContractInfo(): SlabContractInfo {
-    const rawAddr = CONFIG.arcSlabContractAddress;
+    const rawAddr = this.netCfg.arc.slabContractAddress;
     const validAddr = rawAddr && /^0x[0-9a-fA-F]{40}$/.test(rawAddr) ? rawAddr.toLowerCase() : null;
     let vaultCustodian: string | null = null;
-    if (CONFIG.arcTreasuryPrivateKey) {
+    if (this.netCfg.arc.treasuryPrivateKey) {
       try {
         vaultCustodian = this.getVaultAccount().address.toLowerCase();
       } catch {
@@ -126,10 +136,10 @@ export class ArcSlabNftService implements IArcSlabNftService {
       enabled: Boolean(validAddr && vaultCustodian),
       contractAddress: validAddr,
       standard: "ERC-721",
-      blockchainName: "Arc Testnet",
-      chainId: CONFIG.arcChainId,
+      blockchainName: this.netCfg.arc.chainName,
+      chainId: this.netCfg.arc.chainId,
       vaultCustodian,
-      contractExplorerUrl: validAddr ? `${CONFIG.arcExplorerUrl}/address/${validAddr}` : null,
+      contractExplorerUrl: validAddr ? `${this.netCfg.arc.explorerUrl}/address/${validAddr}` : null,
     };
   }
 
@@ -152,9 +162,9 @@ export class ArcSlabNftService implements IArcSlabNftService {
     const contractAddress = this.getContractAddress();
     const walletClient = createWalletClient({
       account,
-      chain: slabChain,
+      chain: this.chain,
       transport: fallback(
-        CONFIG.arcRpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
+        this.netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
       ),
     });
 
@@ -221,9 +231,9 @@ export class ArcSlabNftService implements IArcSlabNftService {
       tokenId: tokenIdStr,
       txHash: txHash.toLowerCase(),
       blockNumber: Number(receipt.blockNumber),
-      explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${txHash}`,
-      tokenExplorerUrl: `${CONFIG.arcExplorerUrl}/token/${contractLower}/instance/${tokenIdStr}`,
-      contractExplorerUrl: `${CONFIG.arcExplorerUrl}/address/${contractLower}`,
+      explorerUrl: `${this.netCfg.arc.explorerUrl}/tx/${txHash}`,
+      tokenExplorerUrl: `${this.netCfg.arc.explorerUrl}/token/${contractLower}/instance/${tokenIdStr}`,
+      contractExplorerUrl: `${this.netCfg.arc.explorerUrl}/address/${contractLower}`,
     };
   }
 
@@ -236,9 +246,9 @@ export class ArcSlabNftService implements IArcSlabNftService {
     const contractAddress = this.getContractAddress();
     const walletClient = createWalletClient({
       account,
-      chain: slabChain,
+      chain: this.chain,
       transport: fallback(
-        CONFIG.arcRpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
+        this.netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
       ),
     });
 
@@ -259,7 +269,7 @@ export class ArcSlabNftService implements IArcSlabNftService {
     return {
       txHash: txHash.toLowerCase(),
       blockNumber: Number(receipt.blockNumber),
-      explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${txHash}`,
+      explorerUrl: `${this.netCfg.arc.explorerUrl}/tx/${txHash}`,
     };
   }
 
@@ -268,9 +278,9 @@ export class ArcSlabNftService implements IArcSlabNftService {
     const contractAddress = this.getContractAddress();
     const walletClient = createWalletClient({
       account,
-      chain: slabChain,
+      chain: this.chain,
       transport: fallback(
-        CONFIG.arcRpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
+        this.netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 25_000, retryCount: 2 })),
       ),
     });
 
@@ -291,7 +301,7 @@ export class ArcSlabNftService implements IArcSlabNftService {
     return {
       txHash: txHash.toLowerCase(),
       blockNumber: Number(receipt.blockNumber),
-      explorerUrl: `${CONFIG.arcExplorerUrl}/tx/${txHash}`,
+      explorerUrl: `${this.netCfg.arc.explorerUrl}/tx/${txHash}`,
     };
   }
 
@@ -344,8 +354,8 @@ export class ArcSlabNftService implements IArcSlabNftService {
       vaultId: prov[2] || null,
       gradingId: prov[3] || null,
       walrusSealSha256: prov[1] || null,
-      contractExplorerUrl: `${CONFIG.arcExplorerUrl}/address/${contractLower}`,
-      tokenExplorerUrl: `${CONFIG.arcExplorerUrl}/token/${contractLower}/instance/${params.tokenId}`,
+      contractExplorerUrl: `${this.netCfg.arc.explorerUrl}/address/${contractLower}`,
+      tokenExplorerUrl: `${this.netCfg.arc.explorerUrl}/token/${contractLower}/instance/${params.tokenId}`,
     };
   }
 }

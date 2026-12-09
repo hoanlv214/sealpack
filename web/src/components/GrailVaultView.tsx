@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { CheckCircle2, ExternalLink, History, Lock, RefreshCw, ShieldAlert, Sparkles, Unlock, Users } from "lucide-react";
+import { useNetwork } from "../context/NetworkContext";
 import type { TreasuryStatus, VaultState } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
@@ -24,6 +25,7 @@ export function GrailVaultView({
   onContributeSponsored,
   onResetVault,
 }: GrailVaultViewProps) {
+  const { networkConfig, isMainnet } = useNetwork();
   const [amount, setAmount] = useState(0.5);
   const [busy, setBusy] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
@@ -210,7 +212,7 @@ export function GrailVaultView({
                   </span>
                 </button>
 
-                {Boolean(walletAddress && treasury?.sponsoredDemoAvailable) ? (
+                {Boolean(!isMainnet && walletAddress && treasury?.sponsoredDemoAvailable) ? (
                   <button
                     type="button"
                     className="btn"
@@ -329,7 +331,7 @@ export function GrailVaultView({
 
           {vault.contributions.length === 0 ? (
             <div style={{ fontSize: 12.5, color: "var(--t3)" }}>
-              Be the first to fund this Grail Vault on Arc Testnet.
+              Be the first to fund this Grail Vault on {networkConfig.arc.chainName}.
             </div>
           ) : (
             <div style={{ display: "grid", gap: 6, maxHeight: 220, overflowY: "auto" }}>

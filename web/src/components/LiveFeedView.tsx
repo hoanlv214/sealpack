@@ -1,4 +1,5 @@
 import { Activity, ArrowLeftRight, ExternalLink, Gift, Layers, PackageOpen, RefreshCw, Swords } from "lucide-react";
+import { useNetwork } from "../context/NetworkContext";
 import type { ActivityCategory, ActivityEventDTO, PullRecord } from "../services/api";
 import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
@@ -37,6 +38,7 @@ export function LiveFeedView({
   onOpenProof,
   onSelectCard,
 }: LiveFeedViewProps) {
+  const { networkConfig } = useNetwork();
   const showUnified = activityEvents.length > 0 || activeCategory !== "all";
 
   return (
@@ -133,7 +135,7 @@ export function LiveFeedView({
 
                   {ev.walrusBlobId && (
                     <a
-                      href={`https://aggregator.walrus-testnet.walrus.space/v1/blobs/${encodeURIComponent(ev.walrusBlobId)}`}
+                      href={`${networkConfig.walrus.aggregatorUrl}/v1/blobs/${encodeURIComponent(ev.walrusBlobId)}`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="btn btn-sm"

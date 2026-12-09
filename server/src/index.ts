@@ -3,7 +3,15 @@ import { pathToFileURL } from "node:url";
 import cors from "cors";
 import express from "express";
 import type { MachineId } from "./catalog/cards.js";
-import { CONFIG } from "./config.js";
+import {
+  CONFIG,
+  buildPublicRuntimeConfig,
+  getNetworkConfig,
+  toPublicNetworkConfig,
+  tryParseNetworkId,
+  type NetworkId,
+  type NetworkRuntimeConfig,
+} from "./config.js";
 import type {
   ActivityCategory,
   BattleMode,
@@ -11,13 +19,43 @@ import type {
   LeaderboardSortBy,
   TradeStatus,
 } from "./db/types.js";
-import { ArcUsdcService } from "./services/arcUsdc.js";
-import { ArcSlabNftService } from "./services/arcSlabNft.js";
+import { ArcUsdcService, type IArcUsdcService } from "./services/arcUsdc.js";
+import { ArcSlabNftService, type IArcSlabNftService } from "./services/arcSlabNft.js";
 import { GeminiScoutService, type ScoutContext } from "./services/geminiScout.js";
-import { MorseWalrusService } from "./services/morseWalrus.js";
+import { MorseWalrusService, type IMorseWalrusService } from "./services/morseWalrus.js";
 import { buildScoutSnapshot } from "./services/scoutAnalytics.js";
 import { SealPackStore } from "./services/store.js";
 import { WalletAuthService } from "./services/walletAuth.js";
+
+export interface NetworkRuntimeContext {
+  networkId: NetworkId;
+  config: NetworkRuntimeConfig;
+  arc: IArcUsdcService;
+  morse: IMorseWalrusService;
+  slabNft: IArcSlabNftService;
+  store: SealPackStore;
+  walletAuth: WalletAuthService;
+  geminiScout: GeminiScoutService;
+}
+
+function buildNetworkContext(netCfg: NetworkRuntimeConfig): NetworkRuntimeContext {
+  const arc = new ArcUsdcService(netCfg);
+  const morse = new MorseWalrusService(netCfg);
+  const slabNft = new ArcSlabNftService(netCfg);
+  const store = new SealPackStore({ arc, morse, slabNft, networkConfig: netCfg });
+  const walletAuth = new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId);
+  const geminiScout = new GeminiScoutService({ store });
+  return {
+    networkId: netCfg.id,
+    config: netCfg,
+    arc,
+    morse,
+    slabNft,
+    store,
+    walletAuth,
+    geminiScout,
+  };
+}
 
 function createBoundedRateLimiter(opts: {
   maxHits: number;
@@ -54,26 +92,105 @@ function createBoundedRateLimiter(opts: {
 }
 
 export function createApp(customDeps?: {
-  arc?: ArcUsdcService;
-  morse?: MorseWalrusService;
-  slabNft?: ArcSlabNftService;
+  arc?: IArcUsdcService;
+  morse?: IMorseWalrusService;
+  slabNft?: IArcSlabNftService;
   store?: SealPackStore;
   walletAuth?: WalletAuthService;
   geminiScout?: GeminiScoutService;
   requireWalletAuth?: boolean;
+  defaultNetwork?: NetworkId;
+  networkContexts?: Partial<Record<NetworkId, NetworkRuntimeContext>>;
 }) {
-  const arc = customDeps?.arc || new ArcUsdcService();
-  const morse = customDeps?.morse || new MorseWalrusService();
-  const slabNft = customDeps?.slabNft || new ArcSlabNftService();
-  const store = customDeps?.store || new SealPackStore({ arc, morse, slabNft });
-  const walletAuth = customDeps?.walletAuth || new WalletAuthService(() => store.getRawPool());
-  const geminiScout = customDeps?.geminiScout || new GeminiScoutService({ store });
+  const defaultNetwork = customDeps?.defaultNetwork ?? CONFIG.defaultNetwork;
+  const hasSingleInjectedDeps = Boolean(
+    customDeps &&
+      !customDeps.networkContexts &&
+      (customDeps.arc ||
+        customDeps.morse ||
+        customDeps.slabNft ||
+        customDeps.store ||
+        customDeps.walletAuth ||
+        customDeps.geminiScout),
+  );
+
+  let contexts: Record<NetworkId, NetworkRuntimeContext>;
+  if (customDeps?.networkContexts) {
+    contexts = {
+      testnet: customDeps.networkContexts.testnet || buildNetworkContext(getNetworkConfig("testnet")),
+      mainnet: customDeps.networkContexts.mainnet || buildNetworkContext(getNetworkConfig("mainnet")),
+    };
+  } else if (hasSingleInjectedDeps) {
+    const netCfg = getNetworkConfig(defaultNetwork);
+    const arc = customDeps?.arc || new ArcUsdcService(netCfg);
+    const morse = customDeps?.morse || new MorseWalrusService(netCfg);
+    const slabNft = customDeps?.slabNft || new ArcSlabNftService(netCfg);
+    const store = customDeps?.store || new SealPackStore({ arc, morse, slabNft, networkConfig: netCfg });
+    const walletAuth = customDeps?.walletAuth || new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId);
+    const geminiScout = customDeps?.geminiScout || new GeminiScoutService({ store });
+    const injectedCtx: NetworkRuntimeContext = {
+      networkId: defaultNetwork,
+      config: netCfg,
+      arc,
+      morse,
+      slabNft,
+      store,
+      walletAuth,
+      geminiScout,
+    };
+    contexts = { testnet: injectedCtx, mainnet: injectedCtx };
+  } else {
+    contexts = {
+      testnet: buildNetworkContext(getNetworkConfig("testnet")),
+      mainnet: buildNetworkContext(getNetworkConfig("mainnet")),
+    };
+  }
+
+  const defaultCtx = contexts[defaultNetwork];
+  const { store, arc, morse, slabNft, geminiScout } = defaultCtx;
   const enforceAuth = customDeps?.requireWalletAuth ?? CONFIG.requireWalletAuth;
 
   const app = express();
   app.set("trust proxy", CONFIG.trustProxy === "false" ? false : Number(CONFIG.trustProxy) || 1);
-  app.use(cors());
+  app.use(
+    cors(
+      CONFIG.corsAllowedOrigins.length > 0
+        ? {
+            origin: (origin, callback) => {
+              if (!origin) {
+                callback(null, true);
+                return;
+              }
+              const normalized = origin.trim().replace(/\/$/, "");
+              if (CONFIG.corsAllowedOrigins.includes(normalized)) {
+                callback(null, true);
+                return;
+              }
+              callback(new Error(`Origin ${origin} not allowed by CORS`));
+            },
+          }
+        : undefined,
+    ),
+  );
   app.use(express.json({ limit: "1mb" }));
+
+  // Public runtime network & contract discovery endpoint (strictly zero secrets)
+  app.get("/api/config", (_req, res) => {
+    const publicConfig = buildPublicRuntimeConfig((id) => {
+      const ctx = contexts[id];
+      const slabInfo = ctx.slabNft.getContractInfo();
+      const rawTreasury = ctx.arc.getTreasuryAddress?.() || "";
+      const treasuryAddress =
+        rawTreasury && rawTreasury !== "0x0000000000000000000000000000000000000000" ? rawTreasury : "";
+      return {
+        treasuryAddress,
+        morseConfigured: Boolean(ctx.config.morse.privateKey),
+        publicationId: ctx.config.morse.publicationId || null,
+        slabContractAddress: slabInfo.contractAddress,
+      };
+    });
+    res.json({ ok: true, ...publicConfig });
+  });
 
   const rateLimitWrite = createBoundedRateLimiter({
     maxHits: 25,
@@ -134,16 +251,50 @@ export function createApp(customDeps?: {
     next();
   };
 
-  type AuthedRequest = express.Request & { authWallet?: string; isAdminAuth?: boolean };
+  type NetRequest = express.Request & { netCtx?: NetworkRuntimeContext };
+  type AuthedRequest = NetRequest & { authWallet?: string; isAdminAuth?: boolean };
+  const ctxOf = (req: express.Request): NetworkRuntimeContext =>
+    (req as NetRequest).netCtx || defaultCtx;
+
+  app.use("/api", (req, res, next) => {
+    const rawHeader = req.header("x-sealpack-network");
+    const rawQuery = typeof req.query.network === "string" ? req.query.network : undefined;
+    const raw = rawHeader !== undefined && rawHeader.trim() !== "" ? rawHeader : rawQuery;
+    let selectedCtx: NetworkRuntimeContext = defaultCtx;
+    if (raw !== undefined && String(raw).trim() !== "") {
+      const parsed = tryParseNetworkId(raw);
+      if (!parsed) {
+        res.status(400).json({
+          ok: false,
+          code: "INVALID_NETWORK",
+          error: `Unsupported network "${String(raw)}". Expected "testnet" or "mainnet".`,
+        });
+        return;
+      }
+      selectedCtx = contexts[parsed];
+    }
+    if (selectedCtx.config.isMainnet && !selectedCtx.config.enabled) {
+      res.status(503).json({
+        ok: false,
+        code: "MAINNET_COMING_SOON",
+        error: "Arc + Walrus Mainnet is temporarily disabled pending SealPackSlab smart contract security audit.",
+      });
+      return;
+    }
+    (req as NetRequest).netCtx = selectedCtx;
+    next();
+  });
 
   const requireWalletAuth = (
     getTargetWallet?: (req: express.Request) => string | undefined,
     options?: { allowAdminKey?: boolean },
   ): express.RequestHandler => {
-    return async (req: AuthedRequest, res, next) => {
+    return async (req: express.Request, res, next) => {
+      const nReq = req as AuthedRequest;
+      const ctx = ctxOf(req);
       const adminHeader = String(req.header("x-admin-key") || "").trim();
       if (options?.allowAdminKey && CONFIG.adminApiKey && adminHeader && adminHeader === CONFIG.adminApiKey) {
-        req.isAdminAuth = true;
+        nReq.isAdminAuth = true;
         next();
         return;
       }
@@ -152,8 +303,8 @@ export function createApp(customDeps?: {
         return;
       }
       try {
-        await store.ensureInitialized();
-        const authWallet = await walletAuth.verifyBearerToken(req.header("authorization"));
+        await ctx.store.ensureInitialized();
+        const authWallet = await ctx.walletAuth.verifyBearerToken(req.header("authorization"));
         if (!authWallet) {
           res.status(401).json({
             ok: false,
@@ -174,7 +325,7 @@ export function createApp(customDeps?: {
             return;
           }
         }
-        req.authWallet = authWallet;
+        nReq.authWallet = authWallet;
         next();
       } catch (err) {
         res.status(401).json({
@@ -191,7 +342,16 @@ export function createApp(customDeps?: {
   ): express.RequestHandler => {
     const authGuard = requireWalletAuth(getTargetWallet, { allowAdminKey: true });
     return (req, res, next) => {
-      if (!req.body?.demoSponsored || CONFIG.allowPublicSponsoredDemo) {
+      const ctx = ctxOf(req);
+      if (req.body?.demoSponsored && ctx.config.isMainnet) {
+        res.status(403).json({
+          ok: false,
+          code: "MAINNET_SPONSORED_DISABLED",
+          error: "Sponsored demo execution is strictly disabled on Arc + Walrus Mainnet.",
+        });
+        return;
+      }
+      if (!req.body?.demoSponsored || ctx.config.arc.allowPublicSponsoredDemo) {
         next();
         return;
       }
@@ -201,9 +361,10 @@ export function createApp(customDeps?: {
 
   app.post("/api/auth/nonce", rateLimitAuth, async (req, res) => {
     try {
-      await store.ensureInitialized();
+      const ctx = ctxOf(req);
+      await ctx.store.ensureInitialized();
       const { wallet } = req.body || {};
-      const issued = await walletAuth.issueNonce(String(wallet || ""));
+      const issued = await ctx.walletAuth.issueNonce(String(wallet || ""));
       res.json({ ok: true, ...issued });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -212,9 +373,10 @@ export function createApp(customDeps?: {
 
   app.post("/api/auth/verify", rateLimitAuth, async (req, res) => {
     try {
-      await store.ensureInitialized();
+      const ctx = ctxOf(req);
+      await ctx.store.ensureInitialized();
       const { wallet, nonce, signature } = req.body || {};
-      const session = await walletAuth.verifySignature({
+      const session = await ctx.walletAuth.verifySignature({
         wallet: String(wallet || ""),
         nonce: String(nonce || ""),
         signature: String(signature || ""),
@@ -227,8 +389,9 @@ export function createApp(customDeps?: {
 
   app.post("/api/auth/logout", async (req, res) => {
     try {
-      await store.ensureInitialized();
-      await walletAuth.revokeToken(req.header("authorization"));
+      const ctx = ctxOf(req);
+      await ctx.store.ensureInitialized();
+      await ctx.walletAuth.revokeToken(req.header("authorization"));
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -237,25 +400,39 @@ export function createApp(customDeps?: {
 
   app.get("/api/auth/me", async (req, res) => {
     try {
-      await store.ensureInitialized();
-      const wallet = await walletAuth.verifyBearerToken(req.header("authorization"));
+      const ctx = ctxOf(req);
+      await ctx.store.ensureInitialized();
+      const wallet = await ctx.walletAuth.verifyBearerToken(req.header("authorization"));
       res.json({ ok: true, authenticated: Boolean(wallet), wallet });
     } catch {
       res.json({ ok: true, authenticated: false, wallet: null });
     }
   });
 
-  app.get("/api/health", async (_req, res) => {
+  app.get("/api/health", async (req, res) => {
     try {
-      await store.ensureInitialized();
+      const ctx = ctxOf(req);
+      await ctx.store.ensureInitialized();
       const [treasury, morseStatus, storage] = await Promise.all([
-        arc.getTreasuryInfo(),
-        morse.getStatus(),
-        store.getStorageHealth(),
+        ctx.arc.getTreasuryInfo(),
+        ctx.morse.getStatus(),
+        ctx.store.getStorageHealth(),
       ]);
+      const slabInfo = ctx.slabNft.getContractInfo();
+      const rawTreasury = treasury.treasuryAddress || "";
+      const cleanTreasury =
+        rawTreasury && rawTreasury !== "0x0000000000000000000000000000000000000000" ? rawTreasury : "";
       res.json({
         ok: true,
         service: "sealpack",
+        network: ctx.networkId,
+        networkConfig: toPublicNetworkConfig(ctx.config, {
+          treasuryAddress: cleanTreasury,
+          morseConfigured: Boolean(ctx.config.morse.privateKey),
+          publicationId: morseStatus.publicationId || ctx.config.morse.publicationId || null,
+          sponsoredDemoAvailable: treasury.sponsoredDemoAvailable,
+          slabContractAddress: slabInfo.contractAddress,
+        }),
         storage,
         treasury,
         morse: morseStatus,
@@ -265,9 +442,10 @@ export function createApp(customDeps?: {
     }
   });
 
-  app.get("/api/machines", async (_req, res) => {
+  app.get("/api/machines", async (req, res) => {
     try {
-      const machines = await store.getMachinesSummary();
+      const ctx = ctxOf(req);
+      const machines = await ctx.store.getMachinesSummary();
       res.json({ ok: true, machines });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -276,7 +454,8 @@ export function createApp(customDeps?: {
 
   app.get("/api/machines/:id/manifest", async (req, res) => {
     try {
-      const manifest = await store.getMachineManifest(req.params.id as MachineId);
+      const ctx = ctxOf(req);
+      const manifest = await ctx.store.getMachineManifest(req.params.id as MachineId);
       res.json({ ok: true, manifest });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -291,8 +470,9 @@ export function createApp(customDeps?: {
     requireSponsoredAuth((req) => req.body?.playerWallet),
     async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const { machineId, txHash, playerWallet, quantity, turboAutoBuyback, demoSponsored } = req.body || {};
-      const result = await store.ripPack({
+      const result = await ctx.store.ripPack({
         machineId,
         txHash,
         playerWallet,
@@ -313,8 +493,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.playerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { pullIds, playerWallet } = req.body || {};
-        const result = await store.buybackBatch({
+        const result = await ctx.store.buybackBatch({
           pullIds: Array.isArray(pullIds) ? pullIds.map(String) : [],
           playerWallet: String(playerWallet || ""),
         });
@@ -332,8 +513,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.playerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { playerWallet } = req.body || {};
-        const pull = await store.buybackPull({
+        const pull = await ctx.store.buybackPull({
           pullId: String(req.params.pullId || ""),
           playerWallet: String(playerWallet || ""),
         });
@@ -347,7 +529,8 @@ export function createApp(customDeps?: {
 
   app.get("/api/collection/:wallet", async (req, res) => {
     try {
-      const col = await store.getCollection(req.params.wallet);
+      const ctx = ctxOf(req);
+      const col = await ctx.store.getCollection(req.params.wallet);
       res.json({ ok: true, ...col });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -356,8 +539,9 @@ export function createApp(customDeps?: {
 
   app.get("/api/feed", async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const limit = Number(req.query.limit || 40);
-      const items = await store.getFeed(limit);
+      const items = await ctx.store.getFeed(limit);
       res.json({ ok: true, items });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -366,8 +550,9 @@ export function createApp(customDeps?: {
 
   app.get("/api/verify/:pullId", async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const viewerWallet = typeof req.query.wallet === "string" ? req.query.wallet : undefined;
-      const result = await store.verifyPull(req.params.pullId, viewerWallet);
+      const result = await ctx.store.verifyPull(req.params.pullId, viewerWallet);
       res.json({ ok: true, ...result });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -377,7 +562,8 @@ export function createApp(customDeps?: {
 
   app.get("/api/collection/:wallet/binder", async (req, res) => {
     try {
-      const binder = await store.getBinder(req.params.wallet);
+      const ctx = ctxOf(req);
+      const binder = await ctx.store.getBinder(req.params.wallet);
       res.json({ ok: true, ...binder });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -386,10 +572,11 @@ export function createApp(customDeps?: {
 
   app.get("/api/cards/:cardInstanceId", async (req, res) => {
     try {
-      const card = await store.getCardDetail(req.params.cardInstanceId);
+      const ctx = ctxOf(req);
+      const card = await ctx.store.getCardDetail(req.params.cardInstanceId);
       const wallet = typeof req.query.wallet === "string" ? req.query.wallet : "";
       const viewerVerifyXpClaimed = wallet
-        ? await store.hasViewerClaimedVerifyXp(card.cardInstanceId, wallet)
+        ? await ctx.store.hasViewerClaimedVerifyXp(card.cardInstanceId, wallet)
         : false;
       res.json({ ok: true, card, viewerVerifyXpClaimed });
     } catch (err) {
@@ -400,7 +587,8 @@ export function createApp(customDeps?: {
 
   app.get("/api/progression/:wallet", async (req, res) => {
     try {
-      const progression = await store.getProgression(req.params.wallet);
+      const ctx = ctxOf(req);
+      const progression = await ctx.store.getProgression(req.params.wallet);
       res.json({ ok: true, ...progression });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -413,8 +601,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.playerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { playerWallet } = req.body || {};
-        const result = await store.claimMission(String(playerWallet || ""), String(req.params.missionId || ""));
+        const result = await ctx.store.claimMission(String(playerWallet || ""), String(req.params.missionId || ""));
         res.json({ ok: true, ...result });
       } catch (err) {
         res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -428,8 +617,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.playerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { playerWallet, cosmeticId } = req.body || {};
-        const progression = await store.equipCosmetic(String(playerWallet || ""), String(cosmeticId || ""));
+        const progression = await ctx.store.equipCosmetic(String(playerWallet || ""), String(cosmeticId || ""));
         res.json({ ok: true, ...progression });
       } catch (err) {
         res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -437,9 +627,10 @@ export function createApp(customDeps?: {
     },
   );
 
-  app.get("/api/vaults", async (_req, res) => {
+  app.get("/api/vaults", async (req, res) => {
     try {
-      const data = await store.getVaults();
+      const ctx = ctxOf(req);
+      const data = await ctx.store.getVaults();
       res.json({ ok: true, ...data });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -453,8 +644,9 @@ export function createApp(customDeps?: {
     requireSponsoredAuth((req) => req.body?.contributorWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { contributorWallet, txHash, amountUsdc, demoSponsored } = req.body || {};
-        const vault = await store.contributeVault({
+        const vault = await ctx.store.contributeVault({
           vaultId: String(req.params.vaultId || ""),
           contributorWallet: String(contributorWallet || ""),
           txHash,
@@ -472,11 +664,12 @@ export function createApp(customDeps?: {
     "/api/vaults/reset",
     rateLimitWrite,
     requireWalletAuth(undefined, { allowAdminKey: true }),
-    async (req: AuthedRequest, res) => {
+    async (req, res) => {
       try {
-        const vault = await store.resetVault({
-          wallet: req.authWallet,
-          isAdmin: Boolean(req.isAdminAuth),
+        const aReq = req as AuthedRequest;
+        const vault = await ctxOf(req).store.resetVault({
+          wallet: aReq.authWallet,
+          isAdmin: Boolean(aReq.isAdminAuth),
         });
         res.json({ ok: true, vault });
       } catch (err) {
@@ -488,8 +681,9 @@ export function createApp(customDeps?: {
   // P1: Pack Battles & Collector Leaderboard
   app.get("/api/battles", async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const limit = req.query.limit ? Number(req.query.limit) : 30;
-      const battles = await store.listBattles(limit);
+      const battles = await ctx.store.listBattles(limit);
       res.json({ ok: true, battles });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -498,7 +692,8 @@ export function createApp(customDeps?: {
 
   app.get("/api/battles/:battleId", async (req, res) => {
     try {
-      const battle = await store.getBattleDetail(String(req.params.battleId || ""));
+      const ctx = ctxOf(req);
+      const battle = await ctx.store.getBattleDetail(String(req.params.battleId || ""));
       res.json({ ok: true, battle });
     } catch (err) {
       res.status(404).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -512,9 +707,10 @@ export function createApp(customDeps?: {
     requireSponsoredAuth((req) => req.body?.playerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { machineId, mode, winRule, packsPerPlayer, playerWallet, txHash, demoSponsored, fillWithBot } =
           req.body || {};
-        const battle = await store.createBattle({
+        const battle = await ctx.store.createBattle({
           machineId: machineId as MachineId,
           mode: String(mode || "1V1").toUpperCase() as BattleMode,
           winRule: winRule ? (String(winRule).toUpperCase() as BattleWinRule) : undefined,
@@ -538,8 +734,9 @@ export function createApp(customDeps?: {
     requireSponsoredAuth((req) => req.body?.playerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { playerWallet, txHash, demoSponsored } = req.body || {};
-        const battle = await store.joinBattle({
+        const battle = await ctx.store.joinBattle({
           battleId: String(req.params.battleId || ""),
           playerWallet: String(playerWallet || ""),
           txHash: txHash ? String(txHash) : undefined,
@@ -556,11 +753,12 @@ export function createApp(customDeps?: {
     "/api/battles/:battleId/fill-bots",
     rateLimitWrite,
     requireWalletAuth(undefined, { allowAdminKey: true }),
-    async (req: AuthedRequest, res) => {
+    async (req, res) => {
       try {
-        const battle = await store.fillBattleBots(
+        const aReq = req as AuthedRequest;
+        const battle = await ctxOf(req).store.fillBattleBots(
           String(req.params.battleId || ""),
-          req.isAdminAuth ? undefined : req.authWallet,
+          aReq.isAdminAuth ? undefined : aReq.authWallet,
         );
         res.json({ ok: true, battle });
       } catch (err) {
@@ -571,10 +769,11 @@ export function createApp(customDeps?: {
 
   app.get("/api/leaderboard", async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const sortBy = req.query.sortBy ? (String(req.query.sortBy) as LeaderboardSortBy) : "score";
       const limit = req.query.limit ? Number(req.query.limit) : 50;
       const viewerWallet = req.query.wallet ? String(req.query.wallet) : undefined;
-      const leaderboard = await store.getLeaderboard({ sortBy, limit, viewerWallet });
+      const leaderboard = await ctx.store.getLeaderboard({ sortBy, limit, viewerWallet });
       res.json({ ok: true, ...leaderboard });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -585,9 +784,10 @@ export function createApp(customDeps?: {
 
   app.get("/api/gifts", async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const wallet = req.query.wallet ? String(req.query.wallet) : undefined;
       const limit = req.query.limit ? Number(req.query.limit) : 40;
-      const gifts = await store.listGifts({ wallet, limit });
+      const gifts = await ctx.store.listGifts({ wallet, limit });
       res.json({ ok: true, gifts });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -601,9 +801,10 @@ export function createApp(customDeps?: {
     requireSponsoredAuth((req) => req.body?.senderWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { machineId, quantity, senderWallet, recipientWallet, message, txHash, demoSponsored } =
           req.body || {};
-        const gift = await store.createGiftPack({
+        const gift = await ctx.store.createGiftPack({
           machineId: String(machineId || "") as MachineId,
           quantity: quantity !== undefined ? Number(quantity) : 1,
           senderWallet: String(senderWallet || ""),
@@ -625,8 +826,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.claimerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { claimerWallet } = req.body || {};
-        const gift = await store.claimGiftPack({
+        const gift = await ctx.store.claimGiftPack({
           giftId: String(req.params.giftId || ""),
           claimerWallet: String(claimerWallet || ""),
         });
@@ -643,8 +845,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.senderWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { senderWallet } = req.body || {};
-        const gift = await store.cancelGiftPack({
+        const gift = await ctx.store.cancelGiftPack({
           giftId: String(req.params.giftId || ""),
           senderWallet: String(senderWallet || ""),
         });
@@ -657,10 +860,11 @@ export function createApp(customDeps?: {
 
   app.get("/api/trades", async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const wallet = req.query.wallet ? String(req.query.wallet) : undefined;
       const status = req.query.status ? (String(req.query.status) as TradeStatus) : undefined;
       const limit = req.query.limit ? Number(req.query.limit) : 40;
-      const trades = await store.listTrades({ wallet, status, limit });
+      const trades = await ctx.store.listTrades({ wallet, status, limit });
       res.json({ ok: true, trades });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -673,9 +877,10 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.proposerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { proposerWallet, counterpartyWallet, offeredCardIds, requestedCardIds, note } =
           req.body || {};
-        const trade = await store.createTradeOffer({
+        const trade = await ctx.store.createTradeOffer({
           proposerWallet: String(proposerWallet || ""),
           counterpartyWallet: String(counterpartyWallet || ""),
           offeredCardIds: Array.isArray(offeredCardIds) ? offeredCardIds.map(String) : [],
@@ -695,8 +900,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.counterpartyWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { counterpartyWallet } = req.body || {};
-        const trade = await store.acceptTradeOffer({
+        const trade = await ctx.store.acceptTradeOffer({
           tradeId: String(req.params.tradeId || ""),
           counterpartyWallet: String(counterpartyWallet || ""),
         });
@@ -713,8 +919,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.actorWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { actorWallet } = req.body || {};
-        const trade = await store.cancelTradeOffer({
+        const trade = await ctx.store.cancelTradeOffer({
           tradeId: String(req.params.tradeId || ""),
           actorWallet: String(actorWallet || ""),
         });
@@ -727,11 +934,12 @@ export function createApp(customDeps?: {
 
   app.get("/api/activity", async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const category = req.query.category
         ? (String(req.query.category) as ActivityCategory)
         : "all";
       const limit = req.query.limit ? Number(req.query.limit) : 50;
-      const events = await store.getActivityFeed({ category, limit });
+      const events = await ctx.store.getActivityFeed({ category, limit });
       res.json({ ok: true, events });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -740,13 +948,15 @@ export function createApp(customDeps?: {
 
   // ===== P3: On-Chain Arc ERC-721 Graded Slabs =====
 
-  app.get("/api/nft/contract", (_req, res) => {
-    res.json({ ok: true, contract: store.getSlabContractInfo() });
+  app.get("/api/nft/contract", (req, res) => {
+    const ctx = ctxOf(req);
+    res.json({ ok: true, contract: ctx.store.getSlabContractInfo() });
   });
 
   app.get("/api/nft/metadata/:tokenIdOrCardId", async (req, res) => {
     try {
-      const metadata = await store.getNftMetadata(String(req.params.tokenIdOrCardId || ""));
+      const ctx = ctxOf(req);
+      const metadata = await ctx.store.getNftMetadata(String(req.params.tokenIdOrCardId || ""));
       if (!metadata) {
         res.status(404).json({ error: "Token metadata not found" });
         return;
@@ -761,11 +971,12 @@ export function createApp(customDeps?: {
     "/api/cards/:cardInstanceId/mint",
     rateLimitWrite,
     requireWalletAuth(undefined, { allowAdminKey: true }),
-    async (req: AuthedRequest, res) => {
+    async (req, res) => {
       try {
-        const card = await store.mintCardOnChain(
+        const aReq = req as AuthedRequest;
+        const card = await ctxOf(req).store.mintCardOnChain(
           String(req.params.cardInstanceId || ""),
-          req.isAdminAuth ? undefined : req.authWallet,
+          aReq.isAdminAuth ? undefined : aReq.authWallet,
         );
         res.json({ ok: true, card });
       } catch (err) {
@@ -780,8 +991,9 @@ export function createApp(customDeps?: {
     requireWalletAuth((req) => req.body?.ownerWallet),
     async (req, res) => {
       try {
+        const ctx = ctxOf(req);
         const { ownerWallet, recipientWallet } = req.body || {};
-        const card = await store.withdrawCardOnChain({
+        const card = await ctx.store.withdrawCardOnChain({
           cardInstanceId: String(req.params.cardInstanceId || ""),
           ownerWallet: String(ownerWallet || ""),
           recipientWallet: recipientWallet ? String(recipientWallet) : undefined,
@@ -795,7 +1007,8 @@ export function createApp(customDeps?: {
 
   app.get("/api/cards/:cardInstanceId/onchain", async (req, res) => {
     try {
-      const verification = await store.verifyCardOnChain(String(req.params.cardInstanceId || ""));
+      const ctx = ctxOf(req);
+      const verification = await ctx.store.verifyCardOnChain(String(req.params.cardInstanceId || ""));
       res.json({ ok: true, verification });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -803,12 +1016,14 @@ export function createApp(customDeps?: {
   });
 
   // Read-only AI Pack Scout & Collector Copilot endpoints
-  app.get("/api/ai/scout/status", (_req, res) => {
-    res.json({ ok: true, ...geminiScout.getStatus() });
+  app.get("/api/ai/scout/status", (req, res) => {
+    const ctx = ctxOf(req);
+    res.json({ ok: true, ...ctx.geminiScout.getStatus() });
   });
 
   app.get("/api/ai/scout/snapshot", async (req, res) => {
     try {
+      const ctx = ctxOf(req);
       const wallet = typeof req.query.wallet === "string" ? req.query.wallet.trim() : undefined;
       const rawMachine =
         typeof req.query.machineId === "string" ? req.query.machineId.trim().toLowerCase() : undefined;
@@ -818,7 +1033,7 @@ export function createApp(customDeps?: {
           : undefined;
       const pullId = typeof req.query.pullId === "string" ? req.query.pullId.trim() : undefined;
 
-      const snapshot = await buildScoutSnapshot(store, { wallet, machineId, pullId });
+      const snapshot = await buildScoutSnapshot(ctx.store, { wallet, machineId, pullId });
       res.json({ ok: true, snapshot });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -826,6 +1041,7 @@ export function createApp(customDeps?: {
   });
 
   app.post("/api/ai/scout/chat", rateLimitScout, async (req, res) => {
+    const ctx = ctxOf(req);
     const body = req.body || {};
     const message = typeof body.message === "string" ? body.message.trim() : "";
     if (!message) {
@@ -836,7 +1052,7 @@ export function createApp(customDeps?: {
       res.status(400).json({ ok: false, error: "message exceeds 2000 character limit." });
       return;
     }
-    if (!geminiScout.isEnabled()) {
+    if (!ctx.geminiScout.isEnabled()) {
       res.status(503).json({
         ok: false,
         code: "GEMINI_API_KEY_MISSING",
@@ -882,7 +1098,7 @@ export function createApp(customDeps?: {
     };
 
     try {
-      await geminiScout.streamChat(
+      await ctx.geminiScout.streamChat(
         { message, previousInteractionId, context },
         writeSse,
         controller.signal,
@@ -902,7 +1118,7 @@ export function createApp(customDeps?: {
     }
   });
 
-  return { app, store, arc, morse, slabNft, geminiScout };
+  return { app, store, arc, morse, slabNft, geminiScout, contexts };
 }
 
 const isEntrypoint = Boolean(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url);
@@ -915,8 +1131,8 @@ if (isEntrypoint) {
         await store.ensureInitialized();
         const storage = await store.getStorageHealth();
         console.log(`[SealPack] Storage backend: ${storage.backend} (${storage.target})`);
-        app.listen(CONFIG.port, "127.0.0.1", () => {
-          console.log(`[SealPack] API listening on http://127.0.0.1:${CONFIG.port}`);
+        app.listen(CONFIG.port, CONFIG.host, () => {
+          console.log(`[SealPack] API listening on http://${CONFIG.host}:${CONFIG.port}`);
         });
         return;
       } catch (err) {

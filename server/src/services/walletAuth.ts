@@ -26,7 +26,10 @@ export class WalletAuthService {
   private memNonces = new Map<string, MemoryNonce>();
   private memSessions = new Map<string, MemorySession>();
 
-  constructor(private readonly getPool: () => Pool | null) {}
+  constructor(
+    private readonly getPool: () => Pool | null,
+    private readonly chainId: number = CONFIG.arcChainId,
+  ) {}
 
   private normalizeWallet(wallet: string): `0x${string}` {
     const clean = String(wallet || "").trim();
@@ -40,7 +43,7 @@ export class WalletAuthService {
     return [
       "SealPack Vault Sign-In",
       `Wallet: ${wallet.toLowerCase()}`,
-      `Chain ID: ${CONFIG.arcChainId}`,
+      `Chain ID: ${this.chainId}`,
       `Nonce: ${nonce}`,
       `Issued At: ${issuedAt}`,
     ].join("\n");

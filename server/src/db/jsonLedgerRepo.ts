@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { P0_COLLECTIONS, getAllCollectionCardSeeds, type RarityTier } from "../catalog/cards.js";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import {
   computeCardIndividualScoreV1,
   computeCollectionScoreV1,
@@ -36,6 +36,11 @@ export function resolveJsonPullFundingSource(pull: PullRecord): CardFundingSourc
  * Stateful in-memory P0 companion for JsonFileRepository (used strictly in offline unit tests).
  */
 export class JsonP0StoreHelper {
+  private readonly netCfg: NetworkRuntimeConfig;
+
+  constructor(netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
+    this.netCfg = netCfg;
+  }
   private payouts = new Map<string, PayoutRecordSummary>();
   private activeCardPayout = new Map<string, string>();
   private ownershipEvents = new Map<string, OwnershipEventDTO[]>();
@@ -582,13 +587,13 @@ export class JsonP0StoreHelper {
       parallelLabel: pull.card.rarity === "mythic" ? "Grail Gold Foil" : "Base",
       releaseYear: 2026,
       nftStandard: "ERC-721",
-      blockchainName: "Arc Testnet",
-      chainId: CONFIG.arcChainId,
-      tokenUri: `${CONFIG.publicApiBaseUrl}/api/nft/metadata/${encodeURIComponent(pull.pullId)}`,
+      blockchainName: this.netCfg.arc.chainName,
+      chainId: this.netCfg.arc.chainId,
+      tokenUri: `/api/nft/metadata/${encodeURIComponent(pull.pullId)}`,
       mintExplorerUrl: null,
       tokenExplorerUrl: null,
-      contractExplorerUrl: CONFIG.arcSlabContractAddress
-        ? `${CONFIG.arcExplorerUrl}/address/${CONFIG.arcSlabContractAddress.toLowerCase()}`
+      contractExplorerUrl: this.netCfg.arc.slabContractAddress
+        ? `${this.netCfg.arc.explorerUrl}/address/${this.netCfg.arc.slabContractAddress.toLowerCase()}`
         : null,
       withdrawTxHash: null,
       withdrawExplorerUrl: null,
@@ -646,7 +651,7 @@ export class JsonP0StoreHelper {
           walrusUrl: pull.walrusPullProof?.walrusUrl || null,
           mode: pull.walrusPullProof?.mode || "local_staged",
           entryName: pull.walrusPullProof?.entryName || pull.pullId,
-          collectionName: pull.walrusPullProof?.collection || CONFIG.morseCollections.packPulls,
+          collectionName: pull.walrusPullProof?.collection || this.netCfg.morse.collections.packPulls,
           verifiedAt: null,
           createdAt: pull.createdAt,
         },

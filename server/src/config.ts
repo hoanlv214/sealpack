@@ -39,12 +39,18 @@ function idxVal(line: string, eqIdx: number): number {
 
 loadDotEnv();
 
-const primaryArcRpc = String(process.env.ARC_RPC_URL || "https://arc-testnet.drpc.org").trim();
-const defaultArcRpcs = [
-  primaryArcRpc,
-  "https://arc-testnet.drpc.org",
-  "https://arc-testnet-rpc.publicnode.com",
-].filter((url, idx, arr) => Boolean(url) && arr.indexOf(url) === idx);
+export type NetworkId = "testnet" | "mainnet";
+
+export function tryParseNetworkId(raw: unknown): NetworkId | null {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean) return null;
+  if (clean === "testnet" || clean === "mainnet") return clean;
+  return null;
+}
+
+export function parseNetworkId(raw: unknown, fallback: NetworkId = "testnet"): NetworkId {
+  return tryParseNetworkId(raw) ?? fallback;
+}
 
 export function resolveGeminiModel(rawModel?: string): string {
   const candidate = String(rawModel || "gemini-4-hydrogen").trim() || "gemini-4-hydrogen";
@@ -57,38 +63,419 @@ export function resolveGeminiModel(rawModel?: string): string {
   return candidate;
 }
 
-export const CONFIG = {
-  port: Number(process.env.PORT || 4100),
-  databaseUrl: String(process.env.DATABASE_URL || process.env.POSTGRES_URL || "").trim(),
-  databaseUrlUnpooled: String(process.env.DATABASE_URL_UNPOOLED || "").trim(),
-  arcRpcUrl: defaultArcRpcs[0],
-  arcRpcUrls: defaultArcRpcs,
-  arcChainId: Number(process.env.ARC_CHAIN_ID || 5042002),
-  arcUsdcAddress: String(process.env.ARC_USDC_ADDRESS || "0x3600000000000000000000000000000000000000").trim() as `0x${string}`,
-  arcExplorerUrl: String(process.env.ARC_EXPLORER_URL || "https://testnet.arcscan.app").trim().replace(/\/$/, ""),
-  arcTreasuryPrivateKey: String(process.env.ARC_TREASURY_PRIVATE_KEY || "").trim(),
-  arcSlabContractAddress: String(process.env.ARC_SLAB_ERC721_CONTRACT || "").trim(),
-  publicApiBaseUrl: String(process.env.PUBLIC_API_BASE_URL || "http://127.0.0.1:4100").trim().replace(/\/$/, ""),
-  arcFaucetUrl: "https://faucet.circle.com",
-  morseNetwork: ((): "testnet" | "mainnet" => {
-    const raw = String(process.env.MORSE_NETWORK || "testnet").trim().toLowerCase();
-    return raw === "mainnet" ? "mainnet" : "testnet";
-  })(),
-  morseSuiRpcUrl: String(process.env.MORSE_SUI_RPC_URL || "").trim(),
-  morsePrivateKey: String(process.env.MORSE_PRIVATE_KEY || "").trim(),
-  morsePublicationSlug: String(process.env.MORSE_PUBLICATION_SLUG || "sealpack-gacha-vault").trim(),
-  morsePublicationId: String(process.env.MORSE_PUBLICATION_ID || "").trim(),
-  morsePublisherCapId: String(process.env.MORSE_PUBLISHER_CAP_ID || "").trim(),
-  morseDefaultEpochs: Math.max(1, Number(process.env.MORSE_DEFAULT_EPOCHS || 3) || 3),
-  morseAllowPublicAnchor: String(process.env.MORSE_ALLOW_PUBLIC_TESTNET_ANCHOR || "true").toLowerCase() !== "false",
-  morseCollections: {
+export interface NetworkRuntimeConfig {
+  id: NetworkId;
+  label: string;
+  displayName: string;
+  isMainnet: boolean;
+  enabled: boolean;
+  statusLabel: string;
+  arc: {
+    chainId: number;
+    chainName: string;
+    rpcUrl: string;
+    rpcUrls: string[];
+    usdcAddress: `0x${string}`;
+    explorerUrl: string;
+    faucetUrl: string | null;
+    treasuryPrivateKey: string;
+    slabContractAddress: string;
+    allowPublicSponsoredDemo: boolean;
+  };
+  morse: {
+    network: NetworkId;
+    suiRpcUrl: string;
+    privateKey: string;
+    publicationSlug: string;
+    publicationId: string;
+    publisherCapId: string;
+    defaultEpochs: number;
+    allowPublicAnchor: boolean;
+    uploadRelayUrl: string;
+    uploadRelayMaxTipMist: number;
+    sealApiKey: string;
+    sealApiKeyName: string;
+    aggregatorUrl: string;
+    suiExplorerUrl: string;
+    collections: {
+      packPools: string;
+      packPulls: string;
+      grailVaults: string;
+    };
+  };
+  storage: {
+    databaseUrl: string;
+    databaseUrlUnpooled: string;
+    stateFilePath: string;
+  };
+}
+
+export interface PublicNetworkConfig {
+  id: NetworkId;
+  label: string;
+  displayName: string;
+  isMainnet: boolean;
+  enabled: boolean;
+  statusLabel: string;
+  ready: {
+    arcTreasuryConfigured: boolean;
+    morseConfigured: boolean;
+    slabNftConfigured: boolean;
+    sponsoredDemoAvailable: boolean;
+    storageBackend: "postgres" | "json_file";
+  };
+  arc: {
+    chainId: number;
+    chainName: string;
+    rpcUrls: string[];
+    usdcAddress: `0x${string}`;
+    explorerUrl: string;
+    faucetUrl: string | null;
+    treasuryAddress: string;
+    slabContractAddress: string | null;
+  };
+  walrus: {
+    network: NetworkId;
+    aggregatorUrl: string;
+    suiExplorerUrl: string;
+    publicationSlug: string;
+    publicationId: string | null;
+  };
+}
+
+export interface PublicRuntimeConfig {
+  defaultNetwork: NetworkId;
+  walletConnectProjectId: string;
+  networks: Record<NetworkId, PublicNetworkConfig>;
+}
+
+const NETWORK_PRESETS: Record<
+  NetworkId,
+  {
+    label: string;
+    displayName: string;
+    chainId: number;
+    chainName: string;
+    rpcUrls: string[];
+    usdcAddress: `0x${string}`;
+    explorerUrl: string;
+    faucetUrl: string | null;
+    aggregatorUrl: string;
+    suiExplorerUrl: string;
+    defaultEpochs: number;
+  }
+> = {
+  testnet: {
+    label: "Testnet",
+    displayName: "Arc + Walrus Testnet",
+    chainId: 5042002,
+    chainName: "Arc Testnet",
+    rpcUrls: ["https://arc-testnet.drpc.org", "https://arc-testnet-rpc.publicnode.com"],
+    usdcAddress: "0x3600000000000000000000000000000000000000",
+    explorerUrl: "https://testnet.arcscan.app",
+    faucetUrl: "https://faucet.circle.com",
+    aggregatorUrl: "https://aggregator.walrus-testnet.walrus.space",
+    suiExplorerUrl: "https://suiscan.xyz/testnet",
+    defaultEpochs: 3,
+  },
+  mainnet: {
+    label: "Mainnet",
+    displayName: "Arc + Walrus Mainnet",
+    chainId: 5042,
+    chainName: "Arc Mainnet",
+    rpcUrls: ["https://rpc.mainnet.arc.io"],
+    usdcAddress: "0x3600000000000000000000000000000000000000",
+    explorerUrl: "https://explorer.arc.io",
+    faucetUrl: null,
+    aggregatorUrl: "https://aggregator.walrus-mainnet.walrus.space",
+    suiExplorerUrl: "https://suiscan.xyz/mainnet",
+    defaultEpochs: 1,
+  },
+};
+
+function envFirst(...names: string[]): string {
+  for (const name of names) {
+    const val = process.env[name];
+    if (val !== undefined && String(val).trim() !== "") {
+      return String(val).trim();
+    }
+  }
+  return "";
+}
+
+function buildRpcList(rawPrimary: string, rawExtras: string, presetRpcs: string[]): string[] {
+  const combined = [
+    rawPrimary,
+    ...rawExtras.split(",").map((s) => s.trim()),
+    ...presetRpcs,
+  ]
+    .map((u) => u.trim())
+    .filter(Boolean);
+  return Array.from(new Set(combined));
+}
+
+function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
+  const preset = NETWORK_PRESETS[id];
+  const isMainnet = id === "mainnet";
+  const collections = {
     packPools: "pack-pools",
     packPulls: "pack-pulls",
     grailVaults: "grail-vaults",
+  };
+
+  if (!isMainnet) {
+    const arcRpcPrimary = envFirst("ARC_TESTNET_RPC_URL", "ARC_RPC_URL") || preset.rpcUrls[0];
+    const arcRpcUrls = buildRpcList(
+      arcRpcPrimary,
+      envFirst("ARC_TESTNET_RPC_URLS"),
+      preset.rpcUrls,
+    );
+    const allowPublicSponsoredDemo =
+      (envFirst("ALLOW_PUBLIC_SPONSORED_DEMO") || "false").toLowerCase() === "true";
+    const allowPublicAnchor =
+      (envFirst("MORSE_TESTNET_ALLOW_PUBLIC_ANCHOR", "MORSE_ALLOW_PUBLIC_TESTNET_ANCHOR") || "true").toLowerCase() !==
+      "false";
+    const defaultEpochs = Math.max(
+      1,
+      Number(envFirst("MORSE_TESTNET_DEFAULT_EPOCHS", "MORSE_DEFAULT_EPOCHS") || preset.defaultEpochs) ||
+        preset.defaultEpochs,
+    );
+
+    return {
+      id: "testnet",
+      label: preset.label,
+      displayName: preset.displayName,
+      isMainnet: false,
+      enabled: true,
+      statusLabel: "Live",
+      arc: {
+        chainId: Number(envFirst("ARC_TESTNET_CHAIN_ID", "ARC_CHAIN_ID") || preset.chainId) || preset.chainId,
+        chainName: envFirst("ARC_TESTNET_CHAIN_NAME") || preset.chainName,
+        rpcUrl: arcRpcUrls[0],
+        rpcUrls: arcRpcUrls,
+        usdcAddress: (envFirst("ARC_TESTNET_USDC_ADDRESS", "ARC_USDC_ADDRESS") ||
+          preset.usdcAddress) as `0x${string}`,
+        explorerUrl: (envFirst("ARC_TESTNET_EXPLORER_URL", "ARC_EXPLORER_URL") || preset.explorerUrl).replace(
+          /\/$/,
+          "",
+        ),
+        faucetUrl: preset.faucetUrl,
+        treasuryPrivateKey: envFirst("ARC_TESTNET_TREASURY_PRIVATE_KEY", "ARC_TREASURY_PRIVATE_KEY"),
+        slabContractAddress: envFirst("ARC_TESTNET_SLAB_ERC721_CONTRACT", "ARC_SLAB_ERC721_CONTRACT"),
+        allowPublicSponsoredDemo,
+      },
+      morse: {
+        network: "testnet",
+        suiRpcUrl: envFirst("MORSE_TESTNET_SUI_RPC_URL", "MORSE_SUI_RPC_URL"),
+        privateKey: envFirst("MORSE_TESTNET_PRIVATE_KEY", "MORSE_PRIVATE_KEY"),
+        publicationSlug:
+          envFirst("MORSE_TESTNET_PUBLICATION_SLUG", "MORSE_PUBLICATION_SLUG") || "sealpack-gacha-vault",
+        publicationId: envFirst("MORSE_TESTNET_PUBLICATION_ID", "MORSE_PUBLICATION_ID"),
+        publisherCapId: envFirst("MORSE_TESTNET_PUBLISHER_CAP_ID", "MORSE_PUBLISHER_CAP_ID"),
+        defaultEpochs,
+        allowPublicAnchor,
+        uploadRelayUrl: envFirst("MORSE_TESTNET_UPLOAD_RELAY_URL", "MORSE_UPLOAD_RELAY_URL"),
+        uploadRelayMaxTipMist:
+          Math.max(
+            0,
+            Number(envFirst("MORSE_TESTNET_UPLOAD_RELAY_MAX_TIP_MIST", "MORSE_UPLOAD_RELAY_MAX_TIP_MIST") || 10_000_000) ||
+              10_000_000,
+          ),
+        sealApiKey: envFirst("MORSE_TESTNET_SEAL_API_KEY", "MORSE_SEAL_API_KEY"),
+        sealApiKeyName: envFirst("MORSE_TESTNET_SEAL_API_KEY_NAME", "MORSE_SEAL_API_KEY_NAME") || "X-API-Key",
+        aggregatorUrl: (envFirst("WALRUS_TESTNET_AGGREGATOR_URL") || preset.aggregatorUrl).replace(/\/$/, ""),
+        suiExplorerUrl: (envFirst("SUI_TESTNET_EXPLORER_URL") || preset.suiExplorerUrl).replace(/\/$/, ""),
+        collections,
+      },
+      storage: {
+        databaseUrl: envFirst("TESTNET_DATABASE_URL", "DATABASE_URL", "POSTGRES_URL"),
+        databaseUrlUnpooled: envFirst("TESTNET_DATABASE_URL_UNPOOLED", "DATABASE_URL_UNPOOLED"),
+        stateFilePath: resolve(REPO_ROOT, "data", "state.json"),
+      },
+    };
+  }
+
+  // Mainnet configuration is strictly isolated from testnet defaults/DBs/keys.
+  const mainnetRpcPrimary = envFirst("ARC_MAINNET_RPC_URL") || preset.rpcUrls[0];
+  const mainnetRpcUrls = buildRpcList(
+    mainnetRpcPrimary,
+    envFirst("ARC_MAINNET_RPC_URLS"),
+    preset.rpcUrls,
+  );
+  const mainnetDefaultEpochs = Math.max(
+    1,
+    Number(envFirst("MORSE_MAINNET_DEFAULT_EPOCHS") || preset.defaultEpochs) || preset.defaultEpochs,
+  );
+  const mainnetAllowAnchor =
+    (envFirst("MORSE_MAINNET_ALLOW_PUBLIC_ANCHOR") || "true").toLowerCase() !== "false";
+
+  const mainnetEnabled = envFirst("SEALPACK_MAINNET_ENABLED").toLowerCase() === "true";
+
+  return {
+    id: "mainnet",
+    label: preset.label,
+    displayName: preset.displayName,
+    isMainnet: true,
+    enabled: mainnetEnabled,
+    statusLabel: mainnetEnabled ? "Live" : "Coming Soon · Security Audit",
+    arc: {
+      chainId: Number(envFirst("ARC_MAINNET_CHAIN_ID") || preset.chainId) || preset.chainId,
+      chainName: envFirst("ARC_MAINNET_CHAIN_NAME") || preset.chainName,
+      rpcUrl: mainnetRpcUrls[0],
+      rpcUrls: mainnetRpcUrls,
+      usdcAddress: (envFirst("ARC_MAINNET_USDC_ADDRESS") || preset.usdcAddress) as `0x${string}`,
+      explorerUrl: (envFirst("ARC_MAINNET_EXPLORER_URL") || preset.explorerUrl).replace(/\/$/, ""),
+      faucetUrl: null,
+      treasuryPrivateKey: envFirst("ARC_MAINNET_TREASURY_PRIVATE_KEY"),
+      slabContractAddress: envFirst("ARC_MAINNET_SLAB_ERC721_CONTRACT"),
+      allowPublicSponsoredDemo: false,
+    },
+    morse: {
+      network: "mainnet",
+      suiRpcUrl: envFirst("MORSE_MAINNET_SUI_RPC_URL"),
+      privateKey: envFirst("MORSE_MAINNET_PRIVATE_KEY"),
+      publicationSlug: envFirst("MORSE_MAINNET_PUBLICATION_SLUG") || "sealpack-gacha-vault-mainnet",
+      publicationId: envFirst("MORSE_MAINNET_PUBLICATION_ID"),
+      publisherCapId: envFirst("MORSE_MAINNET_PUBLISHER_CAP_ID"),
+      defaultEpochs: mainnetDefaultEpochs,
+      allowPublicAnchor: mainnetAllowAnchor,
+      uploadRelayUrl: envFirst("MORSE_MAINNET_UPLOAD_RELAY_URL"),
+      uploadRelayMaxTipMist:
+        Math.max(0, Number(envFirst("MORSE_MAINNET_UPLOAD_RELAY_MAX_TIP_MIST") || 10_000_000) || 10_000_000),
+      sealApiKey: envFirst("MORSE_MAINNET_SEAL_API_KEY"),
+      sealApiKeyName: envFirst("MORSE_MAINNET_SEAL_API_KEY_NAME") || "X-API-Key",
+      aggregatorUrl: (envFirst("WALRUS_MAINNET_AGGREGATOR_URL") || preset.aggregatorUrl).replace(/\/$/, ""),
+      suiExplorerUrl: (envFirst("SUI_MAINNET_EXPLORER_URL") || preset.suiExplorerUrl).replace(/\/$/, ""),
+      collections,
+    },
+    storage: {
+      databaseUrl: envFirst("MAINNET_DATABASE_URL"),
+      databaseUrlUnpooled: envFirst("MAINNET_DATABASE_URL_UNPOOLED"),
+      stateFilePath: resolve(REPO_ROOT, "data", "state.mainnet.json"),
+    },
+  };
+}
+
+const networks: Record<NetworkId, NetworkRuntimeConfig> = {
+  testnet: buildNetworkConfig("testnet"),
+  mainnet: buildNetworkConfig("mainnet"),
+};
+
+const rawDefaultNetwork = parseNetworkId(
+  envFirst("SEALPACK_DEFAULT_NETWORK", "DEFAULT_NETWORK", "MORSE_NETWORK"),
+  "testnet",
+);
+const defaultNetwork: NetworkId =
+  rawDefaultNetwork === "mainnet" && !networks.mainnet.enabled ? "testnet" : rawDefaultNetwork;
+
+const activeNet = networks[defaultNetwork];
+
+export function getNetworkConfig(networkId?: NetworkId): NetworkRuntimeConfig {
+  return networks[networkId ?? defaultNetwork];
+}
+
+export function toPublicNetworkConfig(
+  net: NetworkRuntimeConfig,
+  overrides?: {
+    treasuryAddress?: string;
+    morseConfigured?: boolean;
+    publicationId?: string | null;
+    sponsoredDemoAvailable?: boolean;
+    slabContractAddress?: string | null;
   },
+): PublicNetworkConfig {
+  const slabAddr = overrides?.slabContractAddress ?? (net.arc.slabContractAddress || null);
+  return {
+    id: net.id,
+    label: net.label,
+    displayName: net.displayName,
+    isMainnet: net.isMainnet,
+    enabled: net.enabled,
+    statusLabel: net.statusLabel,
+    ready: {
+      arcTreasuryConfigured: Boolean(net.arc.treasuryPrivateKey || overrides?.treasuryAddress),
+      morseConfigured: overrides?.morseConfigured ?? Boolean(net.morse.privateKey),
+      slabNftConfigured: Boolean(slabAddr),
+      sponsoredDemoAvailable:
+        overrides?.sponsoredDemoAvailable ??
+        Boolean(!net.isMainnet && net.arc.treasuryPrivateKey && net.arc.allowPublicSponsoredDemo),
+      storageBackend: net.storage.databaseUrl ? "postgres" : "json_file",
+    },
+    arc: {
+      chainId: net.arc.chainId,
+      chainName: net.arc.chainName,
+      rpcUrls: net.arc.rpcUrls,
+      usdcAddress: net.arc.usdcAddress,
+      explorerUrl: net.arc.explorerUrl,
+      faucetUrl: net.arc.faucetUrl,
+      treasuryAddress: overrides?.treasuryAddress || "",
+      slabContractAddress: slabAddr,
+    },
+    walrus: {
+      network: net.morse.network,
+      aggregatorUrl: net.morse.aggregatorUrl,
+      suiExplorerUrl: net.morse.suiExplorerUrl,
+      publicationSlug: net.morse.publicationSlug,
+      publicationId: overrides?.publicationId ?? (net.morse.publicationId || null),
+    },
+  };
+}
+
+export function buildPublicRuntimeConfig(
+  resolver?: (id: NetworkId, net: NetworkRuntimeConfig) => Parameters<typeof toPublicNetworkConfig>[1],
+): PublicRuntimeConfig {
+  return {
+    defaultNetwork: CONFIG.defaultNetwork,
+    walletConnectProjectId: CONFIG.walletConnectProjectId,
+    networks: {
+      testnet: toPublicNetworkConfig(networks.testnet, resolver?.("testnet", networks.testnet)),
+      mainnet: toPublicNetworkConfig(networks.mainnet, resolver?.("mainnet", networks.mainnet)),
+    },
+  };
+}
+
+const corsAllowedOrigins = envFirst("CORS_ALLOWED_ORIGINS")
+  .split(",")
+  .map((o) => o.trim().replace(/\/$/, ""))
+  .filter(Boolean);
+
+const defaultBindHost =
+  envFirst("HOST") ||
+  (process.env.RENDER || process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
+
+export const CONFIG = {
+  port: Number(process.env.PORT || 4100),
+  host: defaultBindHost,
+  corsAllowedOrigins,
+  defaultNetwork,
+  networks,
+  walletConnectProjectId:
+    envFirst("WALLETCONNECT_PROJECT_ID", "VITE_WALLETCONNECT_PROJECT_ID") ||
+    "b56e18d47c72ab683b10814fe9495694",
+  // Legacy flat aliases pointing to defaultNetwork for CLI scripts & backwards compatibility
+  databaseUrl: activeNet.storage.databaseUrl,
+  databaseUrlUnpooled: activeNet.storage.databaseUrlUnpooled,
+  arcRpcUrl: activeNet.arc.rpcUrl,
+  arcRpcUrls: activeNet.arc.rpcUrls,
+  arcChainId: activeNet.arc.chainId,
+  arcUsdcAddress: activeNet.arc.usdcAddress,
+  arcExplorerUrl: activeNet.arc.explorerUrl,
+  arcTreasuryPrivateKey: activeNet.arc.treasuryPrivateKey,
+  arcSlabContractAddress: activeNet.arc.slabContractAddress,
+  publicApiBaseUrl: String(process.env.PUBLIC_API_BASE_URL || "http://127.0.0.1:4100").trim().replace(/\/$/, ""),
+  arcFaucetUrl: activeNet.arc.faucetUrl || "https://faucet.circle.com",
+  morseNetwork: activeNet.morse.network,
+  morseSuiRpcUrl: activeNet.morse.suiRpcUrl,
+  morsePrivateKey: activeNet.morse.privateKey,
+  morsePublicationSlug: activeNet.morse.publicationSlug,
+  morsePublicationId: activeNet.morse.publicationId,
+  morsePublisherCapId: activeNet.morse.publisherCapId,
+  morseDefaultEpochs: activeNet.morse.defaultEpochs,
+  morseAllowPublicAnchor: activeNet.morse.allowPublicAnchor,
+  morseCollections: activeNet.morse.collections,
   adminApiKey: String(process.env.SEALPACK_ADMIN_KEY || "").trim(),
   requireWalletAuth: String(process.env.REQUIRE_WALLET_AUTH ?? "true").trim().toLowerCase() !== "false",
-  allowPublicSponsoredDemo: String(process.env.ALLOW_PUBLIC_SPONSORED_DEMO ?? "false").trim().toLowerCase() === "true",
+  allowPublicSponsoredDemo: activeNet.arc.allowPublicSponsoredDemo,
   trustProxy: String(process.env.TRUST_PROXY ?? "1").trim(),
   geminiApiKey: String(process.env.GEMINI_API_KEY || "").trim(),
   geminiModel: resolveGeminiModel(process.env.GEMINI_MODEL),

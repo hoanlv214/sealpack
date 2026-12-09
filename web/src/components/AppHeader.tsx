@@ -17,7 +17,7 @@ import {
   type ModuleId,
   type SubTabId,
 } from "../config/navigation";
-import { ARC_EXPLORER_URL } from "../config/reownAppKit";
+import { useNetwork } from "../context/NetworkContext";
 import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
 import { cn } from "../utils/cn";
@@ -76,6 +76,7 @@ export function AppHeader({
   const [switching, setSwitching] = useState(false);
   const [copied, setCopied] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const { activeNetwork, allNetworks, networkConfig, selectNetwork, switchingNetwork } = useNetwork();
 
   const moduleMeta =
     SIDEBAR_MODULES.find((m) => m.id === activeModule) || SIDEBAR_MODULES[0];
@@ -207,8 +208,56 @@ export function AppHeader({
           })}
         </nav>
 
-        {/* Right: AI Scout + Wallet Connect */}
+        {/* Right: Network Switcher + AI Scout + Wallet Connect */}
         <div className="app-header-actions" ref={menuRef}>
+          <div
+            className="network-switcher"
+            role="group"
+            aria-label="Network switcher"
+            data-testid="network-switcher"
+          >
+            {allNetworks.map((net) => {
+              const active = activeNetwork === net.id;
+              const disabledSoon = !net.enabled;
+              return (
+                <button
+                  key={net.id}
+                  type="button"
+                  disabled={switchingNetwork}
+                  onClick={() => {
+                    if (active) return;
+                    soundEngine.playClick();
+                    void selectNetwork(net.id);
+                  }}
+                  aria-pressed={active}
+                  aria-disabled={disabledSoon || undefined}
+                  data-testid={`network-btn-${net.id}`}
+                  title={
+                    disabledSoon
+                      ? `${net.displayName} (${net.statusLabel})`
+                      : `Switch to ${net.displayName} (Chain ID ${net.arc.chainId})`
+                  }
+                  className={cn(
+                    "network-switcher-btn",
+                    active && "is-active",
+                    net.isMainnet && "is-mainnet",
+                    disabledSoon && "is-soon",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "network-switcher-dot",
+                      net.isMainnet ? "is-mainnet" : "is-testnet",
+                      disabledSoon && "is-soon",
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span>{net.label}</span>
+                  {disabledSoon && <span className="network-soon-tag">Soon</span>}
+                </button>
+              );
+            })}
+          </div>
           {onOpenScout && (
             <button
               type="button"
@@ -234,7 +283,7 @@ export function AppHeader({
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
                 data-testid="wallet-account-btn"
-                title={isWrongNetwork ? "Click to switch to Arc Testnet" : "Wallet"}
+                title={isWrongNetwork ? `Click to switch to ${networkConfig.arc.chainName}` : "Wallet"}
               >
                 <span
                   className={cn("net-dot", isWrongNetwork && "is-warn")}
@@ -252,8 +301,8 @@ export function AppHeader({
                       ${walletBalance.toFixed(2)}
                     </strong>
                     <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
-                      <span className="net-dot" />
-                      Arc Testnet
+                      <span className={cn("net-dot", networkConfig.isMainnet && "is-mainnet")} />
+                      {networkConfig.arc.chainName}
                     </span>
                   </div>
 
@@ -265,7 +314,7 @@ export function AppHeader({
                   <a
                     role="menuitem"
                     className="wallet-menu-item"
-                    href={`${ARC_EXPLORER_URL}/address/${walletAddress}`}
+                    href={`${networkConfig.arc.explorerUrl}/address/${walletAddress}`}
                     target="_blank"
                     rel="noopener noreferrer"
                   >

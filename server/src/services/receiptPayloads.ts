@@ -1,4 +1,4 @@
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { StagedBuybackAnchorPayload } from "../db/types.js";
 import { canonicalJson, sha256Hex, type WalrusSealAnchor } from "./poolEngine.js";
 import type { PullRecord } from "./store.js";
@@ -8,10 +8,11 @@ export function buildStagedWalrusAnchor(
   collection: string,
   entryName: string,
   payload: unknown,
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): WalrusSealAnchor {
   return {
     mode: "local_staged",
-    publicationSlug: CONFIG.morsePublicationSlug,
+    publicationSlug: netCfg.morse.publicationSlug,
     collection,
     entryName,
     entryId: null,
@@ -22,15 +23,18 @@ export function buildStagedWalrusAnchor(
 }
 
 /** Build the deterministic buyback receipt payload and staged anchor envelope. */
-export function buildBuybackAnchorPayload(ctx: {
-  payoutId: string;
-  recipientWallet: string;
-  totalAmountUsdc: number;
-  txHash: string;
-  blockNumber: number;
-  boughtBackAt: string;
-  pulls: PullRecord[];
-}): StagedBuybackAnchorPayload {
+export function buildBuybackAnchorPayload(
+  ctx: {
+    payoutId: string;
+    recipientWallet: string;
+    totalAmountUsdc: number;
+    txHash: string;
+    blockNumber: number;
+    boughtBackAt: string;
+    pulls: PullRecord[];
+  },
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
+): StagedBuybackAnchorPayload {
   const entryName =
     ctx.pulls.length === 1
       ? `${ctx.pulls[0].pullId}-buyback`
@@ -69,8 +73,8 @@ export function buildBuybackAnchorPayload(ctx: {
             buybackValueUsdc: p.buybackValueUsdc,
           })),
         };
-  const collection = CONFIG.morseCollections.packPulls;
-  const anchor = buildStagedWalrusAnchor(collection, entryName, receiptPayload);
+  const collection = netCfg.morse.collections.packPulls;
+  const anchor = buildStagedWalrusAnchor(collection, entryName, receiptPayload, netCfg);
   return {
     anchor,
     collection,

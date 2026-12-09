@@ -1,6 +1,14 @@
 # SealPack HTTP & SSE API Reference
 
-Default base URL: `http://127.0.0.1:4100` (proxied from Vite frontend via `/api/*`).
+Default local base URL: `http://127.0.0.1:4100` (proxied from Vite frontend via `/api/*`, or set `VITE_API_BASE_URL` on Vercel to point to your deployed Render API URL).
+
+## Network Discovery & Routing Headers
+
+- **`GET /api/config`:** Public, network-agnostic runtime discovery returning `defaultNetwork`, `walletConnectProjectId`, and non-secret metadata for both `testnet` (`5042002`) and `mainnet` (`5042`), including `enabled` (`mainnet.enabled === false` while audit is pending) and `statusLabel` (`"Coming Soon · Security Audit"`).
+- **`X-SealPack-Network: testnet | mainnet` (or `?network=`):** Routes `/api/*` requests to the matching isolated runtime context.
+  - Unrecognized network values return `400 INVALID_NETWORK`.
+  - Requests targeting `mainnet` while `SEALPACK_MAINNET_ENABLED !== "true"` return `503 MAINNET_COMING_SOON`.
+  - Any `demoSponsored: true` call on `mainnet` returns `403 MAINNET_SPONSORED_DISABLED`.
 
 ## Authentication Conventions
 
@@ -14,11 +22,12 @@ Default base URL: `http://127.0.0.1:4100` (proxied from Vite frontend via `/api/
 
 | Method & Path | Auth | Description |
 | :--- | :--- | :--- |
-| `POST /api/auth/nonce` | Public (`rateLimitAuth`) | Request EIP-191 sign-in challenge `{ wallet }` |
+| `GET /api/config` | Public | Dual-network (`testnet` + `mainnet`) chain IDs, RPC URLs, explorers, Walrus aggregators & feature readiness (zero secrets) |
+| `POST /api/auth/nonce` | Public (`rateLimitAuth`) | Request EIP-191 sign-in challenge `{ wallet }` (binds active network `Chain ID`) |
 | `POST /api/auth/verify` | Public (`rateLimitAuth`) | Verify signature `{ wallet, nonce, signature }` → `{ token, expiresAt }` |
 | `POST /api/auth/logout` | Optional Bearer | Revoke current bearer session token |
 | `GET /api/auth/me` | Optional Bearer | Inspect session validity → `{ authenticated, wallet }` |
-| `GET /api/health` | Public | Storage health, Arc treasury status, and Morse/Walrus connectivity |
+| `GET /api/health` | Public | Active `network`, `networkConfig`, storage health, Arc treasury status & Morse/Walrus connectivity |
 
 ---
 

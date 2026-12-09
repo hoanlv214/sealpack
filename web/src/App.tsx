@@ -21,6 +21,7 @@ import { PackConnectModal } from "./components/PackConnectModal";
 import { ProofModal } from "./components/ProofModal";
 import { SocialHubView } from "./components/SocialHubView";
 import { WhatsInsideSection } from "./components/WhatsInsideSection";
+import { useNetwork } from "./context/NetworkContext";
 import { useSealPackWallet } from "./hooks/useSealPackWallet";
 import {
   api,
@@ -42,6 +43,7 @@ import { friendlyError } from "./utils/errors";
 
 
 export function App() {
+  const { activeNetwork, networkConfig, isMainnet } = useNetwork();
   const [activeModule, setActiveModule] = useState<ModuleId>("gacha");
   const [subTabsByModule, setSubTabsByModule] = useState<Record<ModuleId, SubTabId>>(
     () => ({ ...INITIAL_SUBTABS_BY_MODULE }),
@@ -186,7 +188,7 @@ export function App() {
     } catch (err) {
       console.warn("Activity refresh error:", err);
     }
-  }, []);
+  }, [activeNetwork]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -220,7 +222,20 @@ export function App() {
     } catch (err) {
       console.warn("Refresh error:", err);
     }
-  }, [isConnected, refetchBalance, refreshActivity, walletAddress]);
+  }, [activeNetwork, isConnected, refetchBalance, refreshActivity, walletAddress]);
+
+  const prevNetRef = useRef(activeNetwork);
+  useEffect(() => {
+    if (prevNetRef.current !== activeNetwork) {
+      prevNetRef.current = activeNetwork;
+      setLandedPulls([]);
+      setReelPhase("idle");
+      setRipError("");
+      setProofPullId(null);
+      setBattleCardId(null);
+      setPackModalOpen(false);
+    }
+  }, [activeNetwork]);
 
   useEffect(() => {
     void refreshAll();
@@ -256,7 +271,7 @@ export function App() {
       await switchToArc();
       return true;
     } catch (err) {
-      toast.error(friendlyError(err, "Failed to switch to Arc Testnet"));
+      toast.error(friendlyError(err, `Failed to switch to ${networkConfig.arc.chainName}`));
       return false;
     }
   };
@@ -1123,10 +1138,12 @@ export function App() {
 
         <footer className="app-footer" data-testid="app-footer">
           <span className="net-pill">
-            <span className="net-dot" />
-            Arc + Walrus Testnet
+            <span className={`net-dot${isMainnet ? " is-mainnet" : ""}`} />
+            {networkConfig.displayName}
           </span>
-          <span className="mono text-[11px] text-slate-500">Chain ID 5042002 · USDC settlement · Walrus-sealed pools</span>
+          <span className="mono text-[11px] text-slate-500">
+            Chain ID {networkConfig.arc.chainId} · USDC settlement · Walrus-sealed pools
+          </span>
         </footer>
           </div>
         </main>

@@ -16,7 +16,8 @@ Every 100-slot pack pool and Crowd-Funded Grail Vault crate is shuffled, salted,
 - **Pack Battles & Collector Leaderboard:** Winner-takes-all `1V1`, `3P`, and `4P` duels (`HIGHEST_FMV` or `LOWEST_FMV` Crazy Mode) with instant House Bot fills (`creator`-only), strict lobby funding isolation, and live `Score v1` / XP / wins leaderboards.
 - **Social Exchange, Set Binder & Missions:** Sealed **Gift Packs** (`1x`/`3x`/`5x` to recipient wallets), atomic **P2P Card Swaps** with `TRADE_PENDING` escrow locks, Set Binder completion bonuses, daily/weekly/milestone Missions, unlockable Cosmetics (Frames & Badges), and a **Unified Activity Feed**.
 - **Read-Only Gemini AI Pack Scout:** Powered by Gemini (`gemini-4-hydrogen` default via Interactions API SSE streaming) with 6 deterministic read-only tools for EV analysis, Hold-vs-Buyback math, Grail Vault share math, and cryptographic proof verification.
-- **Modular 2-Level Web Shell:** Collapsible navigation sidebar (`208px` expanded / `56px` collapsed with hover tooltips), dynamic top module tabs (`Gacha`, `Vault`, `Exchange`, `Explorer`), Reown AppKit + Wagmi Arc Testnet wallet integration, and EIP-191 signed sessions.
+- **Modular 2-Level Web Shell & Zero-Hardcode Dual-Network Architecture:** Collapsible navigation sidebar (`208px` expanded / `56px` collapsed with hover tooltips), dynamic top module tabs (`Gacha`, `Vault`, `Exchange`, `Explorer`), runtime chain discovery via `GET /api/config` + per-request `X-SealPack-Network` routing (zero hardcoded RPCs/chain IDs in frontend code), Reown AppKit + Wagmi wallet integration, and EIP-191 signed sessions.
+- **Mainnet Security Gate (`Coming Soon`):** Isolated `mainnet` configuration (`Chain ID 5042`, `rpc.mainnet.arc.io`, `explorer.arc.io`, Walrus/Morse Mainnet with `uploadRelay` + public SHA-256 commitment support) is pre-wired behind `SEALPACK_MAINNET_ENABLED=false`, returning `503 MAINNET_COMING_SOON` until the `SealPackSlab.sol` smart contract security audit completes.
 
 ---
 
@@ -59,14 +60,16 @@ Deep-dive documentation:
 ```text
 sealpack/
 ├── package.json                  # Workspace scripts (dev, build, typecheck, test, migrate)
-├── .env.example                  # Full environment variable template
+├── render.yaml                   # Render blueprint for @sealpack/server Web Service
+├── vercel.json                   # Vercel SPA build & routing config for @sealpack/web
+├── .env.example                  # Full dual-network (Testnet + Mainnet) environment template
 ├── docs/
-│   ├── ARCHITECTURE.md           # Deep-dive security, concurrency & protocol architecture
+│   ├── ARCHITECTURE.md           # Deep-dive security, concurrency, dual-network & roadmap architecture
 │   └── API.md                    # Complete HTTP + SSE API documentation
 ├── server/
 │   ├── src/
-│   │   ├── index.ts              # Express app, rate limiters, wallet/sponsored auth & routes
-│   │   ├── config.ts             # Environment config & deprecated Gemini model guard
+│   │   ├── index.ts              # Dual-network Express app, /api/config, rate limiters & routes
+│   │   ├── config.ts             # Centralized Testnet/Mainnet presets, Mainnet gate & Gemini guard
 │   │   ├── catalog/cards.ts      # Spark / Nova / Sovereign & Grail Vault catalogs + FMV math
 │   │   ├── contracts/            # SealPackSlab ERC-721 ABI/bytecode artifact
 │   │   ├── scripts/              # migrateDev.ts, bootstrapMorse.ts, migrateJsonToPg.ts, deploy
@@ -84,14 +87,14 @@ sealpack/
 │   │   │   ├── jsonLedgerRepo.ts # Offline JSON fallback companion store
 │   │   │   └── migrations/       # Idempotent DDL + seed + backfill migrations (001–007)
 │   │   └── services/
-│   │       ├── store.ts          # Core domain orchestrator
+│   │       ├── store.ts          # Core domain orchestrator (parameterized per NetworkRuntimeConfig)
 │   │       ├── provenance.ts     # Canonical fail-closed resolvePullFundingSource()
 │   │       ├── paymentGuards.ts  # EVM normalization, mixed-flag & payer checks
 │   │       ├── vaultHelpers.ts   # Grail Vault creation & SEALED card redaction
 │   │       ├── receiptPayloads.ts# Walrus staged anchor & buyback payload builders
-│   │       ├── arcUsdc.ts        # Arc Testnet USDC verification & payout signing
+│   │       ├── arcUsdc.ts        # Arc USDC verification & payout signing (per network)
 │   │       ├── arcSlabNft.ts     # ERC-721 mint/withdraw/burn contract interactions
-│   │       ├── morseWalrus.ts    # Morse SDK seal/reveal/publish & aggregator SHA-256 verification
+│   │       ├── morseWalrus.ts    # Morse SDK seal/reveal/publish, uploadRelay & SHA-256 verification
 │   │       ├── outboxWorker.ts   # Async background worker for Walrus & Arc reconciliation
 │   │       ├── walletAuth.ts     # EIP-191 nonce challenge & bearer token sessions
 │   │       ├── geminiScout.ts    # Gemini Interactions API SSE agent
@@ -99,6 +102,7 @@ sealpack/
 │   └── tests/
 │       ├── sealpack.test.ts            # Unit tests: pool distribution, commitments, buyback, vault
 │       ├── geminiScout.test.ts         # Unit tests: AI Scout math, redaction & tool loop
+│       ├── dualNetwork.test.ts         # Unit tests: /api/config, Mainnet Coming Soon gate & isolation
 │       ├── ledger.dev.test.mjs         # Neon Dev: core ledger & backfill dry-run
 │       ├── economicIsolation.dev.test.mjs # Neon Dev: P0.1 provenance & mixed-funding isolation
 │       ├── battles.dev.test.mjs        # Neon Dev: Pack Battles & Leaderboard
@@ -109,11 +113,12 @@ sealpack/
 └── web/
     └── src/
         ├── App.tsx                     # App shell, session auth, wallet flows, toast orchestration
-        ├── config/                     # navigation.ts (2-level shell), reownAppKit.ts (Arc Chain)
-        ├── hooks/useSealPackWallet.ts  # Wagmi/AppKit Arc wallet & USDC transfer hook
-        ├── services/                   # api.ts (incl. isCardBuybackEligible), scoutApi.ts, wallet.ts
-        └── components/                 # AppHeader, AppSidebar, GachaReelMachine, BattlesView,
-                                        # GrailVaultView, CollectionView, CardItemPage,
+        ├── config/                     # navigation.ts, networkConfig.ts (/api/config), reownAppKit.ts
+        ├── context/                    # NetworkContext.tsx (active network & switcher state)
+        ├── hooks/useSealPackWallet.ts  # Dynamic multi-network Wagmi/AppKit Arc wallet hook
+        ├── services/                   # api.ts (X-SealPack-Network), scoutApi.ts, wallet.ts
+        └── components/                 # AppHeader (Network Switcher), AppSidebar, GachaReelMachine,
+                                        # BattlesView, GrailVaultView, CollectionView, CardItemPage,
                                         # CardDetailModal, SocialHubView, PackScoutDrawer, ...
 ```
 
@@ -149,7 +154,7 @@ bun run dev:web      # Vite UI on http://localhost:5175 (proxies /api -> :4100)
 | :--- | :--- |
 | `bun run typecheck` | Typecheck both `@sealpack/server` and `@sealpack/web` |
 | `bun run build` | Build server TypeScript (`server/dist`) and Vite bundle (`web/dist`) |
-| `bun test server/tests/sealpack.test.ts server/tests/geminiScout.test.ts` | Run fast offline engine & AI Scout unit tests |
+| `bun test server/tests/sealpack.test.ts server/tests/geminiScout.test.ts server/tests/dualNetwork.test.ts` | Run fast offline engine, AI Scout & dual-network tests |
 | `bun run bootstrap:morse` | Bootstrap Morse publication & Walrus collections on Sui testnet |
 | `bun run migrate:pg` | Run schema migrations and migrate local JSON state to PostgreSQL |
 
@@ -165,3 +170,29 @@ node --test server/tests/economicIsolation.dev.test.mjs
 ```
 
 *(Note: `battles.dev.test.mjs` and `social.dev.test.mjs` assert historical feature branch names `dev-p0-migration` and `dev-p2-social`, while Pack Battles, P2P Trades, and Gift Packs on `dev-p3-onchain-nft` are covered by `economicIsolation.dev.test.mjs` and `security.vault.dev.test.mjs`.)*
+
+---
+
+## Deployment Architecture (Render + Vercel + Neon PostgreSQL)
+
+SealPack deploys cleanly across two decoupled services backed by Neon:
+
+1. **PostgreSQL (`Neon`):** Provision a Neon project/branch (`DATABASE_URL`) for Testnet state (keep `MAINNET_DATABASE_URL` separate when activating Mainnet).
+2. **Backend API (`Render`, [render.yaml](render.yaml)):**
+   - Connects repo using [render.yaml](render.yaml) (`buildCommand` installs `bun` and compiles `server/dist`; `startCommand` runs `node server/dist/index.js`).
+   - Required env vars on Render: `DATABASE_URL`, `ARC_TESTNET_TREASURY_PRIVATE_KEY`, `ARC_TESTNET_SLAB_ERC721_CONTRACT`, `MORSE_TESTNET_PRIVATE_KEY`, `MORSE_TESTNET_PUBLICATION_ID`, `MORSE_TESTNET_PUBLISHER_CAP_ID`, `WALLETCONNECT_PROJECT_ID`, `GEMINI_API_KEY`, `CORS_ALLOWED_ORIGINS` (your Vercel URL), `PUBLIC_API_BASE_URL` (your Render URL), and `SEALPACK_MAINNET_ENABLED=false`.
+3. **Frontend Web (`Vercel`, [vercel.json](vercel.json)):**
+   - Uses [vercel.json](vercel.json) (`vite`, `outputDirectory: web/dist`, SPA rewrites).
+   - Required env var on Vercel: `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`.
+
+---
+
+## Mainnet Roadmap (Coming Soon)
+
+Mainnet support (`Arc Mainnet 5042` + `Walrus Mainnet`) is architecturally implemented and isolated behind `SEALPACK_MAINNET_ENABLED=false` (visible as a **Soon** badge in the UI switcher, returning `503 MAINNET_COMING_SOON` at the API boundary) while `SealPackSlab.sol` undergoes security auditing:
+
+- [x] Isolated dual-network backend config (`ARC_MAINNET_*`, `MORSE_MAINNET_*`, `MAINNET_DATABASE_URL`) with hard `403 MAINNET_SPONSORED_DISABLED` guard.
+- [x] Walrus Mainnet SDK upload relay + unencrypted SHA-256 commitment pre-seal fallback (`SEAL` optional).
+- [x] Zero-hardcode dynamic frontend bootstrap (`GET /api/config` + `X-SealPack-Network`).
+- [ ] Security audit of `SealPackSlab.sol` & Treasury hot-wallet multisig / withdrawal limits.
+- [ ] Deploy audited contract (`compileAndDeploySlab.ts --deploy --network mainnet`), bootstrap Morse Mainnet (`bootstrap:morse -- --network mainnet`), fund mainnet treasury, and set `SEALPACK_MAINNET_ENABLED=true`.

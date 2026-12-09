@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import type { RarityTier } from "../catalog/cards.js";
-import { CONFIG } from "../config.js";
+import { CONFIG, getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { PullRecord } from "../services/store.js";
 import type { MintStatus, OwnershipState } from "./types.js";
 
@@ -127,8 +127,9 @@ export async function allocateTreasuryNonceTx(
 export async function enqueueSlabMintJobTx(
   client: PoolClient,
   cardInstanceId: string,
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<string | null> {
-  const cleanContract = CONFIG.arcSlabContractAddress.trim();
+  const cleanContract = netCfg.arc.slabContractAddress.trim();
   if (!cleanContract || !/^0x[0-9a-fA-F]{40}$/.test(cleanContract)) {
     return null;
   }
@@ -739,9 +740,10 @@ export async function finalizeSlabBurnFailedSql(
 export async function getTokenMetadataJsonSql(
   pool: Pool,
   tokenIdOrCardId: string,
+  netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<Record<string, unknown> | null> {
   const cleanId = tokenIdOrCardId.trim().replace(/\.json$/i, "");
-  const contractLower = CONFIG.arcSlabContractAddress ? CONFIG.arcSlabContractAddress.trim().toLowerCase() : null;
+  const contractLower = netCfg.arc.slabContractAddress ? netCfg.arc.slabContractAddress.trim().toLowerCase() : null;
 
   const res = await pool.query<{
     card_instance_id: string;
@@ -796,7 +798,7 @@ export async function getTokenMetadataJsonSql(
 
   return {
     name: `${row.release_year} #${row.serial_number} ${row.name}`,
-    description: `${row.set_name} — ${row.tagline} | Vaulted & Walrus-verified graded collectible on Arc Testnet.`,
+    description: `${row.set_name} — ${row.tagline} | Vaulted & Walrus-verified graded collectible on ${netCfg.arc.chainName}.`,
     image: `${CONFIG.publicApiBaseUrl}/cards/${row.artwork_id}.png`,
     external_url: `${CONFIG.publicApiBaseUrl}/#/items/${encodeURIComponent(row.card_instance_id)}`,
     attributes: [
@@ -820,8 +822,8 @@ export async function getTokenMetadataJsonSql(
       vaultId,
       gradingId,
       standard: row.nft_standard || "ERC-721",
-      blockchain: "Arc Testnet",
-      chainId: CONFIG.arcChainId,
+      blockchain: netCfg.arc.chainName,
+      chainId: netCfg.arc.chainId,
       contractAddress: row.erc721_contract,
       tokenId: row.erc721_token_id,
       walrusBlobId: row.walrus_blob_id,

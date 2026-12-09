@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FocusEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FocusEvent, type MouseEvent } from "react";
 import {
   Droplets,
   ExternalLink,
@@ -9,7 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { SIDEBAR_MODULES, type ModuleId } from "../config/navigation";
-import { ARC_EXPLORER_URL } from "../config/reownAppKit";
+import { useNetwork } from "../context/NetworkContext";
 import { soundEngine } from "../services/sound";
 import { cn } from "../utils/cn";
 
@@ -33,30 +33,6 @@ interface ToolItemSpec {
   badge?: string;
   href?: string;
 }
-
-const SIDEBAR_TOOLS: ToolItemSpec[] = [
-  {
-    kind: "scout",
-    id: "ai-scout",
-    label: "AI Pack Scout",
-    icon: Sparkles,
-    badge: "AI",
-  },
-  {
-    kind: "external",
-    id: "arc-faucet",
-    label: "Arc Faucet",
-    icon: Droplets,
-    href: "https://faucet.circle.com",
-  },
-  {
-    kind: "external",
-    id: "arcscan",
-    label: "ArcScan",
-    icon: ShieldCheck,
-    href: ARC_EXPLORER_URL,
-  },
-];
 
 interface TooltipState {
   label: string;
@@ -83,7 +59,37 @@ export function AppSidebar({
   onOpenScout,
 }: AppSidebarProps) {
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
+  const { activeNetwork, networkConfig, selectNetwork, switchingNetwork } = useNetwork();
   const showDesktopCollapsed = collapsed && !mobileOpen;
+
+  const sidebarTools = useMemo<ToolItemSpec[]>(() => {
+    const tools: ToolItemSpec[] = [
+      {
+        kind: "scout",
+        id: "ai-scout",
+        label: "AI Pack Scout",
+        icon: Sparkles,
+        badge: "AI",
+      },
+    ];
+    if (networkConfig.arc.faucetUrl) {
+      tools.push({
+        kind: "external",
+        id: "arc-faucet",
+        label: "Arc Faucet",
+        icon: Droplets,
+        href: networkConfig.arc.faucetUrl,
+      });
+    }
+    tools.push({
+      kind: "external",
+      id: "arcscan",
+      label: networkConfig.isMainnet ? "ArcScan" : "ArcScan Testnet",
+      icon: ShieldCheck,
+      href: networkConfig.arc.explorerUrl,
+    });
+    return tools;
+  }, [networkConfig]);
 
   const hideTooltip = useCallback(() => {
     setTooltip(null);
@@ -309,7 +315,7 @@ export function AppSidebar({
               <div className="app-sidebar-group-label">Tools</div>
             )}
             <div className="app-sidebar-items">
-              {SIDEBAR_TOOLS.map((item) => {
+              {sidebarTools.map((item) => {
                 const Icon = item.icon;
                 if (item.kind === "external" && item.href) {
                   return (
@@ -392,26 +398,38 @@ export function AppSidebar({
 
         {/* Network Status Footer */}
         <div className="app-sidebar-footer">
-          <div
-            className={cn("app-sidebar-status", showDesktopCollapsed && "is-collapsed")}
-            tabIndex={showDesktopCollapsed ? 0 : undefined}
-            aria-label="Arc + Walrus Testnet"
+          <button
+            type="button"
+            disabled={switchingNetwork}
+            className={cn("app-sidebar-status w-full cursor-pointer border-0", showDesktopCollapsed && "is-collapsed")}
+            aria-label={`${networkConfig.displayName} — click to inspect network switch`}
+            data-testid="sidebar-network-toggle"
+            onClick={() => {
+              soundEngine.playClick();
+              void selectNetwork(activeNetwork === "testnet" ? "mainnet" : "testnet");
+            }}
             onMouseEnter={(e) =>
-              handleHoverEnter(e, { label: "Arc + Walrus Testnet", meta: "Live" })
+              handleHoverEnter(e, {
+                label: networkConfig.displayName,
+                meta: activeNetwork === "testnet" ? "Mainnet Soon (Audit)" : "Switch to Testnet",
+              })
             }
             onMouseLeave={hideTooltip}
             onFocus={(e) =>
-              handleFocusIn(e, { label: "Arc + Walrus Testnet", meta: "Live" })
+              handleFocusIn(e, {
+                label: networkConfig.displayName,
+                meta: activeNetwork === "testnet" ? "Mainnet Soon (Audit)" : "Switch to Testnet",
+              })
             }
             onBlur={hideTooltip}
           >
-            <span className="net-dot shrink-0" aria-hidden="true" />
+            <span className={cn("net-dot shrink-0", networkConfig.isMainnet && "is-mainnet")} aria-hidden="true" />
             {!showDesktopCollapsed && (
-              <span className="mono text-[11px] text-slate-400 truncate">
-                Arc + Walrus Testnet
+              <span className="mono text-[11px] text-slate-300 truncate">
+                {networkConfig.displayName}
               </span>
             )}
-          </div>
+          </button>
         </div>
       </aside>
 

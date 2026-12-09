@@ -5,6 +5,7 @@ import {
   DefaultWalrusWriteAdapter,
   HttpAggregatorReadAdapter,
   KeypairAdapter,
+  MAINNET_SEAL_COMMITTEE,
   RpcPublicationReader,
   addEncryptedEntryFromBytes,
   addEntryFromBytes,
@@ -19,7 +20,7 @@ import {
 } from "@arcadiasystems/morse-sdk";
 import { SuiGrpcClient } from "@mysten/sui/grpc";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
-import { CONFIG } from "../config.js";
+import { getNetworkConfig, type NetworkId, type NetworkRuntimeConfig } from "../config.js";
 import { canonicalJson, sha256Hex, type WalrusSealAnchor } from "./poolEngine.js";
 
 export interface MorseStatus {
@@ -67,16 +68,23 @@ export interface IMorseWalrusService {
   verifyEntryLive(collection: string, entryId: number | null, expectedSha256: string): Promise<WalrusReadVerification>;
 }
 
-function buildCliCmd(pubId: string, collection: string, entryId: number): string {
-  const netFlag = CONFIG.morseNetwork !== "testnet" ? ` --network ${CONFIG.morseNetwork}` : "";
+function buildCliCmd(network: NetworkId, pubId: string, collection: string, entryId: number): string {
+  const netFlag = network !== "testnet" ? ` --network ${network}` : "";
   return `morse${netFlag} entry read ${entryId} -P ${pubId} -C ${collection}`;
 }
 
 export class MorseWalrusService implements IMorseWalrusService {
+  private readonly netCfg: NetworkRuntimeConfig;
   private writeQueue: Promise<unknown> = Promise.resolve();
-  private cachedPubId: string = CONFIG.morsePublicationId;
-  private cachedCapId: string = CONFIG.morsePublisherCapId;
+  private cachedPubId: string;
+  private cachedCapId: string;
   private cachedCollections = new Set<string>();
+
+  constructor(netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
+    this.netCfg = netCfg;
+    this.cachedPubId = netCfg.morse.publicationId;
+    this.cachedCapId = netCfg.morse.publisherCapId;
+  }
 
   private withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.writeQueue.then(fn, fn);
@@ -88,24 +96,33 @@ export class MorseWalrusService implements IMorseWalrusService {
   }
 
   private resolveCfg() {
-    const cfg = morseConfig({ network: CONFIG.morseNetwork });
-    const rpcUrl = CONFIG.morseSuiRpcUrl || cfg.rpcUrl;
-    const aggregatorUrl = (cfg.walrusEndpoints?.aggregator || "https://aggregator.walrus-testnet.walrus.space").replace(
-      /\/$/,
-      "",
-    );
-    const suiExplorerUrl = `https://suiscan.xyz/${CONFIG.morseNetwork === "mainnet" ? "mainnet" : "testnet"}`;
+    const m = this.netCfg.morse;
+    const sealKeyServers =
+      m.network === "mainnet" && m.sealApiKey
+        ? MAINNET_SEAL_COMMITTEE.map((s) => ({
+            ...s,
+            apiKeyName: m.sealApiKeyName || "X-API-Key",
+            apiKey: m.sealApiKey,
+          }))
+        : undefined;
+    const cfg = morseConfig({
+      network: m.network,
+      ...(sealKeyServers ? { sealKeyServers } : {}),
+    });
+    const rpcUrl = m.suiRpcUrl || cfg.rpcUrl;
+    const aggregatorUrl = (m.aggregatorUrl || cfg.walrusEndpoints?.aggregator || "").replace(/\/$/, "");
+    const suiExplorerUrl = m.suiExplorerUrl.replace(/\/$/, "");
     return { cfg, rpcUrl, aggregatorUrl, suiExplorerUrl };
   }
 
   private makeClient(rpcUrl: string): SuiGrpcClient {
-    return new SuiGrpcClient({ network: CONFIG.morseNetwork, baseUrl: rpcUrl });
+    return new SuiGrpcClient({ network: this.netCfg.morse.network, baseUrl: rpcUrl });
   }
 
   private loadKeypair(): Ed25519Keypair | null {
-    if (!CONFIG.morsePrivateKey) return null;
+    if (!this.netCfg.morse.privateKey) return null;
     try {
-      return Ed25519Keypair.fromSecretKey(CONFIG.morsePrivateKey);
+      return Ed25519Keypair.fromSecretKey(this.netCfg.morse.privateKey);
     } catch {
       return null;
     }
@@ -125,7 +142,7 @@ export class MorseWalrusService implements IMorseWalrusService {
       const pubs = await reader.listPublicationsOwnedBy(toSuiAddress(suiAddress), { limit: 25 });
       for (const p of pubs.results) {
         const meta = await reader.getPublication(p.publicationId);
-        if (meta.slug === CONFIG.morsePublicationSlug) {
+        if (meta.slug === this.netCfg.morse.publicationSlug) {
           pubId = p.publicationId;
           collections = (meta.collections || []).map((c) => c.name);
           break;
@@ -204,7 +221,7 @@ export class MorseWalrusService implements IMorseWalrusService {
     const liveReady = Boolean(rpcConnected && keypair && publicationId && publisherCapId && hasSui && hasWal);
 
     return {
-      network: CONFIG.morseNetwork,
+      network: this.netCfg.morse.network,
       rpcUrl,
       rpcConnected,
       chainIdentifier,
@@ -212,7 +229,7 @@ export class MorseWalrusService implements IMorseWalrusService {
       morsePackageId: cfg.packageId,
       aggregatorUrl,
       suiExplorerUrl,
-      publicationSlug: CONFIG.morsePublicationSlug,
+      publicationSlug: this.netCfg.morse.publicationSlug,
       publicationId,
       publisherCapId,
       suiAddress,
@@ -230,13 +247,13 @@ export class MorseWalrusService implements IMorseWalrusService {
     txDigests: string[];
   }> {
     return this.withWriteLock(async () => {
-      if (!CONFIG.morsePrivateKey) {
-        throw new Error("MORSE_PRIVATE_KEY is required to bootstrap SealPack Morse publication.");
+      if (!this.netCfg.morse.privateKey) {
+        throw new Error(`MORSE private key is required to bootstrap SealPack (${this.netCfg.id}) Morse publication.`);
       }
       const { cfg, rpcUrl } = this.resolveCfg();
       const client = this.makeClient(rpcUrl);
-      const keypair = Ed25519Keypair.fromSecretKey(CONFIG.morsePrivateKey);
-      const adapter = KeypairAdapter.fromSecretKey(CONFIG.morsePrivateKey, client);
+      const keypair = Ed25519Keypair.fromSecretKey(this.netCfg.morse.privateKey);
+      const adapter = KeypairAdapter.fromSecretKey(this.netCfg.morse.privateKey, client);
       const suiAddress = keypair.toSuiAddress();
       const txDigests: string[] = [];
 
@@ -248,7 +265,7 @@ export class MorseWalrusService implements IMorseWalrusService {
       if (!pubId) {
         const created = await createPublication(adapter, cfg, {
           name: "SealPack Provably Fair Gacha Vault",
-          slug: CONFIG.morsePublicationSlug,
+          slug: this.netCfg.morse.publicationSlug,
         });
         pubId = created.publicationId;
         capId = created.publisherCapId;
@@ -266,9 +283,9 @@ export class MorseWalrusService implements IMorseWalrusService {
       }
 
       const required = [
-        CONFIG.morseCollections.packPools,
-        CONFIG.morseCollections.packPulls,
-        CONFIG.morseCollections.grailVaults,
+        this.netCfg.morse.collections.packPools,
+        this.netCfg.morse.collections.packPulls,
+        this.netCfg.morse.collections.grailVaults,
       ];
       for (const colName of required) {
         if (!existing.has(colName)) {
@@ -297,7 +314,8 @@ export class MorseWalrusService implements IMorseWalrusService {
   }
 
   private async ensureWriteReady() {
-    if (!CONFIG.morseAllowPublicAnchor || !CONFIG.morsePrivateKey) {
+    const m = this.netCfg.morse;
+    if (!m.allowPublicAnchor || !m.privateKey) {
       return null;
     }
     if (!this.cachedPubId || !this.cachedCapId) {
@@ -307,10 +325,21 @@ export class MorseWalrusService implements IMorseWalrusService {
     }
     const { cfg, rpcUrl, aggregatorUrl, suiExplorerUrl } = this.resolveCfg();
     const client = this.makeClient(rpcUrl);
-    const keypair = Ed25519Keypair.fromSecretKey(CONFIG.morsePrivateKey);
-    const adapter = KeypairAdapter.fromSecretKey(CONFIG.morsePrivateKey, client);
+    const keypair = Ed25519Keypair.fromSecretKey(m.privateKey);
+    const adapter = KeypairAdapter.fromSecretKey(m.privateKey, client);
     const walrusWriter = DefaultWalrusWriteAdapter.fromConfig(
-      { network: CONFIG.morseNetwork, suiClient: client },
+      {
+        network: m.network,
+        suiClient: client,
+        ...(m.uploadRelayUrl
+          ? {
+              uploadRelay: {
+                host: m.uploadRelayUrl,
+                sendTip: { max: m.uploadRelayMaxTipMist },
+              },
+            }
+          : {}),
+      },
       keypair,
     );
     return {
@@ -331,29 +360,72 @@ export class MorseWalrusService implements IMorseWalrusService {
     const bytes = new TextEncoder().encode(serialized);
     const contentSha256 = sha256Hex(bytes);
     const now = new Date().toISOString();
+    const m = this.netCfg.morse;
 
     return this.withWriteLock(async () => {
       try {
         const ctx = await this.ensureWriteReady();
         if (!ctx) throw new Error("Morse write disabled");
-        const seal = DefaultSealAdapter.fromMorseConfig(ctx.cfg, {}, ctx.client);
-        const nonce = new Uint8Array(randomBytes(16));
-        const sealId = buildPublisherSealId(ctx.publicationId, nonce);
-        const result = await addEncryptedEntryFromBytes(ctx.adapter, ctx.cfg, {
+
+        const useEncryptedSeal = m.network === "testnet" || Boolean(m.sealApiKey);
+        if (useEncryptedSeal) {
+          const seal = DefaultSealAdapter.fromMorseConfig(ctx.cfg, {}, ctx.client);
+          const nonce = new Uint8Array(randomBytes(16));
+          const sealId = buildPublisherSealId(ctx.publicationId, nonce);
+          const result = await addEncryptedEntryFromBytes(ctx.adapter, ctx.cfg, {
+            walrus: ctx.walrusWriter,
+            seal,
+            publicationId: ctx.publicationId,
+            publisherCapId: ctx.publisherCapId,
+            collectionName: collection,
+            name: entryName.slice(0, 240),
+            plaintext: bytes,
+            contentType: "application/json",
+            sealId,
+            upload: { epochs: m.defaultEpochs, deletable: true },
+          });
+          return {
+            mode: "live_walrus_morse",
+            publicationSlug: m.publicationSlug,
+            publicationId: ctx.publicationId,
+            collection,
+            entryName,
+            entryId: result.entryId,
+            revisionId: result.revisionId,
+            blobId: result.blobId,
+            suiTxDigest: result.digest,
+            suiTxUrl: `${ctx.suiExplorerUrl}/tx/${result.digest}`,
+            walrusUrl: `${ctx.aggregatorUrl}/v1/blobs/${result.blobId}`,
+            contentSha256,
+            cliVerifyCommand: buildCliCmd(m.network, ctx.publicationId, collection, result.entryId),
+            sealedAt: now,
+          };
+        }
+
+        // Walrus Mainnet without commercial Seal API key: anchor public cryptographic SHA-256 commitment
+        const commitmentBytes = new TextEncoder().encode(
+          canonicalJson({
+            commitVersion: 1,
+            mode: "public_sha256_commitment",
+            collection,
+            entryName,
+            contentSha256,
+            sealedAt: now,
+          }),
+        );
+        const result = await addEntryFromBytes(ctx.adapter, ctx.cfg, {
           walrus: ctx.walrusWriter,
-          seal,
           publicationId: ctx.publicationId,
           publisherCapId: ctx.publisherCapId,
           collectionName: collection,
           name: entryName.slice(0, 240),
-          plaintext: bytes,
+          bytes: commitmentBytes,
           contentType: "application/json",
-          sealId,
-          upload: { epochs: CONFIG.morseDefaultEpochs, deletable: true },
+          upload: { epochs: m.defaultEpochs, deletable: true },
         });
         return {
           mode: "live_walrus_morse",
-          publicationSlug: CONFIG.morsePublicationSlug,
+          publicationSlug: m.publicationSlug,
           publicationId: ctx.publicationId,
           collection,
           entryName,
@@ -364,14 +436,14 @@ export class MorseWalrusService implements IMorseWalrusService {
           suiTxUrl: `${ctx.suiExplorerUrl}/tx/${result.digest}`,
           walrusUrl: `${ctx.aggregatorUrl}/v1/blobs/${result.blobId}`,
           contentSha256,
-          cliVerifyCommand: buildCliCmd(ctx.publicationId, collection, result.entryId),
+          cliVerifyCommand: buildCliCmd(m.network, ctx.publicationId, collection, result.entryId),
           sealedAt: now,
         };
       } catch (err) {
-        console.warn("[MorseWalrus] sealEntry fallback to local_staged:", err instanceof Error ? err.message : err);
+        console.warn(`[MorseWalrus:${m.network}] sealEntry fallback to local_staged:`, err instanceof Error ? err.message : err);
         return {
           mode: "local_staged",
-          publicationSlug: CONFIG.morsePublicationSlug,
+          publicationSlug: m.publicationSlug,
           collection,
           entryName,
           entryId: null,
@@ -388,13 +460,14 @@ export class MorseWalrusService implements IMorseWalrusService {
     const bytes = new TextEncoder().encode(serialized);
     const contentSha256 = sha256Hex(bytes);
     const now = new Date().toISOString();
+    const m = this.netCfg.morse;
 
     return this.withWriteLock(async () => {
       try {
         const ctx = await this.ensureWriteReady();
         if (!ctx) throw new Error("Morse write disabled");
         const upload = await ctx.walrusWriter.uploadBlob(bytes, {
-          epochs: CONFIG.morseDefaultEpochs,
+          epochs: m.defaultEpochs,
           deletable: true,
         });
         const pubRes = await publishDirect(ctx.adapter, ctx.cfg, {
@@ -407,7 +480,7 @@ export class MorseWalrusService implements IMorseWalrusService {
         });
         return {
           mode: "live_walrus_morse",
-          publicationSlug: CONFIG.morsePublicationSlug,
+          publicationSlug: m.publicationSlug,
           publicationId: ctx.publicationId,
           collection,
           entryName: `entry-${entryId}-reveal`,
@@ -418,14 +491,14 @@ export class MorseWalrusService implements IMorseWalrusService {
           suiTxUrl: `${ctx.suiExplorerUrl}/tx/${pubRes.digest}`,
           walrusUrl: `${ctx.aggregatorUrl}/v1/blobs/${upload.blobId}`,
           contentSha256,
-          cliVerifyCommand: buildCliCmd(ctx.publicationId, collection, entryId),
+          cliVerifyCommand: buildCliCmd(m.network, ctx.publicationId, collection, entryId),
           sealedAt: now,
         };
       } catch (err) {
-        console.warn("[MorseWalrus] revealEntryDirect fallback:", err instanceof Error ? err.message : err);
+        console.warn(`[MorseWalrus:${m.network}] revealEntryDirect fallback:`, err instanceof Error ? err.message : err);
         return {
           mode: "local_staged",
-          publicationSlug: CONFIG.morsePublicationSlug,
+          publicationSlug: m.publicationSlug,
           collection,
           entryName: `entry-${entryId}-reveal`,
           entryId,
@@ -442,6 +515,7 @@ export class MorseWalrusService implements IMorseWalrusService {
     const bytes = new TextEncoder().encode(serialized);
     const contentSha256 = sha256Hex(bytes);
     const now = new Date().toISOString();
+    const m = this.netCfg.morse;
 
     return this.withWriteLock(async () => {
       try {
@@ -455,11 +529,11 @@ export class MorseWalrusService implements IMorseWalrusService {
           name: entryName.slice(0, 240),
           bytes,
           contentType: "application/json",
-          upload: { epochs: CONFIG.morseDefaultEpochs, deletable: true },
+          upload: { epochs: m.defaultEpochs, deletable: true },
         });
         return {
           mode: "live_walrus_morse",
-          publicationSlug: CONFIG.morsePublicationSlug,
+          publicationSlug: m.publicationSlug,
           publicationId: ctx.publicationId,
           collection,
           entryName,
@@ -470,14 +544,14 @@ export class MorseWalrusService implements IMorseWalrusService {
           suiTxUrl: `${ctx.suiExplorerUrl}/tx/${result.digest}`,
           walrusUrl: `${ctx.aggregatorUrl}/v1/blobs/${result.blobId}`,
           contentSha256,
-          cliVerifyCommand: buildCliCmd(ctx.publicationId, collection, result.entryId),
+          cliVerifyCommand: buildCliCmd(m.network, ctx.publicationId, collection, result.entryId),
           sealedAt: now,
         };
       } catch (err) {
-        console.warn("[MorseWalrus] publishPublicEntry fallback:", err instanceof Error ? err.message : err);
+        console.warn(`[MorseWalrus:${m.network}] publishPublicEntry fallback:`, err instanceof Error ? err.message : err);
         return {
           mode: "local_staged",
-          publicationSlug: CONFIG.morsePublicationSlug,
+          publicationSlug: m.publicationSlug,
           collection,
           entryName,
           entryId: null,
@@ -509,7 +583,7 @@ export class MorseWalrusService implements IMorseWalrusService {
 
     const { cfg, rpcUrl } = this.resolveCfg();
     const client = this.makeClient(rpcUrl);
-    if (!this.cachedPubId && CONFIG.morsePrivateKey) {
+    if (!this.cachedPubId && this.netCfg.morse.privateKey) {
       const kp = this.loadKeypair();
       if (kp) await this.discoverIds(client, cfg, kp.toSuiAddress()).catch(() => {});
     }
@@ -544,14 +618,14 @@ export class MorseWalrusService implements IMorseWalrusService {
         sha256Match: false,
         encrypted: true,
         payload: null,
-        cliVerifyCommand: buildCliCmd(publicationId, collection, entryId),
+        cliVerifyCommand: buildCliCmd(this.netCfg.morse.network, publicationId, collection, entryId),
       };
     }
 
     let bytes: Uint8Array;
     let source = "direct_storage_nodes";
     try {
-      const directReader = DefaultWalrusReadAdapter.fromConfig({ network: CONFIG.morseNetwork, suiClient: client });
+      const directReader = DefaultWalrusReadAdapter.fromConfig({ network: this.netCfg.morse.network, suiClient: client });
       bytes = await directReader.readBlobRef(rev.blobRef);
     } catch {
       const aggReader = HttpAggregatorReadAdapter.fromMorseConfig(cfg, client);
@@ -577,7 +651,7 @@ export class MorseWalrusService implements IMorseWalrusService {
       sha256Match,
       encrypted: false,
       payload,
-      cliVerifyCommand: buildCliCmd(publicationId, collection, entryId),
+      cliVerifyCommand: buildCliCmd(this.netCfg.morse.network, publicationId, collection, entryId),
     };
   }
 }

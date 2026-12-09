@@ -1,3 +1,5 @@
+import { apiUrl, getActiveNetworkId } from "../config/networkConfig";
+
 export type ScoutMachineId = "spark" | "nova" | "sovereign";
 
 export interface ScoutContext {
@@ -132,7 +134,9 @@ export class ScoutApiError extends Error {
 }
 
 export async function getScoutStatus(): Promise<ScoutStatus> {
-  const res = await fetch("/api/ai/scout/status");
+  const res = await fetch(apiUrl("/api/ai/scout/status"), {
+    headers: { "X-SealPack-Network": getActiveNetworkId() },
+  });
   const data = (await res.json().catch(() => ({}))) as ScoutStatus & { error?: string };
   if (!res.ok) {
     throw new ScoutApiError(data.error || `Failed to load AI Scout status (${res.status})`, undefined, res.status);
@@ -150,7 +154,9 @@ export async function getScoutSnapshot(params: {
   if (params.machineId) qs.set("machineId", params.machineId);
   if (params.pullId) qs.set("pullId", params.pullId);
   const query = qs.toString();
-  const res = await fetch(`/api/ai/scout/snapshot${query ? `?${query}` : ""}`);
+  const res = await fetch(apiUrl(`/api/ai/scout/snapshot${query ? `?${query}` : ""}`), {
+    headers: { "X-SealPack-Network": getActiveNetworkId() },
+  });
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     snapshot?: ScoutSnapshot;
@@ -171,11 +177,12 @@ export async function streamScoutChat(
   onEvent: (event: ScoutStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch("/api/ai/scout/chat", {
+  const res = await fetch(apiUrl("/api/ai/scout/chat"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
+      "X-SealPack-Network": getActiveNetworkId(),
     },
     body: JSON.stringify(params),
     signal,

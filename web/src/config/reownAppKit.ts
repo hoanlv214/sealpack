@@ -1,79 +1,131 @@
-import { createAppKit } from "@reown/appkit/react";
+import { createAppKit, type AppKit } from "@reown/appkit/react";
 import { defineChain, type AppKitNetwork } from "@reown/appkit/networks";
 import { WagmiAdapter } from "@reown/appkit-adapter-wagmi";
 import { parseAbi } from "viem";
-
-export const ARC_CHAIN_ID = 5042002;
-export const ARC_RPC_PRIMARY = "https://arc-testnet.drpc.org";
-export const ARC_RPC_FALLBACK = "https://arc-testnet-rpc.publicnode.com";
-export const ARC_EXPLORER_URL = "https://testnet.arcscan.app";
-export const ARC_USDC_ADDRESS = "0x3600000000000000000000000000000000000000" as const;
+import type {
+  NetworkId,
+  PublicNetworkConfig,
+  PublicRuntimeConfig,
+} from "./networkConfig";
 
 export const ERC20_USDC_ABI = parseAbi([
   "function balanceOf(address owner) view returns (uint256)",
   "function transfer(address to, uint256 value) returns (bool)",
 ]);
 
-export const arcTestnetChain: AppKitNetwork = defineChain({
-  id: ARC_CHAIN_ID,
-  name: "Arc Testnet",
-  chainNamespace: "eip155",
-  caipNetworkId: `eip155:${ARC_CHAIN_ID}`,
-  nativeCurrency: {
-    name: "USDC",
-    symbol: "USDC",
-    decimals: 18,
-  },
-  rpcUrls: {
-    default: {
-      http: [ARC_RPC_PRIMARY, ARC_RPC_FALLBACK],
+let wagmiAdapterInstance: WagmiAdapter | null = null;
+let appKitInstance: AppKit | null = null;
+let chainsByNetwork: Record<NetworkId, AppKitNetwork> | null = null;
+
+function buildAppKitChain(net: PublicNetworkConfig): AppKitNetwork {
+  return defineChain({
+    id: net.arc.chainId,
+    name: net.arc.chainName,
+    chainNamespace: "eip155",
+    caipNetworkId: `eip155:${net.arc.chainId}`,
+    nativeCurrency: {
+      name: "USDC",
+      symbol: "USDC",
+      decimals: 18,
     },
-  },
-  blockExplorers: {
-    default: {
-      name: "ArcScan Testnet",
-      url: ARC_EXPLORER_URL,
+    rpcUrls: {
+      default: {
+        http: net.arc.rpcUrls,
+      },
     },
-  },
-});
+    blockExplorers: {
+      default: {
+        name: net.isMainnet ? "ArcScan" : "ArcScan Testnet",
+        url: net.arc.explorerUrl,
+      },
+    },
+    testnet: !net.isMainnet,
+  });
+}
 
-export const projectId =
-  (import.meta.env.VITE_WALLETCONNECT_PROJECT_ID as string) ||
-  "b56e18d47c72ab683b10814fe9495694";
+export function initReownAppKit(
+  runtimeConfig: PublicRuntimeConfig,
+  initialNetwork: NetworkId,
+): void {
+  if (appKitInstance && wagmiAdapterInstance) {
+    return;
+  }
 
-export const wagmiAdapter = new WagmiAdapter({
-  networks: [arcTestnetChain],
-  projectId,
-  ssr: false,
-});
+  const testnetChain = buildAppKitChain(runtimeConfig.networks.testnet);
+  const mainnetChain = buildAppKitChain(runtimeConfig.networks.mainnet);
+  chainsByNetwork = {
+    testnet: testnetChain,
+    mainnet: mainnetChain,
+  };
 
-export const appKit = createAppKit({
-  adapters: [wagmiAdapter],
-  networks: [arcTestnetChain],
-  defaultNetwork: arcTestnetChain,
-  metadata: {
-    name: "SealPack",
-    description: "Provably Fair Sealed Gacha Packs & Crowd-Funded Grail Vault on Arc Testnet & Walrus",
-    url: typeof window !== "undefined" ? window.location.origin : "http://localhost:5175",
-    icons: [],
-  },
-  projectId,
-  features: {
-    analytics: false,
-    email: false,
-    socials: [],
-  },
-  themeMode: "dark",
-  themeVariables: {
-    "--w3m-accent": "#c7f284",
-    "--w3m-border-radius-master": "2px",
-  },
-});
+  const orderedNetworks: [AppKitNetwork, ...AppKitNetwork[]] =
+    initialNetwork === "mainnet"
+      ? [mainnetChain, testnetChain]
+      : [testnetChain, mainnetChain];
 
-export async function openAppKitModal(view?: "Connect" | "Account" | "Networks"): Promise<void> {
-  await appKit.open(view ? { view } : undefined);
+  const projectId =
+    runtimeConfig.walletConnectProjectId ||
+    (import.meta.env.VITE_WALLETCONNECT_PROJECT_ID as string) ||
+    "";
+
+  wagmiAdapterInstance = new WagmiAdapter({
+    networks: orderedNetworks,
+    projectId,
+    ssr: false,
+  });
+
+  appKitInstance = createAppKit({
+    adapters: [wagmiAdapterInstance],
+    networks: orderedNetworks,
+    defaultNetwork: chainsByNetwork[initialNetwork],
+    metadata: {
+      name: "SealPack",
+      description:
+        "Provably Fair Sealed Gacha Packs & Crowd-Funded Grail Vault on Arc & Walrus",
+      url:
+        typeof window !== "undefined"
+          ? window.location.origin
+          : "http://localhost:5175",
+      icons: [],
+    },
+    projectId,
+    features: {
+      analytics: false,
+      email: false,
+      socials: [],
+    },
+    themeMode: "dark",
+    themeVariables: {
+      "--w3m-accent": "#c7f284",
+      "--w3m-border-radius-master": "2px",
+    },
+  });
+}
+
+export function getWagmiConfig() {
+  if (!wagmiAdapterInstance) {
+    throw new Error("Reown WagmiAdapter is not initialized yet.");
+  }
+  return wagmiAdapterInstance.wagmiConfig;
+}
+
+export async function openAppKitModal(
+  view?: "Connect" | "Account" | "Networks",
+): Promise<void> {
+  if (!appKitInstance) {
+    throw new Error("Reown AppKit is not initialized yet.");
+  }
+  await appKitInstance.open(view ? { view } : undefined);
 }
 
 export async function closeAppKitModal(): Promise<void> {
-  await appKit.close();
+  if (!appKitInstance) return;
+  await appKitInstance.close();
+}
+
+export async function switchAppKitNetwork(networkId: NetworkId): Promise<void> {
+  if (!appKitInstance || !chainsByNetwork) return;
+  const targetChain = chainsByNetwork[networkId];
+  if (!targetChain) return;
+  await appKitInstance.switchNetwork(targetChain, { throwOnFailure: false });
 }

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, dirname } from "node:path";
 import { Pool, type PoolClient } from "pg";
 import type { MachineId } from "../catalog/cards.js";
+import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { MachinePool, WalrusSealAnchor } from "../services/poolEngine.js";
 import type { GrailVaultState, PersistedState, PullRecord, VaultContribution } from "../services/store.js";
 import { ensureSchemaAndSeedFast } from "./migrations/index.js";
@@ -462,11 +463,12 @@ export function extractMaskedDbHost(connectionString: string): string | null {
 export class JsonFileRepository implements IStateRepository {
   readonly kind = "json_file" as const;
   private readonly filePath: string;
-  private readonly p0 = new JsonP0StoreHelper();
+  private readonly p0: JsonP0StoreHelper;
   private lastState: PersistedState | null = null;
 
-  constructor(filePath: string) {
+  constructor(filePath: string, netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
     this.filePath = filePath;
+    this.p0 = new JsonP0StoreHelper(netCfg);
   }
 
   async init(): Promise<void> {
@@ -701,9 +703,11 @@ export class PostgresRepository implements IStateRepository {
   readonly kind = "postgres" as const;
   private readonly pool: Pool;
   private readonly hostLabel: string;
+  private readonly netCfg: NetworkRuntimeConfig;
   private initialized = false;
 
-  constructor(connectionString: string) {
+  constructor(connectionString: string, netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
+    this.netCfg = netCfg;
     const cleanUrl = connectionString.trim();
     const needsSsl =
       cleanUrl.includes("neon.tech") ||
@@ -1095,7 +1099,7 @@ export class PostgresRepository implements IStateRepository {
         pulls: params.pulls,
         isCombo: params.pulls.length > 1,
         revealOutbox: params.revealOutbox,
-      });
+      }, this.netCfg);
     });
   }
 
@@ -1126,7 +1130,7 @@ export class PostgresRepository implements IStateRepository {
           contribution: params.contribution!,
           insertUsedTxHash: (txHash, consumedFor) => this.insertUsedTxHash(client, txHash, consumedFor, true),
           upsertPull: (pull) => this.upsertPull(client, pull),
-        }),
+        }, this.netCfg),
       );
     }
     await this.withTx(async (client) => {
@@ -1140,7 +1144,7 @@ export class PostgresRepository implements IStateRepository {
           walrusPoolSeal: params.vault.walrusSeal,
           pulls: [params.prizePull],
           isCombo: false,
-        });
+        }, this.netCfg);
       }
     });
   }
@@ -1268,7 +1272,7 @@ export class PostgresRepository implements IStateRepository {
     }) => StagedBuybackAnchorPayload;
   }): Promise<{ updatedPulls: PullRecord[]; stagedAnchor: StagedBuybackAnchorPayload }> {
     await this.init();
-    return this.withTx((client) => finalizePayoutConfirmedSql(client, params));
+    return this.withTx((client) => finalizePayoutConfirmedSql(client, params, this.netCfg));
   }
 
   async finalizePayoutFailed(params: { payoutId: string; reason: string }) {
@@ -1325,7 +1329,7 @@ export class PostgresRepository implements IStateRepository {
 
   async getCardDetail(cardInstanceId: string): Promise<CardInstanceDetailDTO | null> {
     await this.init();
-    return getCardDetailSql(this.pool, cardInstanceId);
+    return getCardDetailSql(this.pool, cardInstanceId, this.netCfg);
   }
 
   async getProgressionData(wallet: string): Promise<ProgressionResponseDTO> {
@@ -1357,7 +1361,7 @@ export class PostgresRepository implements IStateRepository {
     activePool: MachinePool;
   }) {
     await this.init();
-    return this.withTx((client) => createBattleSql(client, params));
+    return this.withTx((client) => createBattleSql(client, params, this.netCfg));
   }
 
   async joinBattle(params: {
@@ -1368,12 +1372,12 @@ export class PostgresRepository implements IStateRepository {
     activePool: MachinePool;
   }) {
     await this.init();
-    return this.withTx((client) => joinBattleSql(client, params));
+    return this.withTx((client) => joinBattleSql(client, params, this.netCfg));
   }
 
   async fillBattleBots(params: { battleId: string; activePool: MachinePool }) {
     await this.init();
-    return this.withTx((client) => fillBotsAndResolveSql(client, params));
+    return this.withTx((client) => fillBotsAndResolveSql(client, params, this.netCfg));
   }
 
   async recordWalrusBattleAnchored(params: {
@@ -1431,7 +1435,7 @@ export class PostgresRepository implements IStateRepository {
     giftOutboxJobId: string;
   }> {
     await this.init();
-    return this.withTx((client) => claimGiftPackSql(client, params));
+    return this.withTx((client) => claimGiftPackSql(client, params, this.netCfg));
   }
 
   async cancelGiftPack(params: { giftId: string; senderWallet: string }): Promise<void> {
@@ -1481,7 +1485,7 @@ export class PostgresRepository implements IStateRepository {
     tradeOutboxJobId: string;
   }> {
     await this.init();
-    return this.withTx((client) => acceptTradeOfferSql(client, params));
+    return this.withTx((client) => acceptTradeOfferSql(client, params, this.netCfg));
   }
 
   async cancelTradeOffer(params: { tradeId: string; actorWallet: string }): Promise<void> {
@@ -1645,7 +1649,7 @@ export class PostgresRepository implements IStateRepository {
 
   async getTokenMetadataJson(tokenIdOrCardId: string): Promise<Record<string, unknown> | null> {
     await this.init();
-    return getTokenMetadataJsonSql(this.pool, tokenIdOrCardId);
+    return getTokenMetadataJsonSql(this.pool, tokenIdOrCardId, this.netCfg);
   }
 
   async close(): Promise<void> {
