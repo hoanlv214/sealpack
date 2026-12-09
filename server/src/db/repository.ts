@@ -447,7 +447,7 @@ export interface IStateRepository {
     txBroadcasted: boolean;
     txHash?: string | null;
   }): Promise<void>;
-  getTokenMetadataJson?(tokenIdOrCardId: string): Promise<Record<string, unknown> | null>;
+  getTokenMetadataJson?(tokenIdOrCardId: string, contractAddress?: string): Promise<Record<string, unknown> | null>;
   hasCardVerifyXp?(cardInstanceId: string, wallet: string): Promise<boolean>;
 }
 
@@ -1647,9 +1647,12 @@ export class PostgresRepository implements IStateRepository {
     return res.rows.length > 0;
   }
 
-  async getTokenMetadataJson(tokenIdOrCardId: string): Promise<Record<string, unknown> | null> {
+  async getTokenMetadataJson(
+    tokenIdOrCardId: string,
+    contractAddress?: string,
+  ): Promise<Record<string, unknown> | null> {
     await this.init();
-    return getTokenMetadataJsonSql(this.pool, tokenIdOrCardId, this.netCfg);
+    return getTokenMetadataJsonSql(this.pool, tokenIdOrCardId, this.netCfg, contractAddress);
   }
 
   async close(): Promise<void> {

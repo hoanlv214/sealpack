@@ -956,7 +956,11 @@ export function createApp(customDeps?: {
   app.get("/api/nft/metadata/:tokenIdOrCardId", async (req, res) => {
     try {
       const ctx = ctxOf(req);
-      const metadata = await ctx.store.getNftMetadata(String(req.params.tokenIdOrCardId || ""));
+      const contractAddress = typeof req.query.contract === "string" ? req.query.contract : undefined;
+      const metadata = await ctx.store.getNftMetadata(
+        String(req.params.tokenIdOrCardId || ""),
+        contractAddress,
+      );
       if (!metadata) {
         res.status(404).json({ error: "Token metadata not found" });
         return;

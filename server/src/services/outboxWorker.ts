@@ -447,6 +447,7 @@ export class OutboxWorker {
           const receipt = await this.slabNft.burnVaultedSlab({
             tokenId: reserved.tokenId,
             nonce: reserved.nonce,
+            contractAddress: reserved.contractAddress,
           });
           await this.repo.finalizeSlabBurnConfirmed({
             cardInstanceId: reserved.cardInstanceId,

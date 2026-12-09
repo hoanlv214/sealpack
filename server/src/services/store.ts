@@ -1963,6 +1963,7 @@ export class SealPackStore {
         tokenId: reserved.tokenId,
         recipientWallet: reserved.recipientWallet,
         nonce: reserved.nonce,
+        contractAddress: reserved.contractAddress,
       });
       const updatedLegacy = await this.repo.finalizeSlabWithdrawConfirmed({
         cardInstanceId: reserved.cardInstanceId,
@@ -1998,13 +1999,19 @@ export class SealPackStore {
     if (detail.mintStatus !== "MINTED_ONCHAIN" || !detail.erc721TokenId) {
       throw new Error(`Card ${cardInstanceId} has not finished ERC-721 minting yet (${detail.mintStatus}).`);
     }
-    return this.slabNft.verifyOnChainOwner({ tokenId: detail.erc721TokenId });
+    return this.slabNft.verifyOnChainOwner({
+      tokenId: detail.erc721TokenId,
+      contractAddress: detail.erc721Contract ?? undefined,
+    });
   }
 
-  async getNftMetadata(tokenIdOrCardId: string): Promise<Record<string, unknown> | null> {
+  async getNftMetadata(
+    tokenIdOrCardId: string,
+    contractAddress?: string,
+  ): Promise<Record<string, unknown> | null> {
     await this.ensureInitialized();
     if (!this.repo.getTokenMetadataJson) return null;
-    return this.repo.getTokenMetadataJson(tokenIdOrCardId);
+    return this.repo.getTokenMetadataJson(tokenIdOrCardId, contractAddress);
   }
 
   async getVaults() {

@@ -587,11 +587,12 @@ export async function finalizePayoutConfirmedSql(
     card_instance_id: string;
     ownership_state: OwnershipState;
     mint_status: MintStatus;
+    erc721_contract: string | null;
     erc721_token_id: string | null;
     record: PullRecord;
   }>(
     `
-    SELECT pi.card_instance_id, ci.ownership_state, ci.mint_status, ci.erc721_token_id, sp.record
+    SELECT pi.card_instance_id, ci.ownership_state, ci.mint_status, ci.erc721_contract, ci.erc721_token_id, sp.record
     FROM sealpack_payout_items pi
     JOIN sealpack_card_instances ci ON ci.card_instance_id = pi.card_instance_id
     JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
@@ -738,7 +739,7 @@ export async function finalizePayoutConfirmedSql(
       createdAt: params.boughtBackAt,
     });
 
-    if (row.mint_status === "MINTED_ONCHAIN" && row.erc721_token_id && netCfg.arc.slabContractAddress) {
+    if (row.mint_status === "MINTED_ONCHAIN" && row.erc721_token_id && (row.erc721_contract || netCfg.arc.slabContractAddress)) {
       await client.query(
         `
         INSERT INTO sealpack_outbox_jobs (

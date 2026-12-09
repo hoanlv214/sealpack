@@ -3,7 +3,9 @@ import {
   createWalletClient,
   defineChain,
   fallback,
+  getAddress,
   http,
+  isAddress,
   keccak256,
   parseEventLogs,
   stringToBytes,
@@ -77,10 +79,23 @@ export interface IArcSlabNftService {
     tokenId: string;
     recipientWallet: string;
     nonce: number;
+    contractAddress?: string;
   }): Promise<SlabTxReceipt>;
-  burnVaultedSlab(params: { tokenId: string; nonce: number }): Promise<SlabTxReceipt>;
-  verifyOnChainOwner(params: { tokenId: string }): Promise<SlabOnChainVerification>;
+  burnVaultedSlab(params: { tokenId: string; nonce: number; contractAddress?: string }): Promise<SlabTxReceipt>;
+  verifyOnChainOwner(params: { tokenId: string; contractAddress?: string }): Promise<SlabOnChainVerification>;
 }
+
+const SUPPORTS_INTERFACE_ABI = [
+  {
+    type: "function",
+    name: "supportsInterface",
+    stateMutability: "view",
+    inputs: [{ name: "interfaceId", type: "bytes4" }],
+    outputs: [{ name: "", type: "bool" }],
+  },
+] as const;
+
+const ERC4906_INTERFACE_ID = "0x49064906" as const;
 
 function normalizeBytes32(raw: string): `0x${string}` {
   const clean = (raw || "").trim().replace(/^0x/i, "");
@@ -115,10 +130,35 @@ export class ArcSlabNftService implements IArcSlabNftService {
 
   private getContractAddress(): `0x${string}` {
     const addr = this.netCfg.arc.slabContractAddress;
-    if (!addr || !/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+    if (!addr || !isAddress(addr)) {
       throw new Error(`ERC-721 contract address is not configured for ${this.netCfg.arc.chainName}.`);
     }
-    return addr as `0x${string}`;
+    return getAddress(addr);
+  }
+
+  private resolveContractAddress(override?: string | null): `0x${string}` {
+    const candidate = (override || "").trim();
+    if (candidate) {
+      if (!isAddress(candidate)) {
+        throw new Error(`Invalid ERC-721 contract address override: ${candidate}`);
+      }
+      return getAddress(candidate);
+    }
+    return this.getContractAddress();
+  }
+
+  private async supportsSafeWithdraw(contractAddress: `0x${string}`): Promise<boolean> {
+    try {
+      const supported = await this.publicClient.readContract({
+        address: contractAddress,
+        abi: SUPPORTS_INTERFACE_ABI,
+        functionName: "supportsInterface",
+        args: [ERC4906_INTERFACE_ID],
+      });
+      return Boolean(supported);
+    } catch {
+      return false;
+    }
   }
 
   getContractInfo(): SlabContractInfo {
@@ -241,9 +281,10 @@ export class ArcSlabNftService implements IArcSlabNftService {
     tokenId: string;
     recipientWallet: string;
     nonce: number;
+    contractAddress?: string;
   }): Promise<SlabTxReceipt> {
     const account = this.getVaultAccount();
-    const contractAddress = this.getContractAddress();
+    const contractAddress = this.resolveContractAddress(params.contractAddress);
     const walletClient = createWalletClient({
       account,
       chain: this.chain,
@@ -254,7 +295,8 @@ export class ArcSlabNftService implements IArcSlabNftService {
 
     const recipientAddr = params.recipientWallet as `0x${string}`;
     const recipientCode = await this.publicClient.getCode({ address: recipientAddr }).catch(() => "0x");
-    const useSafeWithdraw = Boolean(recipientCode && recipientCode !== "0x");
+    const isContractRecipient = Boolean(recipientCode && recipientCode !== "0x");
+    const useSafeWithdraw = isContractRecipient ? await this.supportsSafeWithdraw(contractAddress) : false;
     const txHash = await walletClient.writeContract({
       address: contractAddress,
       abi: SEALPACK_SLAB_ABI,
@@ -276,9 +318,9 @@ export class ArcSlabNftService implements IArcSlabNftService {
     };
   }
 
-  async burnVaultedSlab(params: { tokenId: string; nonce: number }): Promise<SlabTxReceipt> {
+  async burnVaultedSlab(params: { tokenId: string; nonce: number; contractAddress?: string }): Promise<SlabTxReceipt> {
     const account = this.getVaultAccount();
-    const contractAddress = this.getContractAddress();
+    const contractAddress = this.resolveContractAddress(params.contractAddress);
     const walletClient = createWalletClient({
       account,
       chain: this.chain,
@@ -308,8 +350,8 @@ export class ArcSlabNftService implements IArcSlabNftService {
     };
   }
 
-  async verifyOnChainOwner(params: { tokenId: string }): Promise<SlabOnChainVerification> {
-    const contractAddress = this.getContractAddress();
+  async verifyOnChainOwner(params: { tokenId: string; contractAddress?: string }): Promise<SlabOnChainVerification> {
+    const contractAddress = this.resolveContractAddress(params.contractAddress);
     const contractLower = contractAddress.toLowerCase();
     const tid = BigInt(params.tokenId);
 

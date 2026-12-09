@@ -438,7 +438,7 @@ export async function requestSlabWithdrawSql(
     fromAddress: params.fromAddress,
     txPurpose: "ERC721_WITHDRAW",
     entityId: `${row.card_instance_id}:${recipientLower}`,
-    toAddress: params.contractAddress,
+    toAddress: row.erc721_contract,
     onChainPendingNonce: params.onChainPendingNonce,
   });
 
@@ -643,12 +643,13 @@ export async function reserveSlabBurnSql(
     return { skipBurn: true };
   }
 
+  const targetContract = (row.erc721_contract || params.contractAddress).toLowerCase();
   const nonce = await allocateTreasuryNonceTx(client, {
     chainId: params.chainId,
     fromAddress: params.fromAddress,
     txPurpose: "ERC721_BURN",
     entityId: row.card_instance_id,
-    toAddress: params.contractAddress,
+    toAddress: targetContract,
     onChainPendingNonce: params.onChainPendingNonce,
   });
 
@@ -656,7 +657,7 @@ export async function reserveSlabBurnSql(
     skipBurn: false,
     cardInstanceId: row.card_instance_id,
     tokenId: row.erc721_token_id,
-    contractAddress: row.erc721_contract || params.contractAddress.toLowerCase(),
+    contractAddress: targetContract,
     nonce,
   };
 }
@@ -741,9 +742,11 @@ export async function getTokenMetadataJsonSql(
   pool: Pool,
   tokenIdOrCardId: string,
   netCfg: NetworkRuntimeConfig = getNetworkConfig(),
+  contractOverride?: string | null,
 ): Promise<Record<string, unknown> | null> {
   const cleanId = tokenIdOrCardId.trim().replace(/\.json$/i, "");
-  const contractLower = netCfg.arc.slabContractAddress ? netCfg.arc.slabContractAddress.trim().toLowerCase() : null;
+  const requestedContract = contractOverride && contractOverride.trim() ? contractOverride.trim().toLowerCase() : null;
+  const activeContract = netCfg.arc.slabContractAddress ? netCfg.arc.slabContractAddress.trim().toLowerCase() : null;
 
   const res = await pool.query<{
     card_instance_id: string;
@@ -783,11 +786,21 @@ export async function getTokenMetadataJsonSql(
     FROM sealpack_card_instances ci
     JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
     WHERE ci.card_instance_id = $1
-       OR (ci.erc721_token_id = $1 AND ($2::text IS NULL OR ci.erc721_contract = $2))
-    ORDER BY CASE WHEN ci.card_instance_id = $1 THEN 0 ELSE 1 END
+       OR (
+         ci.erc721_token_id = $1
+         AND ($2::text IS NULL OR ci.erc721_contract = $2)
+       )
+    ORDER BY
+      CASE
+        WHEN ci.card_instance_id = $1 THEN 0
+        WHEN $2::text IS NOT NULL AND ci.erc721_contract = $2 THEN 1
+        WHEN $3::text IS NOT NULL AND ci.erc721_contract = $3 THEN 2
+        ELSE 3
+      END,
+      ci.revealed_at DESC
     LIMIT 1
     `,
-    [cleanId, contractLower],
+    [cleanId, requestedContract, activeContract],
   );
   const row = res.rows[0];
   if (!row) return null;

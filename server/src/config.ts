@@ -163,6 +163,7 @@ const NETWORK_PRESETS: Record<
     usdcAddress: `0x${string}`;
     explorerUrl: string;
     faucetUrl: string | null;
+    slabContractAddress: string;
     vaultRouterContractAddress: string;
     aggregatorUrl: string;
     suiExplorerUrl: string;
@@ -178,6 +179,7 @@ const NETWORK_PRESETS: Record<
     usdcAddress: "0x3600000000000000000000000000000000000000",
     explorerUrl: "https://testnet.arcscan.app",
     faucetUrl: "https://faucet.circle.com",
+    slabContractAddress: "0x05b312154c4763e46934fb1e1e2449833dea5d8f",
     vaultRouterContractAddress: "0xe0c656c83c4e194121ac7379ddb6ab5beff981e1",
     aggregatorUrl: "https://aggregator.walrus-testnet.walrus.space",
     suiExplorerUrl: "https://suiscan.xyz/testnet",
@@ -192,6 +194,7 @@ const NETWORK_PRESETS: Record<
     usdcAddress: "0x3600000000000000000000000000000000000000",
     explorerUrl: "https://explorer.arc.io",
     faucetUrl: null,
+    slabContractAddress: "",
     vaultRouterContractAddress: "",
     aggregatorUrl: "https://aggregator.walrus-mainnet.walrus.space",
     suiExplorerUrl: "https://suiscan.xyz/mainnet",
@@ -267,7 +270,9 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
         ),
         faucetUrl: preset.faucetUrl,
         treasuryPrivateKey: envFirst("ARC_TESTNET_TREASURY_PRIVATE_KEY", "ARC_TREASURY_PRIVATE_KEY"),
-        slabContractAddress: envFirst("ARC_TESTNET_SLAB_ERC721_CONTRACT", "ARC_SLAB_ERC721_CONTRACT"),
+        slabContractAddress:
+          envFirst("ARC_TESTNET_SLAB_ERC721_CONTRACT", "ARC_SLAB_ERC721_CONTRACT") ||
+          preset.slabContractAddress,
         vaultRouterContractAddress:
           envFirst("ARC_TESTNET_VAULT_ROUTER_CONTRACT", "ARC_VAULT_ROUTER_CONTRACT") ||
           preset.vaultRouterContractAddress,
@@ -336,8 +341,8 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
       explorerUrl: (envFirst("ARC_MAINNET_EXPLORER_URL") || preset.explorerUrl).replace(/\/$/, ""),
       faucetUrl: null,
       treasuryPrivateKey: envFirst("ARC_MAINNET_TREASURY_PRIVATE_KEY"),
-      slabContractAddress: envFirst("ARC_MAINNET_SLAB_ERC721_CONTRACT"),
-      vaultRouterContractAddress: envFirst("ARC_MAINNET_VAULT_ROUTER_CONTRACT"),
+      slabContractAddress: envFirst("ARC_MAINNET_SLAB_ERC721_CONTRACT") || preset.slabContractAddress,
+      vaultRouterContractAddress: envFirst("ARC_MAINNET_VAULT_ROUTER_CONTRACT") || preset.vaultRouterContractAddress,
       allowPublicSponsoredDemo: false,
     },
     morse: {
