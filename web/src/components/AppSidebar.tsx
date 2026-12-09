@@ -6,6 +6,7 @@ import {
   PanelLeftOpen,
   ShieldCheck,
   Sparkles,
+  Ticket,
   X,
 } from "lucide-react";
 import { SIDEBAR_MODULES, type ModuleId } from "../config/navigation";
@@ -23,15 +24,20 @@ export interface AppSidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onOpenScout: () => void;
+  isPromoSession?: boolean;
+  promoRemaining?: number | null;
+  onOpenPromoPass?: () => void;
 }
 
 interface ToolItemSpec {
-  kind: "scout" | "external";
+  kind: "scout" | "promo" | "external";
   id: string;
   label: string;
   icon: typeof Sparkles;
   badge?: string;
   href?: string;
+  active?: boolean;
+  meta?: string;
 }
 
 interface TooltipState {
@@ -57,6 +63,9 @@ export function AppSidebar({
   mobileOpen,
   onCloseMobile,
   onOpenScout,
+  isPromoSession = false,
+  promoRemaining = null,
+  onOpenPromoPass,
 }: AppSidebarProps) {
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const { activeNetwork, networkConfig, selectNetwork, switchingNetwork } = useNetwork();
@@ -72,6 +81,20 @@ export function AppSidebar({
         badge: "AI",
       },
     ];
+    if (!networkConfig.isMainnet && onOpenPromoPass) {
+      tools.push({
+        kind: "promo",
+        id: "promo-pass",
+        label: "Promo Pass",
+        icon: Ticket,
+        active: isPromoSession,
+        badge: isPromoSession && promoRemaining !== null ? `${promoRemaining} left` : "PASS",
+        meta:
+          isPromoSession && promoRemaining !== null
+            ? `Active · ${promoRemaining} left`
+            : "Testnet · No Wallet",
+      });
+    }
     if (networkConfig.arc.faucetUrl) {
       tools.push({
         kind: "external",
@@ -89,7 +112,7 @@ export function AppSidebar({
       href: networkConfig.arc.explorerUrl,
     });
     return tools;
-  }, [networkConfig]);
+  }, [isPromoSession, networkConfig, onOpenPromoPass, promoRemaining]);
 
   const hideTooltip = useCallback(() => {
     setTooltip(null);
@@ -352,6 +375,54 @@ export function AppSidebar({
                         </>
                       )}
                     </a>
+                  );
+                }
+
+                if (item.kind === "promo") {
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={cn("app-sidebar-item", item.active && "is-active")}
+                      aria-label={item.meta ? `${item.label} (${item.meta})` : item.label}
+                      data-testid="sidebar-promo-pass-btn"
+                      onClick={() => {
+                        soundEngine.playClick();
+                        hideTooltip();
+                        onOpenPromoPass?.();
+                        onCloseMobile();
+                      }}
+                      onMouseEnter={(e) =>
+                        handleHoverEnter(e, { label: item.label, meta: item.meta || item.badge })
+                      }
+                      onMouseLeave={hideTooltip}
+                      onFocus={(e) =>
+                        handleFocusIn(e, { label: item.label, meta: item.meta || item.badge })
+                      }
+                      onBlur={hideTooltip}
+                    >
+                      <span className="app-sidebar-icon-wrap">
+                        <Icon size={17} />
+                        {showDesktopCollapsed && item.active && (
+                          <span className="app-sidebar-dot" aria-hidden="true" />
+                        )}
+                      </span>
+                      {!showDesktopCollapsed && (
+                        <>
+                          <span className="app-sidebar-label">{item.label}</span>
+                          {item.badge && (
+                            <span
+                              className={cn(
+                                "app-sidebar-badge",
+                                item.active && "!bg-emerald-400/20 !text-emerald-300",
+                              )}
+                            >
+                              {item.badge}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </button>
                   );
                 }
 

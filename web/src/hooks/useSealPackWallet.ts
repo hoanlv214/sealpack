@@ -22,6 +22,7 @@ import {
   clearStoredAuthSession,
   getStoredAuthSession,
   setStoredAuthSession,
+  type StoredAuthSession,
 } from "../services/api";
 
 export function useSealPackWallet() {
@@ -31,7 +32,7 @@ export function useSealPackWallet() {
   const targetUsdcAddress = networkConfig.arc.usdcAddress;
   const targetVaultRouter = networkConfig.arc.vaultRouterAddress || null;
 
-  const { address: wagmiAddress, isConnected } = useAccount();
+  const { address: wagmiAddress, isConnected: isRealWalletConnected } = useAccount();
   const chainId = useChainId();
   const { switchChainAsync } = useSwitchChain();
   const { disconnect } = useDisconnect();
@@ -40,10 +41,22 @@ export function useSealPackWallet() {
   const [authSessionWallet, setAuthSessionWallet] = useState<string | null>(
     () => getStoredAuthSession()?.wallet ?? null,
   );
+  const [promoSession, setPromoSession] = useState<StoredAuthSession | null>(() => {
+    const existing = getStoredAuthSession();
+    return existing?.authMode === "promo" ? existing : null;
+  });
   const authPromiseRef = useRef<Promise<string> | null>(null);
 
-  const address = wagmiAddress ?? "";
-  const isWrongNetwork = Boolean(isConnected && chainId !== targetChainId);
+  const isPromoSession = Boolean(
+    !isRealWalletConnected &&
+      !networkConfig.isMainnet &&
+      promoSession?.authMode === "promo" &&
+      promoSession.token &&
+      promoSession.wallet,
+  );
+  const address = wagmiAddress ?? (isPromoSession ? promoSession?.wallet ?? "" : "");
+  const isConnected = Boolean(isRealWalletConnected || isPromoSession);
+  const isWrongNetwork = Boolean(isRealWalletConnected && chainId !== targetChainId);
 
   const { data: rawBalance, refetch: refetchBalance } = useReadContract({
     address: targetUsdcAddress,
@@ -61,13 +74,13 @@ export function useSealPackWallet() {
     return Math.round(Number(formatUnits(rawBalance, 6)) * 10000) / 10000;
   }, [rawBalance]);
 
-  const prevConnectedRef = useRef<boolean>(isConnected);
+  const prevConnectedRef = useRef<boolean>(isRealWalletConnected);
   useEffect(() => {
-    if (!prevConnectedRef.current && isConnected && wagmiAddress) {
+    if (!prevConnectedRef.current && isRealWalletConnected && wagmiAddress) {
       toast.success(`Wallet connected on ${targetChainName}`);
     }
-    prevConnectedRef.current = isConnected;
-  }, [isConnected, wagmiAddress, targetChainName]);
+    prevConnectedRef.current = isRealWalletConnected;
+  }, [isRealWalletConnected, wagmiAddress, targetChainName]);
 
   const openConnectModal = useCallback(async () => {
     await openAppKitModal("Connect");
@@ -82,15 +95,60 @@ export function useSealPackWallet() {
     toast.success(`Switched network to ${targetChainName}`);
   }, [switchChainAsync, targetChainId, targetChainName]);
 
-  useEffect(() => {
+  const refreshPromoStatus = useCallback(async () => {
     const existing = getStoredAuthSession();
-    if (!isConnected || !wagmiAddress) {
-      if (existing) {
-        clearStoredAuthSession();
-      }
+    if (!existing || existing.authMode !== "promo") {
+      setPromoSession(null);
+      return;
+    }
+    if (networkConfig.isMainnet) {
+      clearStoredAuthSession();
+      setPromoSession(null);
       setAuthSessionWallet(null);
       return;
     }
+    try {
+      const me = await api.getAuthMe();
+      if (!me.authenticated || me.authMode !== "promo" || !me.wallet) {
+        clearStoredAuthSession();
+        setPromoSession(null);
+        setAuthSessionWallet(null);
+        return;
+      }
+      const next: StoredAuthSession = {
+        ...existing,
+        wallet: me.wallet,
+        authMode: "promo",
+        promoLabel: me.promoLabel ?? existing.promoLabel,
+        promoRemaining: me.promoRemaining ?? existing.promoRemaining,
+        promoMaxUses: me.promoMaxUses ?? existing.promoMaxUses,
+        expiresAt: me.expiresAt ?? existing.expiresAt,
+      };
+      setStoredAuthSession(next);
+      setPromoSession(next);
+      setAuthSessionWallet(me.wallet);
+    } catch {
+      // keep local state if transient network hiccup
+    }
+  }, [networkConfig.isMainnet]);
+
+  useEffect(() => {
+    const existing = getStoredAuthSession();
+    if (!isRealWalletConnected || !wagmiAddress) {
+      if (existing?.authMode === "promo" && !networkConfig.isMainnet) {
+        setPromoSession(existing);
+        setAuthSessionWallet(existing.wallet);
+        void refreshPromoStatus();
+        return;
+      }
+      if (existing) {
+        clearStoredAuthSession();
+      }
+      setPromoSession(null);
+      setAuthSessionWallet(null);
+      return;
+    }
+    setPromoSession(null);
     const lower = wagmiAddress.toLowerCase();
     if (existing && existing.wallet !== lower) {
       clearStoredAuthSession();
@@ -100,24 +158,67 @@ export function useSealPackWallet() {
     } else {
       setAuthSessionWallet(null);
     }
-  }, [activeNetwork, isConnected, wagmiAddress]);
+  }, [activeNetwork, isRealWalletConnected, wagmiAddress, networkConfig.isMainnet, refreshPromoStatus]);
 
-  const disconnectWallet = useCallback(() => {
+  const activatePromoPass = useCallback(
+    async (code: string): Promise<StoredAuthSession> => {
+      if (networkConfig.isMainnet) {
+        throw new Error("Promo Pass is disabled on Mainnet.");
+      }
+      if (isRealWalletConnected) {
+        disconnect();
+      }
+      const res = await api.redeemPromoPass(code);
+      const next: StoredAuthSession = {
+        wallet: res.wallet,
+        token: res.token,
+        expiresAt: res.expiresAt,
+        authMode: "promo",
+        promoLabel: res.promoLabel,
+        promoRemaining: res.promoRemaining,
+        promoMaxUses: res.promoMaxUses,
+      };
+      setStoredAuthSession(next);
+      setPromoSession(next);
+      setAuthSessionWallet(res.wallet);
+      toast.success(`Promo Pass activated (${res.promoRemaining}/${res.promoMaxUses} demo actions left)`);
+      return next;
+    },
+    [disconnect, isRealWalletConnected, networkConfig.isMainnet],
+  );
+
+  const exitPromoPass = useCallback(() => {
     void api.logoutAuth().catch(() => undefined);
     clearStoredAuthSession();
+    setPromoSession(null);
+    setAuthSessionWallet(null);
+    toast.info("Exited Promo Pass session");
+  }, []);
+
+  const disconnectWallet = useCallback(() => {
+    if (isPromoSession) {
+      exitPromoPass();
+      return;
+    }
+    void api.logoutAuth().catch(() => undefined);
+    clearStoredAuthSession();
+    setPromoSession(null);
     setAuthSessionWallet(null);
     disconnect();
     toast.info("Wallet disconnected");
-  }, [disconnect]);
+  }, [disconnect, exitPromoPass, isPromoSession]);
 
   const ensureWalletSession = useCallback(async (): Promise<string> => {
-    if (!isConnected || !wagmiAddress) {
+    if (isPromoSession && promoSession?.token) {
+      return promoSession.token;
+    }
+    if (!isRealWalletConnected || !wagmiAddress) {
       await openAppKitModal("Connect");
       throw new Error("Connect your wallet via Reown and sign in to authorize this action.");
     }
     const lower = wagmiAddress.toLowerCase();
     const existing = getStoredAuthSession();
-    if (existing && existing.wallet === lower && existing.token) {
+    if (existing && existing.wallet === lower && existing.token && existing.authMode !== "promo") {
       setAuthSessionWallet(lower);
       return existing.token;
     }
@@ -133,6 +234,7 @@ export function useSealPackWallet() {
         wallet: verified.wallet,
         token: verified.token,
         expiresAt: verified.expiresAt,
+        authMode: "wallet",
       });
       setAuthSessionWallet(verified.wallet);
       toast.success(`Wallet session verified on ${targetChainName} (24h)`);
@@ -145,11 +247,11 @@ export function useSealPackWallet() {
     } finally {
       authPromiseRef.current = null;
     }
-  }, [isConnected, signMessageAsync, targetChainName, wagmiAddress]);
+  }, [isPromoSession, isRealWalletConnected, promoSession, signMessageAsync, targetChainName, wagmiAddress]);
 
   const sendArcUsdc = useCallback(
     async (treasuryAddress: string, amountUsdc: number): Promise<string> => {
-      if (!isConnected || !wagmiAddress) {
+      if (!isRealWalletConnected || !wagmiAddress) {
         await openAppKitModal("Connect");
         throw new Error(`Connect your wallet first to pay with ${targetChainName} USDC.`);
       }
@@ -168,7 +270,7 @@ export function useSealPackWallet() {
     },
     [
       chainId,
-      isConnected,
+      isRealWalletConnected,
       refetchBalance,
       switchChainAsync,
       targetChainId,
@@ -189,7 +291,7 @@ export function useSealPackWallet() {
       if (!targetVaultRouter || !/^0x[0-9a-fA-F]{40}$/.test(targetVaultRouter)) {
         return sendArcUsdc(params.fallbackTreasury, params.amountUsdc);
       }
-      if (!isConnected || !wagmiAddress) {
+      if (!isRealWalletConnected || !wagmiAddress) {
         await openAppKitModal("Connect");
         throw new Error(`Connect your wallet first to pay with ${targetChainName} USDC.`);
       }
@@ -210,7 +312,7 @@ export function useSealPackWallet() {
     },
     [
       chainId,
-      isConnected,
+      isRealWalletConnected,
       refetchBalance,
       sendArcUsdc,
       switchChainAsync,
@@ -326,6 +428,9 @@ export function useSealPackWallet() {
   return {
     address,
     isConnected,
+    isRealWalletConnected,
+    isPromoSession,
+    promoSession,
     isWrongNetwork,
     authSessionWallet,
     usdcBalance,
@@ -334,6 +439,9 @@ export function useSealPackWallet() {
     openAccountModal,
     switchToArc,
     disconnectWallet,
+    activatePromoPass,
+    refreshPromoStatus,
+    exitPromoPass,
     ensureWalletSession,
     sendArcUsdc,
     openPackViaRouter,

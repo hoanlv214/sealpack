@@ -30,6 +30,7 @@ interface BattlesViewProps {
   onFillBots: (battleId: string) => Promise<BattleDetail>;
   onSelectCard: (cardInstanceId: string) => void;
   onOpenConnect?: () => void;
+  isPromoSession?: boolean;
 }
 
 const MODE_PLAYERS: Record<BattleMode, number> = { "1V1": 2, "3P": 3, "4P": 4 };
@@ -49,6 +50,7 @@ export function BattlesView({
   onFillBots,
   onSelectCard,
   onOpenConnect,
+  isPromoSession = false,
 }: BattlesViewProps) {
   const [machineId, setMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
   const [mode, setMode] = useState<BattleMode>("1V1");
@@ -140,7 +142,7 @@ export function BattlesView({
           </div>
           <div className="ax-kpi">
             <span>Pay mode</span>
-            <strong>{hasWallet ? "Arc Wallet" : "Wallet Required"}</strong>
+            <strong>{isPromoSession ? "Promo Pass (Demo)" : hasWallet ? "Arc Wallet" : "Wallet Required"}</strong>
           </div>
         </div>
       </header>
@@ -340,7 +342,16 @@ export function BattlesView({
                       type="button"
                       data-testid="btn-join-open-battle"
                       className="btn btn-gold ax-btn is-compact"
-                      disabled={busyAction !== null || (activeBattle.fundingMode ?? "UNKNOWN_LEGACY") === "UNKNOWN_LEGACY"}
+                      disabled={
+                        busyAction !== null ||
+                        (activeBattle.fundingMode ?? "UNKNOWN_LEGACY") === "UNKNOWN_LEGACY" ||
+                        (isPromoSession && (activeBattle.fundingMode ?? "UNKNOWN_LEGACY") !== "SPONSORED_DEMO")
+                      }
+                      title={
+                        isPromoSession && (activeBattle.fundingMode ?? "UNKNOWN_LEGACY") !== "SPONSORED_DEMO"
+                          ? "Promo Pass · Connect a real wallet for real USDC battles"
+                          : undefined
+                      }
                       onClick={() => (hasWallet ? void handleJoin(activeBattle) : onOpenConnect?.())}
                     >
                       {hasWallet ? <Users size={13} /> : <Wallet size={13} />}

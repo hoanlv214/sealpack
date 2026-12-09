@@ -28,6 +28,7 @@ interface CardItemPageProps {
   onUpdated?: () => void;
   onEnsureSession?: () => Promise<string | void>;
   onAskScout?: (pullId: string, prompt: string) => void;
+  isPromoSession?: boolean;
 }
 
 function custodyLabel(detail: CardInstanceDetail): string {
@@ -45,6 +46,7 @@ export function CardItemPage({
   onUpdated,
   onEnsureSession,
   onAskScout,
+  isPromoSession = false,
 }: CardItemPageProps) {
   const { networkConfig } = useNetwork();
   const [loading, setLoading] = useState(true);
@@ -427,11 +429,22 @@ export function CardItemPage({
                       type="button"
                       data-testid="item-withdraw-btn"
                       className="btn btn-primary btn-sm"
-                      disabled={withdrawing}
+                      disabled={withdrawing || isPromoSession}
+                      title={
+                        isPromoSession
+                          ? "Promo Pass · Connect a real wallet to withdraw slabs on-chain"
+                          : undefined
+                      }
                       onClick={() => void handleWithdraw()}
                     >
                       <Send size={13} />
-                      <span>{withdrawing ? "Withdrawing..." : "Withdraw NFT"}</span>
+                      <span>
+                        {isPromoSession
+                          ? "Real Wallet Required"
+                          : withdrawing
+                            ? "Withdrawing..."
+                            : "Withdraw NFT"}
+                      </span>
                     </button>
                   </div>
                   <div style={{ fontSize: 11, color: "var(--t3)" }}>

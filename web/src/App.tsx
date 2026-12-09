@@ -18,6 +18,7 @@ import { LiveFeedView } from "./components/LiveFeedView";
 import { PackScoutDrawer, type ScoutAutoSubmitRequest } from "./components/PackScoutDrawer";
 import { PackControlSidebar, PackStrip } from "./components/PackShelf";
 import { PackConnectModal } from "./components/PackConnectModal";
+import { PromoPassModal } from "./components/PromoPassModal";
 import { ProofModal } from "./components/ProofModal";
 import { SocialHubView } from "./components/SocialHubView";
 import { WhatsInsideSection } from "./components/WhatsInsideSection";
@@ -95,6 +96,8 @@ export function App() {
   const {
     address: walletAddress,
     isConnected,
+    isPromoSession,
+    promoSession,
     isWrongNetwork,
     usdcBalance: walletBalance,
     refetchBalance,
@@ -102,6 +105,9 @@ export function App() {
     openAccountModal,
     switchToArc,
     disconnectWallet,
+    activatePromoPass,
+    refreshPromoStatus,
+    exitPromoPass,
     ensureWalletSession,
     openPackViaRouter,
     contributeVaultViaRouter,
@@ -124,6 +130,7 @@ export function App() {
   const [ripError, setRipError] = useState("");
   const [proofPullId, setProofPullId] = useState<string | null>(null);
   const [packModalOpen, setPackModalOpen] = useState(false);
+  const [promoModalOpen, setPromoModalOpen] = useState(false);
   const [scoutOpen, setScoutOpen] = useState(false);
   const [scoutFocusPullId, setScoutFocusPullId] = useState<string | undefined>(undefined);
   const [scoutTrigger, setScoutTrigger] = useState<ScoutAutoSubmitRequest | null>(null);
@@ -290,7 +297,7 @@ export function App() {
     fillWithBot: boolean;
     entryCostUsdc: number;
   }): Promise<BattleDetail> => {
-    if (!isConnected || !walletAddress || !treasury) {
+    if (!isConnected || !walletAddress || (!isPromoSession && !treasury)) {
       toast.info("Connect your wallet to launch Pack Battles");
       await handleOpenConnect();
       throw new Error("Connect your wallet first.");
@@ -300,28 +307,43 @@ export function App() {
       params.fillWithBot ? "Launching Battle vs House Bot on Arc + Walrus..." : "Creating Open Battle Lobby...",
     );
     try {
-      const txHash = await createBattleViaRouter({
-        battleRef: `${params.machineId}:${params.mode}:${params.packsPerPlayer}:${walletAddress}:${Date.now()}`,
-        machineId: params.machineId,
-        packCount: params.packsPerPlayer as 1 | 3 | 5,
-        entryCostUsdc: params.entryCostUsdc,
-        fallbackTreasury: treasury.treasuryAddress,
-      });
-      const res = await api.createBattle({
-        machineId: params.machineId,
-        mode: params.mode,
-        winRule: params.winRule,
-        packsPerPlayer: params.packsPerPlayer,
-        fillWithBot: params.fillWithBot,
-        playerWallet: walletAddress,
-        txHash,
-      });
+      let res: { ok: boolean; battle: BattleDetail };
+      if (isPromoSession) {
+        await ensureWalletSession();
+        res = await api.createBattle({
+          machineId: params.machineId,
+          mode: params.mode,
+          winRule: params.winRule,
+          packsPerPlayer: params.packsPerPlayer,
+          fillWithBot: params.fillWithBot,
+          playerWallet: walletAddress,
+          demoSponsored: true,
+        });
+      } else {
+        const txHash = await createBattleViaRouter({
+          battleRef: `${params.machineId}:${params.mode}:${params.packsPerPlayer}:${walletAddress}:${Date.now()}`,
+          machineId: params.machineId,
+          packCount: params.packsPerPlayer as 1 | 3 | 5,
+          entryCostUsdc: params.entryCostUsdc,
+          fallbackTreasury: treasury!.treasuryAddress,
+        });
+        res = await api.createBattle({
+          machineId: params.machineId,
+          mode: params.mode,
+          winRule: params.winRule,
+          packsPerPlayer: params.packsPerPlayer,
+          fillWithBot: params.fillWithBot,
+          playerWallet: walletAddress,
+          txHash,
+        });
+      }
       toast.success(
         res.battle.status === "SETTLED"
           ? `Battle Settled · Winner ${shortAddr(res.battle.winnerWallet || "")} (+$${res.battle.totalPotFmvUsdc.toFixed(2)})`
           : `Lobby ${res.battle.battleId} Open`,
         { id: toastId },
       );
+      if (isPromoSession) void refreshPromoStatus();
       void refreshAll();
       return res.battle;
     } catch (err) {
@@ -341,6 +363,11 @@ export function App() {
       toast.info("Connect your wallet to join Pack Battles");
       await handleOpenConnect();
       throw new Error("Connect your wallet first.");
+    }
+    if (isPromoSession && fundingMode !== "SPONSORED_DEMO") {
+      const err = new Error("Promo Pass only supports Sponsored Demo battles. Connect a real wallet for USDC battles.");
+      toast.error(err.message);
+      throw err;
     }
     const toastId = toast.loading(
       fundingMode === "SPONSORED_DEMO" ? "Joining Sponsored Battle seat..." : "Joining Battle seat...",
@@ -364,6 +391,7 @@ export function App() {
           : "Joined Battle seat",
         { id: toastId },
       );
+      if (isPromoSession) void refreshPromoStatus();
       void refreshAll();
       return res.battle;
     } catch (err) {
@@ -410,6 +438,11 @@ export function App() {
     );
     try {
       let res: { ok: boolean; gift: GiftPackDTO };
+      if (isPromoSession && !params.useSponsored) {
+        const err = new Error("Promo Pass only supports Sponsored Gifts. Connect a real wallet for USDC gifts.");
+        toast.error(err.message, { id: toastId });
+        throw err;
+      }
       if (!params.useSponsored && treasury) {
         const txHash = await createGiftPackViaRouter({
           giftRef: `${params.machineId}:${params.quantity}:${walletAddress}:${params.recipientWallet}:${Date.now()}`,
@@ -438,6 +471,7 @@ export function App() {
           demoSponsored: true,
         });
       }
+      if (isPromoSession) void refreshPromoStatus();
       toast.success(`Gift Pack sent to ${shortAddr(res.gift.recipientWallet)} (+30 XP)!`, { id: toastId });
       void refreshAll();
       return res.gift;
@@ -650,6 +684,7 @@ export function App() {
           },
         },
       );
+      if (isPromoSession) void refreshPromoStatus();
       void refreshAll();
     } catch (err) {
       setReelPhase("idle");
@@ -660,7 +695,9 @@ export function App() {
   };
 
   const handleTapCenterPack = () => {
-    if (isConnected && walletAddress) {
+    if (isPromoSession) {
+      void handleRipSponsored();
+    } else if (isConnected && walletAddress) {
       void handleRipWithWallet();
     } else {
       soundEngine.playClick();
@@ -809,6 +846,7 @@ export function App() {
           description: `${res.vault.progressPct.toFixed(1)}% funded ($${res.vault.fundedUsdc.toFixed(2)} / $${res.vault.targetUsdc.toFixed(2)})`,
         });
       }
+      if (isPromoSession) void refreshPromoStatus();
       await refreshAll();
     } catch (err) {
       const msg = friendlyError(err, "Sponsored vault contribution failed");
@@ -886,6 +924,9 @@ export function App() {
           setScoutFocusPullId(undefined);
           setScoutOpen(true);
         }}
+        isPromoSession={isPromoSession}
+        promoRemaining={promoSession?.promoRemaining ?? null}
+        onOpenPromoPass={() => setPromoModalOpen(true)}
       />
 
       <div className="app-shell-right">
@@ -911,6 +952,10 @@ export function App() {
             setScoutOpen(true);
           }}
           onOpenMobileMenu={() => setMobileSidebarOpen((prev) => !prev)}
+          isPromoSession={isPromoSession}
+          promoRemaining={promoSession?.promoRemaining ?? null}
+          promoMaxUses={promoSession?.promoMaxUses ?? null}
+          onOpenPromoPass={() => setPromoModalOpen(true)}
         />
 
         <main className="app-main-content">
@@ -925,6 +970,7 @@ export function App() {
           onUpdated={() => void refreshAll()}
           onEnsureSession={ensureWalletSession}
           onAskScout={(id, prompt) => openScoutWithPrompt(prompt, id)}
+          isPromoSession={isPromoSession}
         />
       ) : (
       <>
@@ -987,6 +1033,8 @@ export function App() {
                 navigateTo("gacha", "vault");
               }}
               onAskScout={(prompt) => openScoutWithPrompt(prompt)}
+              isPromoSession={isPromoSession}
+              onOpenPromoPass={() => setPromoModalOpen(true)}
             />
           </div>
 
@@ -1021,6 +1069,7 @@ export function App() {
           onContributeWallet={handleContributeWallet}
           onContributeSponsored={handleContributeSponsored}
           onResetVault={handleResetVault}
+          isPromoSession={isPromoSession}
         />
       )}
 
@@ -1064,6 +1113,7 @@ export function App() {
           onFillBots={handleFillBattleBots}
           onSelectCard={(id) => setBattleCardId(id)}
           onOpenConnect={() => void handleOpenConnect()}
+          isPromoSession={isPromoSession}
         />
       )}
 
@@ -1088,6 +1138,7 @@ export function App() {
           activeSubTab={activeSubTab === "gifts" ? "gifts" : "trades"}
           onSubTabChange={(sub) => selectSubTab(sub === "gifts" ? "gifts" : "trades")}
           hideInternalTabs
+          isPromoSession={isPromoSession}
         />
       )}
 
@@ -1156,6 +1207,16 @@ export function App() {
           }}
         />
       )}
+
+      <PromoPassModal
+        open={promoModalOpen}
+        promoSession={promoSession}
+        isPromoSession={isPromoSession}
+        onActivate={activatePromoPass}
+        onExit={exitPromoPass}
+        onOpenConnectWallet={() => void handleOpenConnect()}
+        onClose={() => setPromoModalOpen(false)}
+      />
 
       <PackScoutDrawer
         open={scoutOpen}

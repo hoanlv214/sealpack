@@ -8,6 +8,7 @@ import {
   Menu,
   Settings2,
   Sparkles,
+  Ticket,
   Wallet,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -44,6 +45,10 @@ interface AppHeaderProps {
   onDisconnect: () => void;
   onOpenScout?: () => void;
   onOpenMobileMenu?: () => void;
+  isPromoSession?: boolean;
+  promoRemaining?: number | null;
+  promoMaxUses?: number | null;
+  onOpenPromoPass?: () => void;
 }
 
 /**
@@ -71,6 +76,10 @@ export function AppHeader({
   onDisconnect,
   onOpenScout,
   onOpenMobileMenu,
+  isPromoSession = false,
+  promoRemaining = null,
+  promoMaxUses = null,
+  onOpenPromoPass,
 }: AppHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -285,22 +294,42 @@ export function AppHeader({
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
                 data-testid="wallet-account-btn"
-                title={isWrongNetwork ? `Click to switch to ${networkConfig.arc.chainName}` : "Wallet"}
+                title={
+                  isPromoSession
+                    ? "Testnet Promo Pass sandbox session"
+                    : isWrongNetwork
+                      ? `Click to switch to ${networkConfig.arc.chainName}`
+                      : "Wallet"
+                }
               >
-                <span
-                  className={cn("net-dot", isWrongNetwork && "is-warn")}
-                  aria-hidden="true"
-                />
-                <span className="mono">{switching ? "Switching…" : shortAddr(walletAddress)}</span>
+                {isPromoSession ? (
+                  <Ticket size={13} className="text-emerald-400 shrink-0" />
+                ) : (
+                  <span
+                    className={cn("net-dot", isWrongNetwork && "is-warn")}
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="mono">
+                  {switching
+                    ? "Switching…"
+                    : isPromoSession
+                      ? `Promo · ${shortAddr(walletAddress)}`
+                      : shortAddr(walletAddress)}
+                </span>
                 <ChevronDown size={13} className={cn("opacity-60 transition-transform", menuOpen && "rotate-180")} />
               </button>
 
               {menuOpen && (
                 <div className="wallet-menu" role="menu" data-testid="wallet-menu">
                   <div className="wallet-menu-balance">
-                    <span className="text-[11px] text-slate-400">USDC Balance</span>
+                    <span className="text-[11px] text-slate-400">
+                      {isPromoSession ? "Promo Pass Quota" : "USDC Balance"}
+                    </span>
                     <strong className="mono text-[22px] text-white" data-testid="wallet-balance">
-                      ${walletBalance.toFixed(2)}
+                      {isPromoSession && promoRemaining !== null
+                        ? `${promoRemaining}/${promoMaxUses ?? promoRemaining} left`
+                        : `$${walletBalance.toFixed(2)}`}
                     </strong>
                     <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
                       <span className={cn("net-dot", networkConfig.isMainnet && "is-mainnet")} />
@@ -313,28 +342,61 @@ export function AppHeader({
                     <span className="mono truncate">{shortAddr(walletAddress)}</span>
                     <span className="ml-auto text-[11px] text-slate-500">{copied ? "Copied" : "Copy"}</span>
                   </button>
-                  <a
-                    role="menuitem"
-                    className="wallet-menu-item"
-                    href={`${networkConfig.arc.explorerUrl}/address/${walletAddress}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <ExternalLink size={14} />
-                    <span>View on ArcScan</span>
-                  </a>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="wallet-menu-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenAccount();
-                    }}
-                  >
-                    <Settings2 size={14} />
-                    <span>Wallet settings</span>
-                  </button>
+                  {isPromoSession ? (
+                    <>
+                      {onOpenPromoPass && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="wallet-menu-item"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onOpenPromoPass();
+                          }}
+                        >
+                          <Ticket size={14} />
+                          <span>Promo Pass details</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wallet-menu-item"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenConnect();
+                        }}
+                      >
+                        <Wallet size={14} />
+                        <span>Connect Real Wallet</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <a
+                        role="menuitem"
+                        className="wallet-menu-item"
+                        href={`${networkConfig.arc.explorerUrl}/address/${walletAddress}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <ExternalLink size={14} />
+                        <span>View on ArcScan</span>
+                      </a>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="wallet-menu-item"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenAccount();
+                        }}
+                      >
+                        <Settings2 size={14} />
+                        <span>Wallet settings</span>
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     role="menuitem"
@@ -346,7 +408,7 @@ export function AppHeader({
                     }}
                   >
                     <LogOut size={14} />
-                    <span>Disconnect</span>
+                    <span>{isPromoSession ? "Exit Promo Pass" : "Disconnect"}</span>
                   </button>
                 </div>
               )}

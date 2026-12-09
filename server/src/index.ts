@@ -25,7 +25,7 @@ import { GeminiScoutService, type ScoutContext } from "./services/geminiScout.js
 import { MorseWalrusService, type IMorseWalrusService } from "./services/morseWalrus.js";
 import { buildScoutSnapshot } from "./services/scoutAnalytics.js";
 import { SealPackStore } from "./services/store.js";
-import { WalletAuthService } from "./services/walletAuth.js";
+import { PromoQuotaError, WalletAuthService } from "./services/walletAuth.js";
 
 export interface NetworkRuntimeContext {
   networkId: NetworkId;
@@ -43,7 +43,10 @@ function buildNetworkContext(netCfg: NetworkRuntimeConfig): NetworkRuntimeContex
   const morse = new MorseWalrusService(netCfg);
   const slabNft = new ArcSlabNftService(netCfg);
   const store = new SealPackStore({ arc, morse, slabNft, networkConfig: netCfg });
-  const walletAuth = new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId);
+  const walletAuth = new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId, {
+    isMainnet: netCfg.isMainnet,
+    promoCodes: netCfg.arc.promoPassCodes,
+  });
   const geminiScout = new GeminiScoutService({ store });
   return {
     networkId: netCfg.id,
@@ -126,7 +129,12 @@ export function createApp(customDeps?: {
     const morse = customDeps?.morse || new MorseWalrusService(netCfg);
     const slabNft = customDeps?.slabNft || new ArcSlabNftService(netCfg);
     const store = customDeps?.store || new SealPackStore({ arc, morse, slabNft, networkConfig: netCfg });
-    const walletAuth = customDeps?.walletAuth || new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId);
+    const walletAuth =
+      customDeps?.walletAuth ||
+      new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId, {
+        isMainnet: netCfg.isMainnet,
+        promoCodes: netCfg.arc.promoPassCodes,
+      });
     const geminiScout = customDeps?.geminiScout || new GeminiScoutService({ store });
     const injectedCtx: NetworkRuntimeContext = {
       networkId: defaultNetwork,
@@ -252,7 +260,12 @@ export function createApp(customDeps?: {
   };
 
   type NetRequest = express.Request & { netCtx?: NetworkRuntimeContext };
-  type AuthedRequest = NetRequest & { authWallet?: string; isAdminAuth?: boolean };
+  type AuthedRequest = NetRequest & {
+    authWallet?: string;
+    authMode?: "wallet" | "promo";
+    promoCodeHash?: string | null;
+    isAdminAuth?: boolean;
+  };
   const ctxOf = (req: express.Request): NetworkRuntimeContext =>
     (req as NetRequest).netCtx || defaultCtx;
 
@@ -287,7 +300,7 @@ export function createApp(customDeps?: {
 
   const requireWalletAuth = (
     getTargetWallet?: (req: express.Request) => string | undefined,
-    options?: { allowAdminKey?: boolean },
+    options?: { allowAdminKey?: boolean; allowPromoSession?: boolean },
   ): express.RequestHandler => {
     return async (req: express.Request, res, next) => {
       const nReq = req as AuthedRequest;
@@ -304,8 +317,8 @@ export function createApp(customDeps?: {
       }
       try {
         await ctx.store.ensureInitialized();
-        const authWallet = await ctx.walletAuth.verifyBearerToken(req.header("authorization"));
-        if (!authWallet) {
+        const session = await ctx.walletAuth.verifyBearerSession(req.header("authorization"));
+        if (!session) {
           res.status(401).json({
             ok: false,
             code: "WALLET_AUTH_REQUIRED",
@@ -313,19 +326,30 @@ export function createApp(customDeps?: {
           });
           return;
         }
+        if (session.authMode === "promo" && !options?.allowPromoSession) {
+          res.status(403).json({
+            ok: false,
+            code: "PROMO_SESSION_RESTRICTED",
+            error:
+              "Promo Pass only supports sponsored Testnet demo actions. Connect a real wallet for USDC buybacks, trades, or on-chain withdrawals.",
+          });
+          return;
+        }
         const targetRaw = getTargetWallet?.(req);
         if (targetRaw) {
           const cleanTarget = targetRaw.trim().toLowerCase();
-          if (cleanTarget && cleanTarget !== authWallet) {
+          if (cleanTarget && cleanTarget !== session.wallet) {
             res.status(403).json({
               ok: false,
               code: "WALLET_MISMATCH",
-              error: `Authenticated wallet (${authWallet}) does not match target wallet (${cleanTarget}).`,
+              error: `Authenticated wallet (${session.wallet}) does not match target wallet (${cleanTarget}).`,
             });
             return;
           }
         }
-        nReq.authWallet = authWallet;
+        nReq.authWallet = session.wallet;
+        nReq.authMode = session.authMode;
+        nReq.promoCodeHash = session.promoCodeHash;
         next();
       } catch (err) {
         res.status(401).json({
@@ -339,9 +363,10 @@ export function createApp(customDeps?: {
 
   const requireSponsoredAuth = (
     getTargetWallet?: (req: express.Request) => string | undefined,
+    getQuotaUnits?: (req: express.Request) => number,
   ): express.RequestHandler => {
-    const authGuard = requireWalletAuth(getTargetWallet, { allowAdminKey: true });
-    return (req, res, next) => {
+    const authGuard = requireWalletAuth(getTargetWallet, { allowAdminKey: true, allowPromoSession: true });
+    return async (req, res, next) => {
       const ctx = ctxOf(req);
       if (req.body?.demoSponsored && ctx.config.isMainnet) {
         res.status(403).json({
@@ -351,11 +376,48 @@ export function createApp(customDeps?: {
         });
         return;
       }
-      if (!req.body?.demoSponsored || ctx.config.arc.allowPublicSponsoredDemo) {
+      if (!req.body?.demoSponsored) {
+        if (enforceAuth && req.header("authorization")) {
+          try {
+            await ctx.store.ensureInitialized();
+            const session = await ctx.walletAuth.verifyBearerSession(req.header("authorization"));
+            if (session?.authMode === "promo") {
+              res.status(403).json({
+                ok: false,
+                code: "PROMO_SPONSORED_ONLY",
+                error:
+                  "Promo Pass only supports sponsored Testnet demo actions. Connect a real wallet to pay with USDC.",
+              });
+              return;
+            }
+          } catch {
+            // Fall through for non-promo token checks if route inspects txHash itself
+          }
+        }
         next();
         return;
       }
-      void authGuard(req, res, next);
+      if (ctx.config.arc.allowPublicSponsoredDemo && !req.header("authorization") && !req.header("x-admin-key")) {
+        next();
+        return;
+      }
+      await authGuard(req, res, async () => {
+        const nReq = req as AuthedRequest;
+        if (nReq.authMode === "promo") {
+          try {
+            const units = getQuotaUnits ? getQuotaUnits(req) : 1;
+            await ctx.walletAuth.consumePromoQuota(nReq.promoCodeHash, units);
+          } catch (err) {
+            res.status(429).json({
+              ok: false,
+              code: err instanceof PromoQuotaError ? err.code : "PROMO_QUOTA_EXHAUSTED",
+              error: err instanceof Error ? err.message : "Promo Pass quota exhausted.",
+            });
+            return;
+          }
+        }
+        next();
+      });
     };
   };
 
@@ -387,6 +449,33 @@ export function createApp(customDeps?: {
     }
   });
 
+  app.post("/api/auth/promo", rateLimitAuth, async (req, res) => {
+    try {
+      const ctx = ctxOf(req);
+      if (ctx.config.isMainnet) {
+        res.status(403).json({
+          ok: false,
+          code: "MAINNET_PROMO_DISABLED",
+          error: "Promo Pass is strictly disabled on Arc + Walrus Mainnet.",
+        });
+        return;
+      }
+      await ctx.store.ensureInitialized();
+      const session = await ctx.walletAuth.issuePromoSession(String(req.body?.code || ""));
+      res.json({ ok: true, ...session });
+    } catch (err) {
+      if (err instanceof PromoQuotaError) {
+        res.status(429).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      res.status(401).json({
+        ok: false,
+        code: "PROMO_AUTH_FAILED",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
   app.post("/api/auth/logout", async (req, res) => {
     try {
       const ctx = ctxOf(req);
@@ -402,10 +491,41 @@ export function createApp(customDeps?: {
     try {
       const ctx = ctxOf(req);
       await ctx.store.ensureInitialized();
-      const wallet = await ctx.walletAuth.verifyBearerToken(req.header("authorization"));
-      res.json({ ok: true, authenticated: Boolean(wallet), wallet });
+      const session = await ctx.walletAuth.verifyBearerSession(req.header("authorization"));
+      if (!session) {
+        res.json({
+          ok: true,
+          authenticated: false,
+          wallet: null,
+          authMode: null,
+          promoLabel: null,
+          promoRemaining: null,
+          promoMaxUses: null,
+          expiresAt: null,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        authenticated: true,
+        wallet: session.wallet,
+        authMode: session.authMode,
+        promoLabel: session.promoLabel,
+        promoRemaining: session.promoRemaining,
+        promoMaxUses: session.promoMaxUses,
+        expiresAt: session.expiresAt,
+      });
     } catch {
-      res.json({ ok: true, authenticated: false, wallet: null });
+      res.json({
+        ok: true,
+        authenticated: false,
+        wallet: null,
+        authMode: null,
+        promoLabel: null,
+        promoRemaining: null,
+        promoMaxUses: null,
+        expiresAt: null,
+      });
     }
   });
 
@@ -467,7 +587,10 @@ export function createApp(customDeps?: {
     "/api/packs/rip",
     rateLimitWrite,
     rateLimitSponsored,
-    requireSponsoredAuth((req) => req.body?.playerWallet),
+    requireSponsoredAuth(
+      (req) => req.body?.playerWallet,
+      (req) => Math.max(1, Math.min(5, Number(req.body?.quantity) || 1)),
+    ),
     async (req, res) => {
     try {
       const ctx = ctxOf(req);
@@ -752,7 +875,7 @@ export function createApp(customDeps?: {
   app.post(
     "/api/battles/:battleId/fill-bots",
     rateLimitWrite,
-    requireWalletAuth(undefined, { allowAdminKey: true }),
+    requireWalletAuth(undefined, { allowAdminKey: true, allowPromoSession: true }),
     async (req, res) => {
       try {
         const aReq = req as AuthedRequest;
@@ -823,7 +946,7 @@ export function createApp(customDeps?: {
   app.post(
     "/api/gifts/:giftId/claim",
     rateLimitWrite,
-    requireWalletAuth((req) => req.body?.claimerWallet),
+    requireWalletAuth((req) => req.body?.claimerWallet, { allowPromoSession: true }),
     async (req, res) => {
       try {
         const ctx = ctxOf(req);

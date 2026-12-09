@@ -81,6 +81,8 @@ interface PackControlSidebarProps {
   onRipSponsored: () => void;
   onOpenVaultTab: () => void;
   onAskScout?: (prompt: string) => void;
+  isPromoSession?: boolean;
+  onOpenPromoPass?: () => void;
 }
 
 /**
@@ -102,6 +104,8 @@ export function PackControlSidebar({
   onRipSponsored,
   onOpenVaultTab,
   onAskScout,
+  isPromoSession = false,
+  onOpenPromoPass,
 }: PackControlSidebarProps) {
   const { networkConfig, isMainnet } = useNetwork();
   const [promoVisible, setPromoVisible] = useState(true);
@@ -244,19 +248,40 @@ export function PackControlSidebar({
         <div className="flex flex-col gap-2">
           <button
             type="button"
-            onClick={onRipWithWallet}
+            onClick={isPromoSession ? onRipSponsored : onRipWithWallet}
             disabled={busy}
             data-testid="rip-wallet-btn"
             className="btn btn-primary w-full py-3 text-[14px] font-bold"
           >
             {busy
               ? `Confirming on ${networkConfig.arc.chainName}...`
-              : walletAddress
-                ? `Rip ${quantity > 1 ? `${quantity}x Combo` : "Pack"} · $${totalPrice.toFixed(2)} USDC`
-                : "Connect wallet to open"}
+              : isPromoSession
+                ? `Rip ${quantity > 1 ? `${quantity}x Combo` : "Pack"} · Promo Pass`
+                : walletAddress
+                  ? `Rip ${quantity > 1 ? `${quantity}x Combo` : "Pack"} · $${totalPrice.toFixed(2)} USDC`
+                  : "Connect wallet to open"}
           </button>
 
-          {Boolean(!isMainnet && walletAddress && treasury?.sponsoredDemoAvailable) ? (
+          {!isMainnet && !walletAddress && onOpenPromoPass ? (
+            <button
+              type="button"
+              onClick={onOpenPromoPass}
+              disabled={busy}
+              data-testid="rip-promo-pass-btn"
+              className="btn w-full py-2.5 text-[12.5px] font-semibold bg-[#0B1015] border-white/10 hover:border-emerald-400/45 text-slate-200"
+            >
+              <CheckCircle2 size={14} className="text-emerald-400" />
+              <span>Use Testnet Promo Pass (No Wallet)</span>
+            </button>
+          ) : null}
+
+          {isPromoSession ? (
+            <div className="text-[11px] text-emerald-300/90 text-center">
+              Promo Pass active · Sponsored Testnet demo (collectible only)
+            </div>
+          ) : null}
+
+          {Boolean(!isMainnet && !isPromoSession && walletAddress && treasury?.sponsoredDemoAvailable) ? (
             <button
               type="button"
               onClick={onRipSponsored}

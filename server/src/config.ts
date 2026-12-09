@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +64,42 @@ export function resolveGeminiModel(rawModel?: string): string {
   return candidate;
 }
 
+export interface PromoCodeConfig {
+  codeHash: string;
+  label: string;
+  maxUses: number;
+}
+
+export function parsePromoPassCodes(raw: string): PromoCodeConfig[] {
+  const seen = new Set<string>();
+  const out: PromoCodeConfig[] = [];
+  for (const part of String(raw || "").split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.lastIndexOf(":");
+    let codeRaw = trimmed;
+    let maxUses = 15;
+    if (colonIdx > 0) {
+      const maybeCount = Number(trimmed.slice(colonIdx + 1).trim());
+      if (Number.isFinite(maybeCount) && maybeCount >= 1) {
+        codeRaw = trimmed.slice(0, colonIdx);
+        maxUses = Math.min(500, Math.max(1, Math.floor(maybeCount)));
+      }
+    }
+    const normalized = codeRaw.trim().toUpperCase();
+    if (!normalized) continue;
+    const codeHash = createHash("sha256").update(normalized, "utf8").digest("hex");
+    if (seen.has(codeHash)) continue;
+    seen.add(codeHash);
+    out.push({
+      codeHash,
+      label: `PASS-${codeHash.slice(0, 6).toUpperCase()}`,
+      maxUses,
+    });
+  }
+  return out;
+}
+
 export interface NetworkRuntimeConfig {
   id: NetworkId;
   label: string;
@@ -82,6 +119,7 @@ export interface NetworkRuntimeConfig {
     slabContractAddress: string;
     vaultRouterContractAddress: string;
     allowPublicSponsoredDemo: boolean;
+    promoPassCodes: PromoCodeConfig[];
   };
   morse: {
     network: NetworkId;
@@ -124,6 +162,7 @@ export interface PublicNetworkConfig {
     slabNftConfigured: boolean;
     vaultRouterConfigured: boolean;
     sponsoredDemoAvailable: boolean;
+    promoPassEnabled: boolean;
     storageBackend: "postgres" | "json_file";
   };
   arc: {
@@ -277,6 +316,9 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
           envFirst("ARC_TESTNET_VAULT_ROUTER_CONTRACT", "ARC_VAULT_ROUTER_CONTRACT") ||
           preset.vaultRouterContractAddress,
         allowPublicSponsoredDemo,
+        promoPassCodes: parsePromoPassCodes(
+          envFirst("TESTNET_PROMO_CODES", "SEALPACK_TESTNET_PROMO_CODES"),
+        ),
       },
       morse: {
         network: "testnet",
@@ -344,6 +386,7 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
       slabContractAddress: envFirst("ARC_MAINNET_SLAB_ERC721_CONTRACT") || preset.slabContractAddress,
       vaultRouterContractAddress: envFirst("ARC_MAINNET_VAULT_ROUTER_CONTRACT") || preset.vaultRouterContractAddress,
       allowPublicSponsoredDemo: false,
+      promoPassCodes: [],
     },
     morse: {
       network: "mainnet",
@@ -417,6 +460,11 @@ export function toPublicNetworkConfig(
       sponsoredDemoAvailable:
         overrides?.sponsoredDemoAvailable ??
         Boolean(!net.isMainnet && net.arc.treasuryPrivateKey && net.arc.allowPublicSponsoredDemo),
+      promoPassEnabled: Boolean(
+        !net.isMainnet &&
+          (net.arc.treasuryPrivateKey || overrides?.treasuryAddress) &&
+          net.arc.promoPassCodes.length > 0,
+      ),
       storageBackend: net.storage.databaseUrl ? "postgres" : "json_file",
     },
     arc: {

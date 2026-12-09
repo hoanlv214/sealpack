@@ -13,6 +13,7 @@ export interface PublicNetworkConfig {
     slabNftConfigured: boolean;
     vaultRouterConfigured?: boolean;
     sponsoredDemoAvailable: boolean;
+    promoPassEnabled?: boolean;
     storageBackend: "postgres" | "json_file";
   };
   arc: {

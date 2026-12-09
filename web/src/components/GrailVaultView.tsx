@@ -14,6 +14,7 @@ interface GrailVaultViewProps {
   onContributeWallet: (vaultId: string, amountUsdc: number) => Promise<void>;
   onContributeSponsored: (vaultId: string, amountUsdc: number) => Promise<void>;
   onResetVault: () => Promise<void>;
+  isPromoSession?: boolean;
 }
 
 export function GrailVaultView({
@@ -24,6 +25,7 @@ export function GrailVaultView({
   onContributeWallet,
   onContributeSponsored,
   onResetVault,
+  isPromoSession = false,
 }: GrailVaultViewProps) {
   const { networkConfig, isMainnet } = useNetwork();
   const [amount, setAmount] = useState(0.5);
@@ -196,23 +198,31 @@ export function GrailVaultView({
                 <button
                   type="button"
                   className="btn btn-gold"
-                  disabled={busy || resetBusy || hasSponsored}
-                  title={hasSponsored ? "Wait for next real USDC crate" : undefined}
+                  disabled={busy || resetBusy || hasSponsored || isPromoSession}
+                  title={
+                    isPromoSession
+                      ? "Promo Pass · Connect a real wallet for real USDC"
+                      : hasSponsored
+                        ? "Wait for next real USDC crate"
+                        : undefined
+                  }
                   onClick={() => handleAction(false)}
                 >
                   <Sparkles size={15} />
                   <span>
-                    {hasSponsored
-                      ? "Real USDC Disabled (Sponsored Testnet Crate)"
-                      : busy
-                        ? "Settling Arc Contribution..."
-                        : walletAddress
-                          ? `Contribute $${Math.min(amount, Math.max(0.05, remaining)).toFixed(2)} USDC (Arc Wallet)`
-                          : `Connect Wallet & Fund Vault`}
+                    {isPromoSession
+                      ? "Real USDC Disabled (Promo Pass Sandbox)"
+                      : hasSponsored
+                        ? "Real USDC Disabled (Sponsored Testnet Crate)"
+                        : busy
+                          ? "Settling Arc Contribution..."
+                          : walletAddress
+                            ? `Contribute $${Math.min(amount, Math.max(0.05, remaining)).toFixed(2)} USDC (Arc Wallet)`
+                            : `Connect Wallet & Fund Vault`}
                   </span>
                 </button>
 
-                {Boolean(!isMainnet && walletAddress && treasury?.sponsoredDemoAvailable) ? (
+                {Boolean(!isMainnet && walletAddress && (isPromoSession || treasury?.sponsoredDemoAvailable)) ? (
                   <button
                     type="button"
                     className="btn"

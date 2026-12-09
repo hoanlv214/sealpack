@@ -181,10 +181,25 @@ function authSessionStorageKey(): string {
   return `sealpack_wallet_session_v1:${getActiveNetworkId()}`;
 }
 
-interface StoredAuthSession {
+export interface PromoAuthSessionPayload {
+  ok: boolean;
+  token: string;
+  wallet: string;
+  authMode: "promo";
+  promoLabel: string;
+  promoRemaining: number;
+  promoMaxUses: number;
+  expiresAt: string;
+}
+
+export interface StoredAuthSession {
   wallet: string;
   token: string;
   expiresAt?: string;
+  authMode?: "wallet" | "promo";
+  promoLabel?: string;
+  promoRemaining?: number;
+  promoMaxUses?: number;
 }
 
 export function getStoredAuthSession(): StoredAuthSession | null {
@@ -214,6 +229,10 @@ export function setStoredAuthSession(session: StoredAuthSession): void {
         wallet: session.wallet.toLowerCase(),
         token: session.token,
         expiresAt: session.expiresAt,
+        authMode: session.authMode ?? "wallet",
+        promoLabel: session.promoLabel,
+        promoRemaining: session.promoRemaining,
+        promoMaxUses: session.promoMaxUses,
       }),
     );
   } catch {
@@ -265,8 +284,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ wallet, nonce, signature }),
     }),
+  redeemPromoPass: (code: string) =>
+    reqJson<PromoAuthSessionPayload>("/api/auth/promo", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
   logoutAuth: () => reqJson<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
-  getAuthMe: () => reqJson<{ ok: boolean; authenticated: boolean; wallet: string | null }>("/api/auth/me"),
+  getAuthMe: () =>
+    reqJson<{
+      ok: boolean;
+      authenticated: boolean;
+      wallet: string | null;
+      authMode?: "wallet" | "promo" | null;
+      promoLabel?: string | null;
+      promoRemaining?: number | null;
+      promoMaxUses?: number | null;
+      expiresAt?: string | null;
+    }>("/api/auth/me"),
   getHealth: () =>
     reqJson<{ ok: boolean; treasury: TreasuryStatus; morse: Record<string, unknown> }>("/api/health"),
   getMachines: () => reqJson<{ ok: boolean; machines: MachineSummary[] }>("/api/machines"),

@@ -46,6 +46,7 @@ interface SocialHubViewProps {
   activeSubTab?: "gifts" | "trades";
   onSubTabChange?: (next: "gifts" | "trades") => void;
   hideInternalTabs?: boolean;
+  isPromoSession?: boolean;
 }
 
 function giftStatusClass(status: GiftPackDTO["status"]): string {
@@ -80,6 +81,7 @@ export function SocialHubView({
   activeSubTab,
   onSubTabChange,
   hideInternalTabs = false,
+  isPromoSession = false,
 }: SocialHubViewProps) {
   const { isMainnet } = useNetwork();
   const [internalSubTab, setInternalSubTab] = useState<"gifts" | "trades">("gifts");
@@ -377,14 +379,21 @@ export function SocialHubView({
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={giftBusy}
+                    disabled={giftBusy || isPromoSession}
+                    title={isPromoSession ? "Promo Pass · Connect a real wallet for real USDC" : undefined}
                     onClick={() => void handleGiftSubmit(false)}
                     style={{ flex: "1 1 160px" }}
                   >
                     <Send size={14} />
-                    <span>{giftBusy ? "Sending..." : `Pay $${giftCostUsdc.toFixed(2)} USDC`}</span>
+                    <span>
+                      {isPromoSession
+                        ? "Real USDC Disabled (Promo Pass)"
+                        : giftBusy
+                          ? "Sending..."
+                          : `Pay $${giftCostUsdc.toFixed(2)} USDC`}
+                    </span>
                   </button>
-                  {!isMainnet && treasury?.sponsoredDemoAvailable && (
+                  {!isMainnet && (isPromoSession || treasury?.sponsoredDemoAvailable) && (
                     <button
                       type="button"
                       data-testid="gift-send-sponsored-btn"
@@ -644,6 +653,16 @@ export function SocialHubView({
               >
                 <Wallet size={14} />
                 <span>Connect Wallet to Propose Swap</span>
+              </button>
+            ) : isPromoSession ? (
+              <button
+                type="button"
+                data-testid="trade-connect-btn"
+                className="btn"
+                onClick={() => onOpenConnect?.()}
+              >
+                <Wallet size={14} />
+                <span>Promo Pass · Connect Real Wallet for P2P Swaps</span>
               </button>
             ) : (
               <button
