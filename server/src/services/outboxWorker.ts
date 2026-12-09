@@ -71,6 +71,19 @@ export class OutboxWorker {
     return processed;
   }
 
+  private assertWalrusLiveIfConfigured(anchor: WalrusSealAnchor): void {
+    // If live Morse is configured, degraded local_staged fallback MUST retry instead of silently marking ANCHORED (#6)
+    const liveConfigured =
+      typeof this.morse.isConfigured === "function"
+        ? this.morse.isConfigured()
+        : Boolean(this.netCfg.morse.privateKey);
+    if (liveConfigured && anchor.mode !== "live_walrus_morse") {
+      throw new Error(
+        `Walrus/Morse anchor degraded to ${anchor.mode} while live Morse is configured; scheduling retry.`,
+      );
+    }
+  }
+
   async processNextJob(specificJobId?: string): Promise<boolean> {
     if (!this.repo.claimNextOutboxJob || !this.repo.completeOutboxJob || !this.repo.retryOrFailOutboxJob) {
       return false;
@@ -98,6 +111,7 @@ export class OutboxWorker {
 
         // External side effect strictly OUTSIDE any database transaction
         const anchor = await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
+        this.assertWalrusLiveIfConfigured(anchor);
         const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
         if (walrusBlobSha256 !== receiptContentSha256) {
           throw new Error(
@@ -141,6 +155,7 @@ export class OutboxWorker {
         const receiptContentSha256 = computedPayloadSha;
 
         const anchor = await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
+        this.assertWalrusLiveIfConfigured(anchor);
         const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
         if (walrusBlobSha256 !== receiptContentSha256) {
           throw new Error(
@@ -184,6 +199,7 @@ export class OutboxWorker {
         const receiptContentSha256 = computedPayloadSha;
 
         const anchor = await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
+        this.assertWalrusLiveIfConfigured(anchor);
         const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
         if (walrusBlobSha256 !== receiptContentSha256) {
           throw new Error(
@@ -227,6 +243,7 @@ export class OutboxWorker {
         const receiptContentSha256 = computedPayloadSha;
 
         const anchor = await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
+        this.assertWalrusLiveIfConfigured(anchor);
         const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
         if (walrusBlobSha256 !== receiptContentSha256) {
           throw new Error(
@@ -274,6 +291,7 @@ export class OutboxWorker {
           entryId !== null
             ? await this.morse.revealEntryDirect(collection, entryId, receiptPayload)
             : await this.morse.publishPublicEntry(collection, entryName, receiptPayload);
+        this.assertWalrusLiveIfConfigured(anchor);
 
         const walrusBlobSha256 = anchor.contentSha256 || sha256Hex(canonicalJson(receiptPayload));
         if (walrusBlobSha256 !== receiptContentSha256) {
@@ -317,7 +335,16 @@ export class OutboxWorker {
           return true;
         }
         if (!payout.txHash) {
-          await this.repo.retryOrFailOutboxJob(job.jobId, "No txHash recorded yet; holding UNKNOWN.");
+          // If reserved without ever signing/broadcasting after multiple attempts, safely unlock cards (#9)
+          if (payout.status === "PENDING" && job.attempts >= 3 && this.repo.finalizePayoutFailed) {
+            await this.repo.finalizePayoutFailed({
+              payoutId: payout.payoutId,
+              reason: "Payout never signed/broadcast before reconciliation timeout; restoring cards to OWNED.",
+            });
+            await this.repo.completeOutboxJob(job.jobId);
+            return true;
+          }
+          await this.repo.retryOrFailOutboxJob(job.jobId, "No txHash recorded yet; holding PENDING/UNKNOWN.");
           return true;
         }
         if (!this.arc.reconcilePayoutTransaction) {
@@ -373,7 +400,7 @@ export class OutboxWorker {
           await this.repo.retryOrFailOutboxJob(job.jobId, "ERC-721 Slab contract not enabled yet.");
           return true;
         }
-        const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
+        const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian);
         const reserved = await this.repo.reserveSlabMint({
           cardInstanceId,
           chainId: this.netCfg.arc.chainId,
@@ -431,7 +458,7 @@ export class OutboxWorker {
           await this.repo.retryOrFailOutboxJob(job.jobId, "ERC-721 Slab contract not enabled yet.");
           return true;
         }
-        const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian).catch(() => 0);
+        const onChainPendingNonce = await this.slabNft.getPendingNonce(info.vaultCustodian);
         const reserved = await this.repo.reserveSlabBurn({
           cardInstanceId,
           chainId: this.netCfg.arc.chainId,
@@ -467,6 +494,68 @@ export class OutboxWorker {
             nonce: reserved.nonce,
             txBroadcasted: maybeBroadcasted,
           });
+          throw err;
+        }
+      }
+
+      if (job.jobType === "SETTLE_VAULT_ORDER") {
+        const orderId = String(job.payload.orderId || "") as `0x${string}`;
+        const anchorRef = String(job.payload.anchorRef || job.jobId);
+        if (!orderId || !/^0x[0-9a-fA-F]{64}$/.test(orderId)) {
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        }
+        if (this.arc.getEscrowedOrderStatus) {
+          const st = await this.arc.getEscrowedOrderStatus(orderId);
+          if (st.status === 2) {
+            // Already SETTLED on-chain
+            await this.repo.completeOutboxJob(job.jobId);
+            return true;
+          }
+          if (st.status !== 1) {
+            throw new Error(`Escrow order ${orderId} cannot be settled from status=${st.status}.`);
+          }
+        }
+        if (!this.arc.settleEscrowedOrder) {
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        }
+        const fromAddress = (this.arc.getTreasuryAddress?.() || "").toLowerCase();
+        const routerAddr = this.arc.getVaultRouterAddress?.() || fromAddress;
+        let allocatedNonce: number | undefined;
+        if (this.repo.allocateTreasuryNonce && this.arc.getPendingNonce && fromAddress && fromAddress !== "0x0000000000000000000000000000000000000000") {
+          const onChainPendingNonce = await this.arc.getPendingNonce(fromAddress);
+          allocatedNonce = await this.repo.allocateTreasuryNonce({
+            chainId: this.netCfg.arc.chainId,
+            fromAddress,
+            txPurpose: "VAULT_SETTLE",
+            entityId: orderId,
+            toAddress: routerAddr,
+            onChainPendingNonce,
+          });
+        }
+        try {
+          const settled = await this.arc.settleEscrowedOrder(orderId, anchorRef, allocatedNonce);
+          if (allocatedNonce !== undefined && this.repo.markTreasuryNonceResult) {
+            await this.repo.markTreasuryNonceResult({
+              chainId: this.netCfg.arc.chainId,
+              fromAddress,
+              nonce: allocatedNonce,
+              status: "CONFIRMED",
+              txHash: settled.txHash,
+            });
+          }
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        } catch (err) {
+          if (allocatedNonce !== undefined && this.repo.markTreasuryNonceResult) {
+            await this.repo.markTreasuryNonceResult({
+              chainId: this.netCfg.arc.chainId,
+              fromAddress,
+              nonce: allocatedNonce,
+              status: "FAILED",
+            }).catch(() => {});
+          }
           throw err;
         }
       }

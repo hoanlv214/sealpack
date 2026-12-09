@@ -88,6 +88,7 @@ describe("SealPackVaultRouter backend integration", () => {
         payer: PAYER_ADDR,
       },
     }) as [`0x${string}`, ...`0x${string}`[]];
+    const futureRefundAfter = BigInt(Math.floor(Date.now() / 1000) + 3600);
     const data = encodeAbiParameters(
       [
         { type: "uint256" },
@@ -97,10 +98,10 @@ describe("SealPackVaultRouter backend integration", () => {
         { type: "bytes32" },
         { type: "uint64" },
       ],
-      [300_000n, 0, 3, refId, walrusCommit, 1_800_000_000n],
+      [300_000n, 0, 3, refId, walrusCommit, futureRefundAfter],
     );
 
-    // Stub RPC receipt with valid OrderEscrowed log
+    // Stub RPC receipt + live getOrder() returning PENDING status
     (svc as unknown as { publicClient: unknown }).publicClient = {
       async waitForTransactionReceipt() {
         return {
@@ -115,6 +116,21 @@ describe("SealPackVaultRouter backend integration", () => {
               data,
             },
           ],
+        };
+      },
+      async readContract() {
+        return {
+          payer: PAYER_ADDR,
+          kind: 0,
+          status: 1, // PENDING
+          paidNative: true,
+          machineId: 0,
+          packCount: 3,
+          amountUsdc6: 300_000n,
+          refundAfter: futureRefundAfter,
+          refId,
+          walrusCommitHash: walrusCommit,
+          recipient: "0x0000000000000000000000000000000000000000",
         };
       },
     };

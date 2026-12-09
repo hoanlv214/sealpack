@@ -101,7 +101,8 @@ export async function saveVaultContributionSql(
       0,
     );
     const payment = params.contribution.arcPayment;
-    const entropy = sha256Hex(`${payment.txHash}:${payment.blockHash}:${freshVault.vaultId}:${totalScaled}`);
+    // Mix pre-committed secret vault salt so the closing contributor cannot brute-force the winner (#3)
+    const entropy = sha256Hex(`${freshVault.salt}:${payment.txHash}:${payment.blockHash}:${freshVault.vaultId}:${totalScaled}`);
     let cursor = Number(BigInt(`0x${entropy}`) % BigInt(totalScaled));
     let winner = freshVault.contributions[freshVault.contributions.length - 1].contributorWallet;
     for (const c of freshVault.contributions) {

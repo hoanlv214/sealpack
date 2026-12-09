@@ -49,6 +49,20 @@ export function CardDetailModal({
     void loadDetail();
   }, [loadDetail]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const isViewerOwner = Boolean(
+    viewerWallet &&
+      detail?.currentOwnerWallet &&
+      viewerWallet.trim().toLowerCase() === detail.currentOwnerWallet.trim().toLowerCase(),
+  );
+
   const handleTriggerBuyback = async () => {
     if (!detail || !onBuyback) return;
     setBuyingBack(true);
@@ -64,7 +78,14 @@ export function CardDetailModal({
   const revealProof = detail?.proofs.find((p) => p.proofKind === "REVEAL_RECEIPT");
 
   return (
-    <div className="modal-backdrop" onClick={onClose} data-testid="card-detail-modal">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Card Detail and Provenance"
+      onClick={onClose}
+      data-testid="card-detail-modal"
+    >
       <div
         className="modal-card"
         style={{ width: "min(780px, 100%)", maxHeight: "90vh", overflowY: "auto" }}
@@ -200,7 +221,7 @@ export function CardDetailModal({
                     </div>
                   )}
 
-                  {detail.ownershipState === "OWNED" && onBuyback && (
+                  {detail.ownershipState === "OWNED" && isViewerOwner && onBuyback && (
                     isCardBuybackEligible(detail) ? (
                       <button
                         type="button"
@@ -280,19 +301,19 @@ export function CardDetailModal({
               </div>
             </div>
 
-            {/* Evidence vs Ownership Boundary */}
+            {/* Proof & Ownership Details */}
             <div style={{ padding: 12, borderRadius: 12, border: "1px solid var(--bdr)", background: "rgba(34, 211, 238, 0.05)" }}>
               <div className="mono" style={{ fontSize: 11, color: "#67e8f9", display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
                 <ShieldAlert size={13} />
-                EVIDENCE VS OWNERSHIP SEMANTICS
+                HOW PROOF &amp; OWNERSHIP WORK
               </div>
               <p style={{ margin: "0 0 8px 0", fontSize: 12, color: "var(--t2)" }}>{detail.evidenceBoundaryNote}</p>
               <div className="mono" style={{ display: "grid", gap: 4, fontSize: 11, color: "var(--t3)", wordBreak: "break-all" }}>
-                <div>• Current Authoritative Owner (Neon Ledger): {detail.currentOwnerWallet || "NONE (Returned to Treasury / Bought Back)"}</div>
-                <div>• Reveal Receipt SHA-256 (Staged Content Hash): {detail.receiptContentSha256}</div>
-                <div>• Walrus Blob ID: {detail.walrusBlobId || "PENDING OUTBOX ANCHOR"}</div>
-                <div>• Walrus Blob SHA-256 (Verified Upload Hash): {detail.walrusBlobSha256 || (revealProof?.walrusBlobSha256 || "Click Verify Proof to confirm blob bytes")}</div>
-                <div>• Slot Commitment: {detail.slotCommitment}</div>
+                <div>• Current Owner (Vault Ledger): {detail.currentOwnerWallet || "Returned to Treasury (Bought Back)"}</div>
+                <div>• Reveal Receipt SHA-256: {detail.receiptContentSha256}</div>
+                <div>• Walrus Proof Blob: {detail.walrusBlobId || "Anchoring to Walrus..."}</div>
+                <div>• Walrus Verified Hash: {detail.walrusBlobSha256 || (revealProof?.walrusBlobSha256 || "Click Verify Proof above to confirm")}</div>
+                <div>• Pre-Seal Commitment: {detail.slotCommitment}</div>
               </div>
             </div>
 

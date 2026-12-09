@@ -12,6 +12,7 @@ import { applySecurityVaultHardeningMigration } from "./006_security_vault_harde
 import { applyP01EconomicIsolationMigration } from "./007_economic_isolation.js";
 import { applyPromoPassMigration } from "./008_promo_pass_sessions.js";
 import { applyDynamicPromoCodesMigration } from "./009_dynamic_promo_codes.js";
+import { applySecurityAuditHardeningMigration } from "./010_security_audit_hardening.js";
 
 const DDL_ADVISORY_LOCK_KEY = 904200201;
 
@@ -45,9 +46,9 @@ export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promi
 export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
   try {
     const check = await pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009')`,
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010')`,
     );
-    if ((check.rows[0]?.cnt ?? 0) >= 12) {
+    if ((check.rows[0]?.cnt ?? 0) >= 13) {
       return;
     }
   } catch {
@@ -76,6 +77,7 @@ export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
     if (!applied.has("007")) await applyP01EconomicIsolationMigration(client);
     if (!applied.has("008")) await applyPromoPassMigration(client);
     if (!applied.has("009")) await applyDynamicPromoCodesMigration(client);
+    if (!applied.has("010")) await applySecurityAuditHardeningMigration(client);
   });
   await withDdlTx(pool, async (client) => {
     await applyP0Seed(client);

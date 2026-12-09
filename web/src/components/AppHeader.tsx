@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Copy,
   ExternalLink,
+  HelpCircle,
   LogOut,
   Menu,
   Settings2,
@@ -11,6 +12,7 @@ import {
   Ticket,
   Wallet,
 } from "lucide-react";
+import { HowItWorksModal } from "./HowItWorksModal";
 import { toast } from "sonner";
 import {
   MODULE_SUBTABS,
@@ -82,6 +84,7 @@ export function AppHeader({
   onOpenPromoPass,
 }: AppHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [copied, setCopied] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -269,6 +272,19 @@ export function AppHeader({
               );
             })}
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.playClick();
+              setHelpOpen(true);
+            }}
+            data-testid="open-help-btn"
+            aria-label="How SealPack works"
+            title="How SealPack works & glossary"
+            className="header-help-btn"
+          >
+            <HelpCircle size={15} />
+          </button>
           {onOpenScout && (
             <button
               type="button"
@@ -426,6 +442,7 @@ export function AppHeader({
           )}
         </div>
       </div>
+      {helpOpen && <HowItWorksModal onClose={() => setHelpOpen(false)} />}
     </header>
   );
 }

@@ -392,9 +392,10 @@ export function createApp(customDeps?: {
 
   const requireSponsoredAuth = (
     getTargetWallet?: (req: express.Request) => string | undefined,
-    getQuotaUnits?: (req: express.Request) => number,
+    getQuotaUnits?: (req: express.Request) => number | Promise<number>,
   ): express.RequestHandler => {
     const authGuard = requireWalletAuth(getTargetWallet, { allowAdminKey: true, allowPromoSession: true });
+    const paidGuard = requireWalletAuth(getTargetWallet, { allowAdminKey: true, allowPromoSession: false });
     return async (req, res, next) => {
       const ctx = ctxOf(req);
       if (req.body?.demoSponsored && ctx.config.isMainnet) {
@@ -406,22 +407,28 @@ export function createApp(customDeps?: {
         return;
       }
       if (!req.body?.demoSponsored) {
-        if (enforceAuth && req.header("authorization")) {
-          try {
-            await ctx.store.ensureInitialized();
-            const session = await ctx.walletAuth.verifyBearerSession(req.header("authorization"));
-            if (session?.authMode === "promo") {
-              res.status(403).json({
-                ok: false,
-                code: "PROMO_SPONSORED_ONLY",
-                error:
-                  "Promo Pass only supports sponsored Testnet demo actions. Connect a real wallet to pay with USDC.",
-              });
-              return;
+        if (enforceAuth) {
+          // Preserve explicit PROMO_SPONSORED_ONLY error when a Promo Pass attempts a paid USDC route
+          if (req.header("authorization")) {
+            try {
+              await ctx.store.ensureInitialized();
+              const session = await ctx.walletAuth.verifyBearerSession(req.header("authorization"));
+              if (session?.authMode === "promo") {
+                res.status(403).json({
+                  ok: false,
+                  code: "PROMO_SPONSORED_ONLY",
+                  error:
+                    "Promo Pass only supports sponsored Testnet demo actions. Connect a real wallet to pay with USDC.",
+                });
+                return;
+              }
+            } catch {
+              // Fall through to paidGuard which returns 401
             }
-          } catch {
-            // Fall through for non-promo token checks if route inspects txHash itself
           }
+          // Paid write routes MUST require an authenticated wallet session matching the payer (#2)
+          await paidGuard(req, res, next);
+          return;
         }
         next();
         return;
@@ -434,8 +441,8 @@ export function createApp(customDeps?: {
         const nReq = req as AuthedRequest;
         if (nReq.authMode === "promo") {
           try {
-            const units = getQuotaUnits ? getQuotaUnits(req) : 1;
-            await ctx.walletAuth.consumePromoQuota(nReq.promoCodeHash, units);
+            const units = getQuotaUnits ? await getQuotaUnits(req) : 1;
+            await ctx.walletAuth.consumePromoQuota(nReq.promoCodeHash, Math.max(1, Math.floor(units)));
           } catch (err) {
             res.status(429).json({
               ok: false,
@@ -995,7 +1002,10 @@ export function createApp(customDeps?: {
     "/api/vaults/:vaultId/contribute",
     rateLimitWrite,
     rateLimitSponsored,
-    requireSponsoredAuth((req) => req.body?.contributorWallet),
+    requireSponsoredAuth(
+      (req) => req.body?.contributorWallet,
+      (req) => Math.max(1, Math.min(5, Math.ceil(Math.max(0.05, Number(req.body?.amountUsdc) || 0.25) / 0.25))),
+    ),
     async (req, res) => {
       try {
         const ctx = ctxOf(req);
@@ -1058,7 +1068,10 @@ export function createApp(customDeps?: {
     "/api/battles",
     rateLimitWrite,
     rateLimitSponsored,
-    requireSponsoredAuth((req) => req.body?.playerWallet),
+    requireSponsoredAuth(
+      (req) => req.body?.playerWallet,
+      (req) => Math.max(1, Math.min(3, Number(req.body?.packsPerPlayer) || 1)),
+    ),
     async (req, res) => {
       try {
         const ctx = ctxOf(req);
@@ -1085,7 +1098,17 @@ export function createApp(customDeps?: {
     "/api/battles/:battleId/join",
     rateLimitWrite,
     rateLimitSponsored,
-    requireSponsoredAuth((req) => req.body?.playerWallet),
+    requireSponsoredAuth(
+      (req) => req.body?.playerWallet,
+      async (req) => {
+        try {
+          const detail = await ctxOf(req).store.getBattleDetail(String(req.params.battleId || ""));
+          return Math.max(1, Math.min(3, detail.packsPerPlayer || 1));
+        } catch {
+          return 1;
+        }
+      },
+    ),
     async (req, res) => {
       try {
         const ctx = ctxOf(req);
@@ -1152,7 +1175,10 @@ export function createApp(customDeps?: {
     "/api/gifts",
     rateLimitWrite,
     rateLimitSponsored,
-    requireSponsoredAuth((req) => req.body?.senderWallet),
+    requireSponsoredAuth(
+      (req) => req.body?.senderWallet,
+      (req) => Math.max(1, Math.min(5, Number(req.body?.quantity) || 1)),
+    ),
     async (req, res) => {
       try {
         const ctx = ctxOf(req);

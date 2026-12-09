@@ -14,6 +14,7 @@ import {
   getBinderDataSql,
   getCardDetailSql,
   getPayoutSummarySql,
+  getWalletCollectionSql,
   markPayoutBroadcastSql,
   markPayoutUnknownSql,
   recordPayoutSignedSql,
@@ -36,6 +37,10 @@ import {
   rotateVaultSql,
   saveVaultContributionSql,
 } from "./vaultSqlRepo.js";
+import {
+  allocateTreasuryNonceTx,
+  type NoncePurpose,
+} from "./slabNftSqlRepo.js";
 import type {
   ActivityCategory,
   ActivityEventDTO,
@@ -308,7 +313,27 @@ export interface IStateRepository {
     createdPulls: PullRecord[];
     giftOutboxJobId: string;
   }>;
-  cancelGiftPack?(params: { giftId: string; senderWallet: string }): Promise<void>;
+  cancelGiftPack?(params: { giftId: string; senderWallet: string }): Promise<{ orderId: string | null; sponsored: boolean } | void>;
+  getWalletCollection?(wallet: string): Promise<PullRecord[]>;
+  allocateTreasuryNonce?(params: {
+    chainId: number;
+    fromAddress: string;
+    txPurpose: NoncePurpose;
+    entityId: string;
+    toAddress: string;
+    valueAtomic?: string;
+    onChainPendingNonce: number;
+  }): Promise<number>;
+  markTreasuryNonceResult?(params: {
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    status: "CONFIRMED" | "FAILED";
+    txHash?: string | null;
+  }): Promise<void>;
+  enqueueVaultSettlementJob?(params: { orderId: string; anchorRef: string }): Promise<string>;
+  completeVaultSettlementJob?(orderId: string): Promise<void>;
+  hasPendingVaultSettlement?(orderIds: string[]): Promise<string[]>;
   recordWalrusGiftAnchored?(params: {
     giftId: string;
     cardInstanceIds: string[];
@@ -1088,18 +1113,63 @@ export class PostgresRepository implements IStateRepository {
     await this.init();
     await this.withTx(async (client) => {
       await this.insertUsedTxHash(client, params.txHash, params.consumedFor, true);
+
+      // Lock the pool row and verify none of the chosen slots were concurrently claimed by a gift/battle/rip (#5)
+      const dbPoolRes = await client.query<{
+        pool_id: string;
+        slots: MachinePool["slots"];
+      }>(
+        `SELECT pool_id, slots FROM sealpack_pools WHERE machine_id = $1 FOR UPDATE`,
+        [params.pool.machineId],
+      );
+
+      for (const pull of params.pulls) {
+        const dupRes = await client.query<{ card_instance_id: string }>(
+          `
+          SELECT card_instance_id
+          FROM sealpack_card_instances
+          WHERE pool_id = $1
+            AND slot_index = $2
+            AND origin_type IN ('PACK_PULL', 'BATTLE_PULL', 'GIFT_PULL')
+          LIMIT 1
+          `,
+          [pull.poolId, pull.slotIndex],
+        );
+        if (dupRes.rows.length > 0) {
+          throw new Error(
+            `Pool slot collision detected (${pull.poolId}#${pull.slotIndex} already claimed by ${dupRes.rows[0].card_instance_id}); retry pack open.`,
+          );
+        }
+      }
+
+      // Merge any slots opened concurrently in DB on the same pool so we never wipe gift/battle openings
+      const dbPoolRow = dbPoolRes.rows[0];
+      if (dbPoolRow && dbPoolRow.pool_id === params.pool.poolId && Array.isArray(dbPoolRow.slots)) {
+        for (const dbSlot of dbPoolRow.slots) {
+          if (dbSlot.opened && params.pool.slots[dbSlot.slotIndex] && !params.pool.slots[dbSlot.slotIndex].opened) {
+            params.pool.slots[dbSlot.slotIndex].opened = true;
+            params.pool.slots[dbSlot.slotIndex].openedAt = dbSlot.openedAt;
+            params.pool.slots[dbSlot.slotIndex].pullId = dbSlot.pullId;
+          }
+        }
+      }
+
       await this.upsertPool(client, params.pool);
       for (const pull of params.pulls) {
         await this.upsertPull(client, pull);
       }
-      await dualWriteRevealedPullsTx(client, {
-        originType: "PACK_PULL",
-        poolId: params.pool.poolId,
-        walrusPoolSeal: params.pool.walrusSeal,
-        pulls: params.pulls,
-        isCombo: params.pulls.length > 1,
-        revealOutbox: params.revealOutbox,
-      }, this.netCfg);
+      await dualWriteRevealedPullsTx(
+        client,
+        {
+          originType: "PACK_PULL",
+          poolId: params.pool.poolId,
+          walrusPoolSeal: params.pool.walrusSeal,
+          pulls: params.pulls,
+          isCombo: params.pulls.length > 1,
+          revealOutbox: params.revealOutbox,
+        },
+        this.netCfg,
+      );
     });
   }
 
@@ -1438,9 +1508,103 @@ export class PostgresRepository implements IStateRepository {
     return this.withTx((client) => claimGiftPackSql(client, params, this.netCfg));
   }
 
-  async cancelGiftPack(params: { giftId: string; senderWallet: string }): Promise<void> {
+  async cancelGiftPack(params: {
+    giftId: string;
+    senderWallet: string;
+  }): Promise<{ orderId: string | null; sponsored: boolean }> {
     await this.init();
     return this.withTx((client) => cancelGiftPackSql(client, params));
+  }
+
+  async getWalletCollection(wallet: string): Promise<PullRecord[]> {
+    await this.init();
+    return getWalletCollectionSql(this.pool, wallet);
+  }
+
+  async allocateTreasuryNonce(params: {
+    chainId: number;
+    fromAddress: string;
+    txPurpose: NoncePurpose;
+    entityId: string;
+    toAddress: string;
+    valueAtomic?: string;
+    onChainPendingNonce: number;
+  }): Promise<number> {
+    await this.init();
+    return this.withTx((client) => allocateTreasuryNonceTx(client, params));
+  }
+
+  async markTreasuryNonceResult(params: {
+    chainId: number;
+    fromAddress: string;
+    nonce: number;
+    status: "CONFIRMED" | "FAILED";
+    txHash?: string | null;
+  }): Promise<void> {
+    await this.init();
+    await this.pool.query(
+      `
+      UPDATE sealpack_arc_nonces
+      SET status = $4,
+          tx_hash = COALESCE($5, tx_hash),
+          updated_at = NOW()
+      WHERE chain_id = $1 AND from_address = $2 AND nonce = $3
+      `,
+      [params.chainId, params.fromAddress.trim().toLowerCase(), params.nonce, params.status, params.txHash ?? null],
+    );
+  }
+
+  async enqueueVaultSettlementJob(params: { orderId: string; anchorRef: string }): Promise<string> {
+    await this.init();
+    const jobId = `job_vsettle_${params.orderId.slice(0, 20)}`.slice(0, 120);
+    await this.pool.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload, next_attempt_at
+      )
+      VALUES ($1, 'SETTLE_VAULT_ORDER', $2, 'PENDING', $3::jsonb, NOW() + INTERVAL '15 seconds')
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [
+        jobId,
+        `settle_vault_order:${params.orderId.toLowerCase()}`,
+        JSON.stringify({ orderId: params.orderId, anchorRef: params.anchorRef }),
+      ],
+    );
+    return jobId;
+  }
+
+  async completeVaultSettlementJob(orderId: string): Promise<void> {
+    await this.init();
+    await this.pool.query(
+      `
+      UPDATE sealpack_outbox_jobs
+      SET status = 'COMPLETED',
+          locked_by = NULL,
+          locked_at = NULL,
+          last_error = NULL,
+          updated_at = NOW()
+      WHERE idempotency_key = $1 AND status <> 'COMPLETED'
+      `,
+      [`settle_vault_order:${orderId.toLowerCase()}`],
+    );
+  }
+
+  async hasPendingVaultSettlement(orderIds: string[]): Promise<string[]> {
+    const clean = [...new Set(orderIds.map((id) => id.trim().toLowerCase()).filter(Boolean))];
+    if (clean.length === 0) return [];
+    await this.init();
+    const keys = clean.map((id) => `settle_vault_order:${id}`);
+    const res = await this.pool.query<{ idempotency_key: string }>(
+      `
+      SELECT idempotency_key
+      FROM sealpack_outbox_jobs
+      WHERE idempotency_key = ANY($1::text[])
+        AND status <> 'COMPLETED'
+      `,
+      [keys],
+    );
+    return res.rows.map((r) => r.idempotency_key.replace(/^settle_vault_order:/, ""));
   }
 
   async recordWalrusGiftAnchored(params: {

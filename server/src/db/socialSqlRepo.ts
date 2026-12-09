@@ -59,14 +59,14 @@ export async function createGiftPackSql(
     INSERT INTO sealpack_gifts (
       gift_id, machine_id, quantity, total_cost_usdc,
       sender_wallet, recipient_wallet, message,
-      arc_tx_hash, arc_block_hash, arc_block_number, arc_explorer_url, sponsored,
+      arc_tx_hash, arc_block_hash, arc_block_number, arc_explorer_url, order_id, sponsored,
       status, expires_at
     )
     VALUES (
       $1, $2, $3, $4,
       $5, $6, $7,
-      $8, $9, $10, $11, $12,
-      'PENDING', $13::timestamptz
+      $8, $9, $10, $11, $12, $13,
+      'PENDING', $14::timestamptz
     )
     `,
     [
@@ -81,6 +81,7 @@ export async function createGiftPackSql(
       params.payment.blockHash.toLowerCase(),
       params.payment.blockNumber,
       params.payment.explorerUrl,
+      params.payment.orderId || null,
       Boolean(params.payment.sponsored),
       expiresAt,
     ],
@@ -516,10 +517,16 @@ export async function claimGiftPackSql(
 export async function cancelGiftPackSql(
   client: PoolClient,
   params: { giftId: string; senderWallet: string },
-): Promise<void> {
+): Promise<{ orderId: string | null; sponsored: boolean }> {
   const senderLower = params.senderWallet.trim().toLowerCase();
-  const giftRes = await client.query<{ gift_id: string; sender_wallet: string; status: GiftStatus }>(
-    `SELECT gift_id, sender_wallet, status FROM sealpack_gifts WHERE gift_id = $1 FOR UPDATE`,
+  const giftRes = await client.query<{
+    gift_id: string;
+    sender_wallet: string;
+    status: GiftStatus;
+    order_id: string | null;
+    sponsored: boolean;
+  }>(
+    `SELECT gift_id, sender_wallet, status, order_id, sponsored FROM sealpack_gifts WHERE gift_id = $1 FOR UPDATE`,
     [params.giftId],
   );
   const gift = giftRes.rows[0];
@@ -535,6 +542,7 @@ export async function cancelGiftPackSql(
     `UPDATE sealpack_gifts SET status = 'CANCELLED', cancelled_at = NOW(), updated_at = NOW() WHERE gift_id = $1`,
     [params.giftId],
   );
+  return { orderId: gift.order_id || null, sponsored: Boolean(gift.sponsored) };
 }
 
 export async function recordWalrusGiftAnchoredSql(
@@ -637,6 +645,7 @@ interface GiftDbRow {
   arc_tx_hash: string;
   arc_block_number: string;
   arc_explorer_url: string;
+  order_id?: string | null;
   sponsored: boolean;
   status: GiftStatus;
   claimed_by_wallet: string | null;
@@ -722,6 +731,7 @@ function mapGiftRowToDto(
     arcTxHash: g.arc_tx_hash,
     arcBlockNumber: Number(g.arc_block_number || 0),
     arcExplorerUrl: g.arc_explorer_url,
+    orderId: g.order_id ?? null,
     sponsored: g.sponsored,
     status: g.status,
     claimedByWallet: g.claimed_by_wallet,

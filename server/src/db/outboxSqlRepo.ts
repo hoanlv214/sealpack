@@ -117,11 +117,12 @@ export async function recordWalrusProofAnchoredSql(
   },
 ): Promise<PullRecord[]> {
   const updatedPulls: PullRecord[] = [];
+  const proofStatus = params.anchor.mode === "live_walrus_morse" ? "ANCHORED" : "STAGED";
   for (const id of params.cardInstanceIds) {
     const updProof = await client.query<{ proof_id: string }>(
       `
       UPDATE sealpack_card_proofs
-      SET proof_status = 'ANCHORED',
+      SET proof_status = $11,
           receipt_content_sha256 = $3,
           walrus_blob_id = $4,
           walrus_blob_sha256 = $5,
@@ -147,6 +148,7 @@ export async function recordWalrusProofAnchoredSql(
         params.anchor.entryName,
         params.anchor.collection,
         JSON.stringify(params.anchor),
+        proofStatus,
       ],
     );
 

@@ -94,13 +94,13 @@ export function SocialHubView({
   // Gift Pack composer state
   const [machineId, setMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
   const [quantity, setQuantity] = useState<1 | 3 | 5>(1);
-  const [recipientWallet, setRecipientWallet] = useState("0x000000000000000000000000000000000000b071");
+  const [recipientWallet, setRecipientWallet] = useState("");
   const [giftMessage, setGiftMessage] = useState("");
   const [giftBusy, setGiftBusy] = useState(false);
   const [giftActionId, setGiftActionId] = useState<string | null>(null);
 
   // P2P Trading composer state
-  const [counterpartyWallet, setCounterpartyWallet] = useState("0x000000000000000000000000000000000000b071");
+  const [counterpartyWallet, setCounterpartyWallet] = useState("");
   const [counterpartyItems, setCounterpartyItems] = useState<PullRecord[]>([]);
   const [loadingCounterparty, setLoadingCounterparty] = useState(false);
   const [offeredIds, setOfferedIds] = useState<string[]>([]);

@@ -362,9 +362,9 @@ async function resolveBattleLockedSql(
       }
     : activePool;
 
-  // Exclude any slot_index already committed in sealpack_card_instances for this pool
+  // Exclude any slot_index already committed in sealpack_card_instances for this pool across all pool origins
   const usedSlotsRes = await client.query<{ slot_index: number }>(
-    `SELECT slot_index FROM sealpack_card_instances WHERE pool_id = $1 AND origin_type IN ('PACK_PULL', 'BATTLE_PULL')`,
+    `SELECT slot_index FROM sealpack_card_instances WHERE pool_id = $1 AND origin_type IN ('PACK_PULL', 'BATTLE_PULL', 'GIFT_PULL')`,
     [workingPool.poolId],
   );
   if (usedSlotsRes.rows.length > 0) {

@@ -55,6 +55,7 @@ export interface WalrusReadVerification {
 }
 
 export interface IMorseWalrusService {
+  isConfigured?(): boolean;
   getStatus(): Promise<MorseStatus>;
   bootstrapPublication(): Promise<{
     publicationId: string;
@@ -79,11 +80,16 @@ export class MorseWalrusService implements IMorseWalrusService {
   private cachedPubId: string;
   private cachedCapId: string;
   private cachedCollections = new Set<string>();
+  private verifyCache = new Map<string, { value: WalrusReadVerification; expiresAt: number }>();
 
   constructor(netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
     this.netCfg = netCfg;
     this.cachedPubId = netCfg.morse.publicationId;
     this.cachedCapId = netCfg.morse.publisherCapId;
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.netCfg.morse.privateKey);
   }
 
   private withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -581,6 +587,12 @@ export class MorseWalrusService implements IMorseWalrusService {
       };
     }
 
+    const cacheKey = `${collection}:${entryId}:${expectedSha256}`;
+    const cached = this.verifyCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+
     const { cfg, rpcUrl } = this.resolveCfg();
     const client = this.makeClient(rpcUrl);
     if (!this.cachedPubId && this.netCfg.morse.privateKey) {
@@ -622,15 +634,21 @@ export class MorseWalrusService implements IMorseWalrusService {
       };
     }
 
+    // Prefer HTTP aggregator (single fast request, ~0.3-1s) with fallback to direct Walrus storage nodes (#14)
     let bytes: Uint8Array;
-    let source = "direct_storage_nodes";
+    let source = "walrus_aggregator";
     try {
+      const aggReader = HttpAggregatorReadAdapter.fromMorseConfig(cfg, client);
+      bytes = await Promise.race([
+        aggReader.readBlobRef(rev.blobRef),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Walrus aggregator read timeout")), 5_000),
+        ),
+      ]);
+    } catch {
       const directReader = DefaultWalrusReadAdapter.fromConfig({ network: this.netCfg.morse.network, suiClient: client });
       bytes = await directReader.readBlobRef(rev.blobRef);
-    } catch {
-      const aggReader = HttpAggregatorReadAdapter.fromMorseConfig(cfg, client);
-      bytes = await aggReader.readBlobRef(rev.blobRef);
-      source = "walrus_aggregator";
+      source = "direct_storage_nodes";
     }
 
     const actualSha256 = sha256Hex(bytes);
@@ -642,7 +660,7 @@ export class MorseWalrusService implements IMorseWalrusService {
       payload = null;
     }
 
-    return {
+    const result: WalrusReadVerification = {
       verified: sha256Match,
       source,
       bytesLength: bytes.byteLength,
@@ -653,5 +671,15 @@ export class MorseWalrusService implements IMorseWalrusService {
       payload,
       cliVerifyCommand: buildCliCmd(this.netCfg.morse.network, publicationId, collection, entryId),
     };
+
+    if (sha256Match) {
+      if (this.verifyCache.size >= 300) {
+        const oldestKey = this.verifyCache.keys().next().value;
+        if (oldestKey) this.verifyCache.delete(oldestKey);
+      }
+      this.verifyCache.set(cacheKey, { value: result, expiresAt: Date.now() + 10 * 60_000 });
+    }
+
+    return result;
   }
 }

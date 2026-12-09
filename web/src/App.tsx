@@ -50,6 +50,10 @@ export function App() {
     () => ({ ...INITIAL_SUBTABS_BY_MODULE }),
   );
   const activeSubTab = subTabsByModule[activeModule];
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+  }, [activeModule, activeSubTab]);
   const [machines, setMachines] = useState<MachineSummary[]>([]);
   const [selectedMachineId, setSelectedMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
   const [treasury, setTreasury] = useState<TreasuryStatus | null>(null);
@@ -323,7 +327,8 @@ export function App() {
           demoSponsored: true,
         });
       } else {
-        const txHash = await createBattleViaRouter({
+        await ensureWalletSession();
+  const txHash = await createBattleViaRouter({
           battleRef: `${params.machineId}:${params.mode}:${params.packsPerPlayer}:${walletAddress}:${Date.now()}`,
           machineId: params.machineId,
           packCount: params.packsPerPlayer as 1 | 3 | 5,
@@ -381,7 +386,8 @@ export function App() {
         await ensureWalletSession();
         res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, demoSponsored: true });
       } else {
-        const txHash = await joinBattleViaRouter({
+        await ensureWalletSession();
+  const txHash = await joinBattleViaRouter({
           battleId: battle.battleId,
           entryCostUsdc: battle.entryCostUsdc,
           fallbackTreasury: treasury!.treasuryAddress,
@@ -447,7 +453,8 @@ export function App() {
         throw err;
       }
       if (!params.useSponsored && treasury) {
-        const txHash = await createGiftPackViaRouter({
+        await ensureWalletSession();
+  const txHash = await createGiftPackViaRouter({
           giftRef: `${params.machineId}:${params.quantity}:${walletAddress}:${params.recipientWallet}:${Date.now()}`,
           recipient: params.recipientWallet,
           machineId: params.machineId,
@@ -606,6 +613,7 @@ export function App() {
     setReelPhase("spinning");
     const toastId = toast.loading("Confirm SealPackVaultRouter escrow tx in your wallet...");
     try {
+      await ensureWalletSession();
       const txHash = await openPackViaRouter({
         machineId: selectedMachine.config.id,
         packCount: packQuantity,
@@ -628,11 +636,11 @@ export function App() {
       setReelPhase("landing");
       toast.success(
         pulledList.length > 1
-          ? `Opened ${pulledList.length}x Combo Â· Top pull ${topCard.card.name}!`
+          ? `Opened ${pulledList.length}x Combo · Top pull ${topCard.card.name}!`
           : `Pulled ${topCard.card.name} (${topCard.card.rarity.toUpperCase()})`,
         {
           id: toastId,
-          description: `Slot #${topCard.slotIndex + 1} Â· FMV $${topCard.card.fmvUsdc.toFixed(2)} Â· Arc Block #${topCard.arcPayment.blockNumber}`,
+          description: `Slot #${topCard.slotIndex + 1} · FMV $${topCard.card.fmvUsdc.toFixed(2)} · Arc Block #${topCard.arcPayment.blockNumber}`,
           action: {
             label: "Inspect Proof",
             onClick: () => setProofPullId(topCard.pullId),
@@ -676,11 +684,11 @@ export function App() {
       setReelPhase("landing");
       toast.success(
         pulledList.length > 1
-          ? `Opened ${pulledList.length}x Combo Â· Top pull ${topCard.card.name}!`
+          ? `Opened ${pulledList.length}x Combo · Top pull ${topCard.card.name}!`
           : `Pulled ${topCard.card.name} (${topCard.card.rarity.toUpperCase()})`,
         {
           id: toastId,
-          description: `Slot #${topCard.slotIndex + 1} Â· FMV $${topCard.card.fmvUsdc.toFixed(2)} Â· Arc Block #${topCard.arcPayment.blockNumber}`,
+          description: `Slot #${topCard.slotIndex + 1} · FMV $${topCard.card.fmvUsdc.toFixed(2)} · Arc Block #${topCard.arcPayment.blockNumber}`,
           action: {
             label: "Inspect Proof",
             onClick: () => setProofPullId(topCard.pullId),
@@ -730,9 +738,9 @@ export function App() {
           : "Returned to treasury pool",
         action: explorerUrl
           ? {
-              label: "ArcScan",
-              onClick: () => window.open(explorerUrl, "_blank", "noopener,noreferrer"),
-            }
+            label: "ArcScan",
+            onClick: () => window.open(explorerUrl, "_blank", "noopener,noreferrer"),
+          }
           : undefined,
       });
       await refreshAll();
@@ -765,9 +773,9 @@ export function App() {
           description: "Combined payout confirmed in 1 Arc Testnet transaction",
           action: explorerUrl
             ? {
-                label: "ArcScan",
-                onClick: () => window.open(explorerUrl, "_blank", "noopener,noreferrer"),
-              }
+              label: "ArcScan",
+              onClick: () => window.open(explorerUrl, "_blank", "noopener,noreferrer"),
+            }
             : undefined,
         },
       );
@@ -788,6 +796,7 @@ export function App() {
     }
     const toastId = toast.loading(`Contributing $${amountUsdc.toFixed(2)} USDC to Grail Vault...`);
     try {
+      await ensureWalletSession();
       const txHash = await contributeVaultViaRouter({
         vaultId,
         walrusCommitHash: vault?.walrusSeal?.contentSha256 || vault?.secretCommitment,
@@ -965,290 +974,280 @@ export function App() {
         <main className="app-main-content">
           <div className="app-shell">
 
-      {itemPageId ? (
-        <CardItemPage
-          cardInstanceId={itemPageId}
-          viewerWallet={activeWallet}
-          onBack={closeFullItemPage}
-          onBuyback={handleBuyback}
-          onUpdated={() => void refreshAll()}
-          onEnsureSession={ensureWalletSession}
-          onAskScout={(id, prompt) => openScoutWithPrompt(prompt, id)}
-          isPromoSession={isPromoSession}
-        />
-      ) : (
-      <>
-      {activeModule === "gacha" && activeSubTab === "packs" && selectedMachine && (
-        <div className="flex flex-col gap-5">
-          {/* Top Compact Booster Pack Selector Row */}
-          <PackStrip
-            machines={machines}
-            selectedId={selectedMachineId}
-            disabled={ripBusy}
-            onSelect={(id) => {
-              soundEngine.playClick();
-              setSelectedMachineId(id);
-              setLandedPulls([]);
-              setReelPhase("idle");
-              setRipError("");
-            }}
-          />
+            {itemPageId ? (
+              <CardItemPage
+                cardInstanceId={itemPageId}
+                viewerWallet={activeWallet}
+                onBack={closeFullItemPage}
+                onBuyback={handleBuyback}
+                onUpdated={() => void refreshAll()}
+                onEnsureSession={ensureWalletSession}
+                onAskScout={(id, prompt) => openScoutWithPrompt(prompt, id)}
+                isPromoSession={isPromoSession}
+              />
+            ) : (
+              <>
+                {activeModule === "gacha" && activeSubTab === "packs" && selectedMachine && (
+                  <div className="flex flex-col gap-5">
+                    {/* Top Compact Booster Pack Selector Row */}
+                    <PackStrip
+                      machines={machines}
+                      selectedId={selectedMachineId}
+                      disabled={ripBusy}
+                      onSelect={(id) => {
+                        soundEngine.playClick();
+                        setSelectedMachineId(id);
+                        setLandedPulls([]);
+                        setReelPhase("idle");
+                        setRipError("");
+                      }}
+                    />
 
-          {/* Main 2-Column Hero Stage (Left: 3D Pack Carousel & Video Reveal | Right: Control Sidebar) */}
-          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-6 items-start">
-            <GachaReelMachine
-              machine={selectedMachine}
-              phase={reelPhase}
-              landedPulls={landedPulls}
-              quantity={packQuantity}
-              turboMode={turboMode}
-              onLandingComplete={() => setReelPhase("revealed")}
-              onBuyback={handleBuyback}
-              onBuybackBatch={handleBuybackBatch}
-              onOpenProof={(id) => setProofPullId(id)}
-              onResetToIdle={() => {
-                setLandedPulls([]);
-                setReelPhase("idle");
-              }}
-              onTapPackToOpen={handleTapCenterPack}
-            />
+                    {/* Main 2-Column Hero Stage (Left: 3D Pack Carousel & Video Reveal | Right: Control Sidebar) */}
+                    <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-6 items-start">
+                      <GachaReelMachine
+                        machine={selectedMachine}
+                        phase={reelPhase}
+                        landedPulls={landedPulls}
+                        quantity={packQuantity}
+                        turboMode={turboMode}
+                        onLandingComplete={() => setReelPhase("revealed")}
+                        onBuyback={handleBuyback}
+                        onBuybackBatch={handleBuybackBatch}
+                        onOpenProof={(id) => setProofPullId(id)}
+                        onResetToIdle={() => {
+                          setLandedPulls([]);
+                          setReelPhase("idle");
+                        }}
+                        onTapPackToOpen={handleTapCenterPack}
+                      />
 
-            <PackControlSidebar
-              machine={selectedMachine}
-              treasury={treasury}
-              vault={vault}
-              walletAddress={walletAddress}
-              quantity={packQuantity}
-              onChangeQuantity={(q) => {
-                soundEngine.playClick();
-                setPackQuantity(q);
-              }}
-              turboMode={turboMode}
-              onToggleTurbo={(v) => {
-                soundEngine.playClick();
-                setTurboMode(v);
-              }}
-              busy={ripBusy}
-              error={ripError}
-              onRipWithWallet={handleRipWithWallet}
-              onRipSponsored={handleRipSponsored}
-              onOpenVaultTab={() => {
-                soundEngine.playClick();
-                navigateTo("gacha", "vault");
-              }}
-              onAskScout={(prompt) => openScoutWithPrompt(prompt)}
+                      <PackControlSidebar
+                        machine={selectedMachine}
+                        treasury={treasury}
+                        vault={vault}
+                        walletAddress={walletAddress}
+                        quantity={packQuantity}
+                        onChangeQuantity={(q) => {
+                          soundEngine.playClick();
+                          setPackQuantity(q);
+                        }}
+                        turboMode={turboMode}
+                        onToggleTurbo={(v) => {
+                          soundEngine.playClick();
+                          setTurboMode(v);
+                        }}
+                        busy={ripBusy}
+                        error={ripError}
+                        onRipWithWallet={handleRipWithWallet}
+                        onRipSponsored={handleRipSponsored}
+                        onOpenVaultTab={() => {
+                          soundEngine.playClick();
+                          navigateTo("gacha", "vault");
+                        }}
+                        onAskScout={(prompt) => openScoutWithPrompt(prompt)}
+                        isPromoSession={isPromoSession}
+                        onOpenPromoPass={() => setPromoModalOpen(true)}
+                      />
+                    </div>
+
+                    {/* Below-the-Fold What's Inside / Latest Pulls Showcase + Conic Trail Grail Card */}
+                    <WhatsInsideSection
+                      machine={selectedMachine}
+                      machines={machines}
+                      feed={feed}
+                      vault={vault}
+                      onSelectMachine={(id) => {
+                        soundEngine.playClick();
+                        setSelectedMachineId(id);
+                        setLandedPulls([]);
+                        setReelPhase("idle");
+                        setRipError("");
+                      }}
+                      onOpenProof={(id) => setProofPullId(id)}
+                      onOpenVaultTab={() => {
+                        soundEngine.playClick();
+                        navigateTo("gacha", "vault");
+                      }}
+                    />
+                  </div>
+                )}
+
+                {activeModule === "gacha" && activeSubTab === "vault" && (
+                  <GrailVaultView
+                    vault={vault}
+                    archivedVaults={archivedVaults}
+                    treasury={treasury}
+                    walletAddress={walletAddress}
+                    onContributeWallet={handleContributeWallet}
+                    onContributeSponsored={handleContributeSponsored}
+                    onResetVault={handleResetVault}
+                    isPromoSession={isPromoSession}
+                  />
+                )}
+
+                {activeModule === "vault" && (
+                  <CollectionView
+                    walletAddress={activeWallet}
+                    items={collection.items}
+                    totalOwned={collection.totalOwned}
+                    totalFmv={collection.totalPortfolioFmvUsdc}
+                    totalBuyback={collection.totalBuybackValueUsdc}
+                    onBuyback={handleBuyback}
+                    onOpenProof={(id) => setProofPullId(id)}
+                    onPortfolioChanged={() => void refreshAll()}
+                    onEnsureSession={ensureWalletSession}
+                    onOpenConnect={() => void handleOpenConnect()}
+                    activeSubTab={
+                      activeSubTab === "slabs"
+                        ? "inventory"
+                        : activeSubTab === "binder"
+                          ? "binder"
+                          : "missions"
+                    }
+                    onSubTabChange={(sub) =>
+                      selectSubTab(
+                        sub === "inventory" ? "slabs" : sub === "binder" ? "binder" : "missions",
+                      )
+                    }
+                    hideInternalTabs
+                  />
+                )}
+
+                {activeModule === "gacha" && activeSubTab === "battles" && (
+                  <BattlesView
+                    machines={machines}
+                    battles={battles}
+                    walletAddress={activeWallet}
+                    treasury={treasury}
+                    isConnected={isConnected}
+                    onCreateBattle={handleCreateBattle}
+                    onJoinBattle={handleJoinBattle}
+                    onFillBots={handleFillBattleBots}
+                    onSelectCard={(id) => setBattleCardId(id)}
+                    onOpenConnect={() => void handleOpenConnect()}
+                    isPromoSession={isPromoSession}
+                  />
+                )}
+
+                {activeModule === "exchange" && (
+                  <SocialHubView
+                    machines={machines}
+                    gifts={gifts}
+                    trades={trades}
+                    ownedItems={collection.items}
+                    walletAddress={activeWallet}
+                    treasury={treasury}
+                    isConnected={isConnected}
+                    onCreateGift={handleCreateGift}
+                    onClaimGift={handleClaimGift}
+                    onCancelGift={handleCancelGift}
+                    onCreateTrade={handleCreateTrade}
+                    onAcceptTrade={handleAcceptTrade}
+                    onCancelTrade={handleCancelTrade}
+                    onSelectCard={(id) => setBattleCardId(id)}
+                    onRefresh={() => void refreshAll()}
+                    onOpenConnect={() => void handleOpenConnect()}
+                    activeSubTab={activeSubTab === "gifts" ? "gifts" : "trades"}
+                    onSubTabChange={(sub) => selectSubTab(sub === "gifts" ? "gifts" : "trades")}
+                    hideInternalTabs
+                    isPromoSession={isPromoSession}
+                  />
+                )}
+
+                {activeModule === "explorer" && activeSubTab === "leaderboard" && (
+                  <LeaderboardView viewerWallet={activeWallet} refreshKey={leaderboardTick} />
+                )}
+
+                {activeModule === "explorer" && activeSubTab === "feed" && (
+                  <LiveFeedView
+                    items={feed}
+                    activityEvents={activityEvents}
+                    activeCategory={activityCategory}
+                    onCategoryChange={(cat) => setActivityCategory(cat)}
+                    onRefreshActivity={() => void refreshActivity(activityCategory)}
+                    onOpenProof={(id) => setProofPullId(id)}
+                    onSelectCard={(id) => setBattleCardId(id)}
+                  />
+                )}
+              </>
+            )}
+
+            {battleCardId && (
+              <CardDetailModal
+                cardInstanceId={battleCardId}
+                viewerWallet={activeWallet}
+                onClose={() => {
+                  setBattleCardId(null);
+                  void refreshAll();
+                }}
+                onBuyback={handleBuyback}
+                onUpdated={() => void refreshAll()}
+                onOpenFullPage={openFullItemPage}
+              />
+            )}
+
+            {packModalOpen && selectedMachine && (
+              <PackConnectModal
+                machine={selectedMachine}
+                quantity={packQuantity}
+                onChangeQuantity={(q) => {
+                  soundEngine.playClick();
+                  setPackQuantity(q);
+                }}
+                isConnected={isConnected}
+                walletAddress={walletAddress}
+                busy={ripBusy}
+                onOpenConnect={() => void handleOpenConnect()}
+                onConfirmBuy={() => {
+                  setPackModalOpen(false);
+                  void handleRipWithWallet();
+                }}
+                onClose={() => setPackModalOpen(false)}
+              />
+            )}
+
+            {proofPullId && (
+              <ProofModal
+                pullId={proofPullId}
+                onClose={() => {
+                  setProofPullId(null);
+                  void refreshAll();
+                }}
+                onAskScout={(id, prompt) => {
+                  setProofPullId(null);
+                  openScoutWithPrompt(prompt, id);
+                }}
+              />
+            )}
+
+            <PromoPassModal
+              open={promoModalOpen}
+              promoSession={promoSession}
               isPromoSession={isPromoSession}
-              onOpenPromoPass={() => setPromoModalOpen(true)}
+              isRealWalletConnected={isRealWalletConnected}
+              realWalletAddress={walletAddress}
+              isAdminWallet={isAdminWallet}
+              onActivate={activatePromoPass}
+              onExit={exitPromoPass}
+              onOpenConnectWallet={() => void handleOpenConnect()}
+              onEnsureWalletSession={ensureWalletSession}
+              onSignAdminMessage={signAdminMessage}
+              onConfigChanged={() => void refreshRuntimeConfig()}
+              onClose={() => setPromoModalOpen(false)}
             />
-          </div>
 
-          {/* Below-the-Fold What's Inside / Latest Pulls Showcase + Conic Trail Grail Card */}
-          <WhatsInsideSection
-            machine={selectedMachine}
-            machines={machines}
-            feed={feed}
-            vault={vault}
-            onSelectMachine={(id) => {
-              soundEngine.playClick();
-              setSelectedMachineId(id);
-              setLandedPulls([]);
-              setReelPhase("idle");
-              setRipError("");
-            }}
-            onOpenProof={(id) => setProofPullId(id)}
-            onOpenVaultTab={() => {
-              soundEngine.playClick();
-              navigateTo("gacha", "vault");
-            }}
-          />
-        </div>
-      )}
-
-      {activeModule === "gacha" && activeSubTab === "vault" && (
-        <GrailVaultView
-          vault={vault}
-          archivedVaults={archivedVaults}
-          treasury={treasury}
-          walletAddress={walletAddress}
-          onContributeWallet={handleContributeWallet}
-          onContributeSponsored={handleContributeSponsored}
-          onResetVault={handleResetVault}
-          isPromoSession={isPromoSession}
-        />
-      )}
-
-      {activeModule === "vault" && (
-        <CollectionView
-          walletAddress={activeWallet}
-          items={collection.items}
-          totalOwned={collection.totalOwned}
-          totalFmv={collection.totalPortfolioFmvUsdc}
-          totalBuyback={collection.totalBuybackValueUsdc}
-          onBuyback={handleBuyback}
-          onOpenProof={(id) => setProofPullId(id)}
-          onPortfolioChanged={() => void refreshAll()}
-          onEnsureSession={ensureWalletSession}
-          onOpenConnect={() => void handleOpenConnect()}
-          activeSubTab={
-            activeSubTab === "slabs"
-              ? "inventory"
-              : activeSubTab === "binder"
-                ? "binder"
-                : "missions"
-          }
-          onSubTabChange={(sub) =>
-            selectSubTab(
-              sub === "inventory" ? "slabs" : sub === "binder" ? "binder" : "missions",
-            )
-          }
-          hideInternalTabs
-        />
-      )}
-
-      {activeModule === "gacha" && activeSubTab === "battles" && (
-        <BattlesView
-          machines={machines}
-          battles={battles}
-          walletAddress={activeWallet}
-          treasury={treasury}
-          isConnected={isConnected}
-          onCreateBattle={handleCreateBattle}
-          onJoinBattle={handleJoinBattle}
-          onFillBots={handleFillBattleBots}
-          onSelectCard={(id) => setBattleCardId(id)}
-          onOpenConnect={() => void handleOpenConnect()}
-          isPromoSession={isPromoSession}
-        />
-      )}
-
-      {activeModule === "exchange" && (
-        <SocialHubView
-          machines={machines}
-          gifts={gifts}
-          trades={trades}
-          ownedItems={collection.items}
-          walletAddress={activeWallet}
-          treasury={treasury}
-          isConnected={isConnected}
-          onCreateGift={handleCreateGift}
-          onClaimGift={handleClaimGift}
-          onCancelGift={handleCancelGift}
-          onCreateTrade={handleCreateTrade}
-          onAcceptTrade={handleAcceptTrade}
-          onCancelTrade={handleCancelTrade}
-          onSelectCard={(id) => setBattleCardId(id)}
-          onRefresh={() => void refreshAll()}
-          onOpenConnect={() => void handleOpenConnect()}
-          activeSubTab={activeSubTab === "gifts" ? "gifts" : "trades"}
-          onSubTabChange={(sub) => selectSubTab(sub === "gifts" ? "gifts" : "trades")}
-          hideInternalTabs
-          isPromoSession={isPromoSession}
-        />
-      )}
-
-      {activeModule === "explorer" && activeSubTab === "leaderboard" && (
-        <LeaderboardView viewerWallet={activeWallet} refreshKey={leaderboardTick} />
-      )}
-
-      {activeModule === "explorer" && activeSubTab === "feed" && (
-        <LiveFeedView
-          items={feed}
-          activityEvents={activityEvents}
-          activeCategory={activityCategory}
-          onCategoryChange={(cat) => setActivityCategory(cat)}
-          onRefreshActivity={() => void refreshActivity(activityCategory)}
-          onOpenProof={(id) => setProofPullId(id)}
-          onSelectCard={(id) => setBattleCardId(id)}
-        />
-      )}
-      </>
-      )}
-
-      {battleCardId && (
-        <CardDetailModal
-          cardInstanceId={battleCardId}
-          viewerWallet={activeWallet}
-          onClose={() => {
-            setBattleCardId(null);
-            void refreshAll();
-          }}
-          onBuyback={handleBuyback}
-          onUpdated={() => void refreshAll()}
-          onOpenFullPage={openFullItemPage}
-        />
-      )}
-
-      {packModalOpen && selectedMachine && (
-        <PackConnectModal
-          machine={selectedMachine}
-          quantity={packQuantity}
-          onChangeQuantity={(q) => {
-            soundEngine.playClick();
-            setPackQuantity(q);
-          }}
-          isConnected={isConnected}
-          walletAddress={walletAddress}
-          busy={ripBusy}
-          onOpenConnect={() => void handleOpenConnect()}
-          onConfirmBuy={() => {
-            setPackModalOpen(false);
-            void handleRipWithWallet();
-          }}
-          onClose={() => setPackModalOpen(false)}
-        />
-      )}
-
-      {proofPullId && (
-        <ProofModal
-          pullId={proofPullId}
-          onClose={() => {
-            setProofPullId(null);
-            void refreshAll();
-          }}
-          onAskScout={(id, prompt) => {
-            setProofPullId(null);
-            openScoutWithPrompt(prompt, id);
-          }}
-        />
-      )}
-
-      <PromoPassModal
-        open={promoModalOpen}
-        promoSession={promoSession}
-        isPromoSession={isPromoSession}
-        isRealWalletConnected={isRealWalletConnected}
-        realWalletAddress={walletAddress}
-        isAdminWallet={isAdminWallet}
-        onActivate={activatePromoPass}
-        onExit={exitPromoPass}
-        onOpenConnectWallet={() => void handleOpenConnect()}
-        onEnsureWalletSession={ensureWalletSession}
-        onSignAdminMessage={signAdminMessage}
-        onConfigChanged={() => void refreshRuntimeConfig()}
-        onClose={() => setPromoModalOpen(false)}
-      />
-
-      <PackScoutDrawer
-        open={scoutOpen}
-        onClose={() => setScoutOpen(false)}
-        context={{
-          tab: activeSubTab,
-          machineId: selectedMachineId,
-          wallet: activeWallet || undefined,
-          pullId: scoutFocusPullId || proofPullId || itemPageId || undefined,
-        }}
-        autoSubmitRequest={scoutTrigger}
-      />
-
-        <footer className="app-footer" data-testid="app-footer">
-          <span className="net-pill">
-            <span className={`net-dot${isMainnet ? " is-mainnet" : ""}`} />
-            {networkConfig.displayName}
-          </span>
-          <span className="mono text-[11px] text-slate-500">
-            Chain ID {networkConfig.arc.chainId} · USDC settlement · Walrus-sealed pools
-          </span>
-        </footer>
+            <PackScoutDrawer
+              open={scoutOpen}
+              onClose={() => setScoutOpen(false)}
+              context={{
+                tab: activeSubTab,
+                machineId: selectedMachineId,
+                wallet: activeWallet || undefined,
+                pullId: scoutFocusPullId || proofPullId || itemPageId || undefined,
+              }}
+              autoSubmitRequest={scoutTrigger}
+            />
           </div>
         </main>
       </div>

@@ -47,6 +47,28 @@ export function buildArcChain(netCfg: NetworkRuntimeConfig) {
 
 export const arcTestnetChain = buildArcChain(getNetworkConfig("testnet"));
 
+export const VAULT_ORDER_KIND = {
+  PACK_OPEN: 0,
+  GRAIL_VAULT: 1,
+  BATTLE_CREATE: 2,
+  BATTLE_JOIN: 3,
+  GIFT_PACK: 4,
+} as const;
+
+export const MACHINE_ID_TO_UINT8: Record<string, number> = {
+  spark: 0,
+  nova: 1,
+  sovereign: 2,
+};
+
+export interface VerifyInboundPaymentOptions {
+  expectedKind?: number;
+  expectedMachineId?: number;
+  expectedPackCount?: number;
+  expectedRecipient?: string;
+  minRefundBufferSec?: number;
+}
+
 export interface ArcPaymentProof {
   payer: string;
   recipient: string;
@@ -58,6 +80,10 @@ export interface ArcPaymentProof {
   sponsored: boolean;
   orderId?: `0x${string}`;
   orderKind?: number;
+  orderMachineId?: number;
+  orderPackCount?: number;
+  orderRecipient?: string;
+  refundAfter?: number;
   paymentRail?: "VAULT_ROUTER" | "DIRECT_TREASURY";
 }
 
@@ -108,14 +134,29 @@ export interface IArcUsdcService {
   getTreasuryAddress?(): string;
   getVaultRouterAddress?(): string | null;
   getTreasuryInfo(): Promise<ArcTreasuryInfo>;
-  verifyInboundPayment(txHash: string, minAmountUsdc: number, expectedPayer?: string): Promise<ArcPaymentProof>;
-  settleEscrowedOrder?(orderId: `0x${string}`, walrusRevealSha256: string): Promise<{ txHash: string }>;
+  verifyInboundPayment(
+    txHash: string,
+    minAmountUsdc: number,
+    expectedPayer?: string,
+    options?: VerifyInboundPaymentOptions,
+  ): Promise<ArcPaymentProof>;
+  getEscrowedOrderStatus?(orderId: `0x${string}`): Promise<{ status: number; refundAfter: number; payer: string }>;
+  settleEscrowedOrder?(
+    orderId: `0x${string}`,
+    walrusRevealSha256: string,
+    nonce?: number,
+  ): Promise<{ txHash: string }>;
+  relayerRefundOrder?(
+    orderId: `0x${string}`,
+    reason: string,
+    nonce?: number,
+  ): Promise<{ txHash: string }>;
   executeBuybackPayout(
     toAddress: string,
     amountUsdc: number,
     opts?: { payoutId?: string; walrusRevealSha256?: string },
   ): Promise<ArcPayoutReceipt>;
-  executeSponsoredDemoPayment(amountUsdc: number): Promise<ArcPaymentProof>;
+  executeSponsoredDemoPayment(amountUsdc: number, nonce?: number): Promise<ArcPaymentProof>;
   getPendingNonce?(address?: string): Promise<number>;
   prepareSignedBuybackTransfer?(params: {
     toAddress: string;
@@ -158,6 +199,7 @@ export class ArcUsdcService implements IArcUsdcService {
     account: ReturnType<typeof privateKeyToAccount>,
     toAddress: `0x${string}`,
     rawValue: bigint,
+    nonce?: number,
   ): Promise<{ txHash: `0x${string}`; blockNumber: number; blockHash: string }> {
     let lastError: unknown;
     for (const rpcUrl of this.netCfg.arc.rpcUrls) {
@@ -173,6 +215,7 @@ export class ArcUsdcService implements IArcUsdcService {
           abi: ERC20_ABI,
           functionName: "transfer",
           args: [toAddress, rawValue],
+          ...(nonce !== undefined ? { nonce } : {}),
         });
       } catch (err) {
         lastError = err;
@@ -294,13 +337,43 @@ export class ArcUsdcService implements IArcUsdcService {
     };
   }
 
-  async verifyInboundPayment(txHash: string, minAmountUsdc: number, expectedPayer?: string): Promise<ArcPaymentProof> {
+  async getEscrowedOrderStatus(
+    orderId: `0x${string}`,
+  ): Promise<{ status: number; refundAfter: number; payer: string }> {
+    const routerAddr = this.getVaultRouterAddress();
+    if (!routerAddr) {
+      throw new Error("VaultRouter contract is not configured.");
+    }
+    const order = (await this.publicClient.readContract({
+      address: routerAddr,
+      abi: SEALPACK_VAULT_ROUTER_ABI,
+      functionName: "getOrder",
+      args: [orderId],
+    })) as {
+      payer: string;
+      status: number | bigint;
+      refundAfter: number | bigint;
+    };
+    return {
+      payer: String(order.payer || ""),
+      status: Number(order.status),
+      refundAfter: Number(order.refundAfter),
+    };
+  }
+
+  async verifyInboundPayment(
+    txHash: string,
+    minAmountUsdc: number,
+    expectedPayer?: string,
+    options?: VerifyInboundPaymentOptions,
+  ): Promise<ArcPaymentProof> {
     const hash = txHash.trim() as `0x${string}`;
     if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) {
       throw new Error("Invalid Arc transaction hash format.");
     }
     const routerAddr = this.getVaultRouterAddress();
     const treasury = this.getTreasuryAddress().toLowerCase();
+    const minAtomic6 = parseUnits(Math.max(0, minAmountUsdc).toFixed(6), 6);
     const receipt = await this.publicClient.waitForTransactionReceipt({
       hash,
       timeout: 30_000,
@@ -312,10 +385,14 @@ export class ArcUsdcService implements IArcUsdcService {
     }
 
     if (routerAddr) {
-      let matchedAmount = 0;
+      let matchedAtomic6 = 0n;
       let matchedPayer: `0x${string}` = receipt.from;
       let matchedOrderId: `0x${string}` | undefined;
       let matchedKind: number | undefined;
+      let matchedMachineId: number | undefined;
+      let matchedPackCount: number | undefined;
+      let matchedRefundAfter: number | undefined;
+      let matchedGiftRecipient: string | undefined;
 
       for (const log of receipt.logs) {
         if (log.address.toLowerCase() !== routerAddr) continue;
@@ -331,31 +408,111 @@ export class ArcUsdcService implements IArcUsdcService {
               kind: number;
               payer: `0x${string}`;
               amountUsdc6: bigint;
+              machineId: number;
+              packCount: number;
+              refundAfter: bigint;
             };
-            matchedAmount += Number(formatUnits(args.amountUsdc6, 6));
+            matchedAtomic6 += BigInt(args.amountUsdc6);
             matchedPayer = args.payer;
             matchedOrderId = args.orderId;
             matchedKind = Number(args.kind);
+            matchedMachineId = Number(args.machineId);
+            matchedPackCount = Number(args.packCount);
+            matchedRefundAfter = Number(args.refundAfter);
+          } else if (decoded.eventName === "GiftPackEscrowed") {
+            const args = decoded.args as {
+              orderId: `0x${string}`;
+              recipient: `0x${string}`;
+            };
+            matchedGiftRecipient = String(args.recipient || "");
           }
         } catch {
           // Ignore unrelated router events
         }
       }
 
-      if (matchedAmount === 0 || !matchedOrderId) {
+      if (matchedAtomic6 === 0n || !matchedOrderId) {
         throw new Error(
           `Arc transaction ${hash} did not emit a valid SealPackVaultRouter OrderEscrowed event at ${routerAddr}.`,
         );
       }
-      if (matchedAmount + 0.0001 < minAmountUsdc) {
+      const matchedAmount = Number(formatUnits(matchedAtomic6, 6));
+      if (matchedAtomic6 < minAtomic6) {
         throw new Error(
-          `Arc VaultRouter order ${matchedOrderId} escrowed ${matchedAmount.toFixed(4)} USDC, required ${minAmountUsdc.toFixed(4)} USDC.`,
+          `Arc VaultRouter order ${matchedOrderId} escrowed ${matchedAmount.toFixed(6)} USDC, required ${minAmountUsdc.toFixed(6)} USDC.`,
         );
       }
       if (expectedPayer && matchedPayer.toLowerCase() !== expectedPayer.trim().toLowerCase()) {
         throw new Error(
           `Arc payment sender (${matchedPayer}) does not match claiming wallet (${expectedPayer}).`,
         );
+      }
+      if (options?.expectedKind !== undefined && matchedKind !== options.expectedKind) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} has kind=${matchedKind}, expected kind=${options.expectedKind}.`,
+        );
+      }
+      if (options?.expectedMachineId !== undefined && matchedMachineId !== options.expectedMachineId) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} targets machineId=${matchedMachineId}, expected ${options.expectedMachineId}.`,
+        );
+      }
+      if (options?.expectedPackCount !== undefined && matchedPackCount !== options.expectedPackCount) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} has packCount=${matchedPackCount}, expected ${options.expectedPackCount}.`,
+        );
+      }
+
+      // Live on-chain order state check: prevents refund-then-redeem attacks (#1)
+      const onChainOrder = (await this.publicClient.readContract({
+        address: routerAddr,
+        abi: SEALPACK_VAULT_ROUTER_ABI,
+        functionName: "getOrder",
+        args: [matchedOrderId],
+      })) as {
+        payer: string;
+        kind: number | bigint;
+        status: number | bigint;
+        machineId: number | bigint;
+        packCount: number | bigint;
+        amountUsdc6: bigint;
+        refundAfter: bigint | number;
+        recipient: string;
+      };
+
+      const orderStatus = Number(onChainOrder.status);
+      if (orderStatus !== 1) {
+        const statusName =
+          orderStatus === 2 ? "SETTLED" : orderStatus === 3 ? "REFUNDED" : orderStatus === 0 ? "NONE" : String(orderStatus);
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} is not PENDING on-chain (status=${statusName}); already settled or refunded orders cannot be redeemed.`,
+        );
+      }
+      const orderRefundAfter = Number(onChainOrder.refundAfter ?? matchedRefundAfter ?? 0);
+      const minBufferSec = options?.minRefundBufferSec ?? 120;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (orderRefundAfter > 0 && orderRefundAfter <= nowSec + minBufferSec) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} is too close to or past its refund deadline (refundAfter=${orderRefundAfter}).`,
+        );
+      }
+      if (onChainOrder.payer && onChainOrder.payer.toLowerCase() !== matchedPayer.toLowerCase()) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} on-chain payer mismatch (${onChainOrder.payer} vs ${matchedPayer}).`,
+        );
+      }
+
+      const effectiveRecipient =
+        matchedGiftRecipient ||
+        (onChainOrder.recipient && onChainOrder.recipient !== "0x0000000000000000000000000000000000000000"
+          ? onChainOrder.recipient
+          : undefined);
+      if (options?.expectedRecipient) {
+        if (!effectiveRecipient || effectiveRecipient.toLowerCase() !== options.expectedRecipient.trim().toLowerCase()) {
+          throw new Error(
+            `Arc VaultRouter gift order ${matchedOrderId} recipient (${effectiveRecipient || "none"}) does not match requested recipient (${options.expectedRecipient}).`,
+          );
+        }
       }
 
       return {
@@ -369,11 +526,16 @@ export class ArcUsdcService implements IArcUsdcService {
         sponsored: false,
         orderId: matchedOrderId,
         orderKind: matchedKind,
+        orderMachineId: matchedMachineId,
+        orderPackCount: matchedPackCount,
+        orderRecipient: effectiveRecipient,
+        refundAfter: orderRefundAfter,
         paymentRail: "VAULT_ROUTER",
       };
     }
 
-    let matchedAmount = 0;
+    let matchedAtomic6 = 0n;
+    let matchedNativeAtomic18 = 0n;
     let matchedPayer: `0x${string}` = receipt.from;
 
     // 1. Check ERC-20 USDC Transfer logs to treasury
@@ -386,7 +548,7 @@ export class ArcUsdcService implements IArcUsdcService {
           topics: log.topics,
         });
         if (decoded.eventName === "Transfer" && decoded.args.to.toLowerCase() === treasury) {
-          matchedAmount += Number(formatUnits(decoded.args.value, 6));
+          matchedAtomic6 += BigInt(decoded.args.value);
           matchedPayer = decoded.args.from;
         }
       } catch {
@@ -395,17 +557,23 @@ export class ArcUsdcService implements IArcUsdcService {
     }
 
     // 2. Fallback: native Arc USDC transfer (18 decimals) directly to treasury
-    if (matchedAmount === 0) {
+    if (matchedAtomic6 === 0n) {
       const tx = await this.publicClient.getTransaction({ hash });
       if (tx.to && tx.to.toLowerCase() === treasury && tx.value > 0n) {
-        matchedAmount = Number(formatUnits(tx.value, 18));
+        matchedNativeAtomic18 = tx.value;
         matchedPayer = tx.from;
       }
     }
 
-    if (matchedAmount + 0.0001 < minAmountUsdc) {
+    const minAtomic18 = parseUnits(Math.max(0, minAmountUsdc).toFixed(6), 18);
+    const matchedAmount =
+      matchedAtomic6 > 0n
+        ? Number(formatUnits(matchedAtomic6, 6))
+        : Number(formatUnits(matchedNativeAtomic18, 18));
+
+    if (matchedAtomic6 > 0n ? matchedAtomic6 < minAtomic6 : matchedNativeAtomic18 < minAtomic18) {
       throw new Error(
-        `Arc payment ${hash} delivered ${matchedAmount.toFixed(4)} USDC to treasury ${treasury}, required ${minAmountUsdc.toFixed(4)} USDC.`,
+        `Arc payment ${hash} delivered ${matchedAmount.toFixed(6)} USDC to treasury ${treasury}, required ${minAmountUsdc.toFixed(6)} USDC.`,
       );
     }
 
@@ -428,7 +596,11 @@ export class ArcUsdcService implements IArcUsdcService {
     };
   }
 
-  async settleEscrowedOrder(orderId: `0x${string}`, walrusRevealSha256: string): Promise<{ txHash: string }> {
+  async settleEscrowedOrder(
+    orderId: `0x${string}`,
+    walrusRevealSha256: string,
+    nonce?: number,
+  ): Promise<{ txHash: string }> {
     const routerAddr = this.getVaultRouterAddress();
     if (!routerAddr) {
       throw new Error("VaultRouter contract is not configured.");
@@ -454,6 +626,7 @@ export class ArcUsdcService implements IArcUsdcService {
             abi: SEALPACK_VAULT_ROUTER_ABI,
             functionName: "settleOrder",
             args: [orderId, revealAnchor],
+            ...(nonce !== undefined ? { nonce } : {}),
           });
         } catch (err) {
           lastError = err;
@@ -474,6 +647,59 @@ export class ArcUsdcService implements IArcUsdcService {
         return { txHash };
       }
       throw lastError instanceof Error ? lastError : new Error("Failed to settle escrowed order on-chain.");
+    });
+  }
+
+  async relayerRefundOrder(
+    orderId: `0x${string}`,
+    reason: string,
+    nonce?: number,
+  ): Promise<{ txHash: string }> {
+    const routerAddr = this.getVaultRouterAddress();
+    if (!routerAddr) {
+      throw new Error("VaultRouter contract is not configured.");
+    }
+    const account = this.getTreasuryAccount();
+    if (!account) {
+      throw new Error(`Relayer private key is not configured for ${this.netCfg.arc.chainName}.`);
+    }
+
+    return this.withWriteLock(async () => {
+      let lastError: unknown;
+      for (const rpcUrl of this.netCfg.arc.rpcUrls) {
+        const walletClient = createWalletClient({
+          account,
+          chain: this.chain,
+          transport: http(rpcUrl, { timeout: 25_000, retryCount: 1 }),
+        });
+        let txHash: `0x${string}`;
+        try {
+          txHash = await walletClient.writeContract({
+            address: routerAddr,
+            abi: SEALPACK_VAULT_ROUTER_ABI,
+            functionName: "relayerRefund",
+            args: [orderId, reason.slice(0, 120)],
+            ...(nonce !== undefined ? { nonce } : {}),
+          });
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/method not supported|does not exist|fetch failed|timeout|502|503|429|network/i.test(msg)) {
+            continue;
+          }
+          throw err;
+        }
+        const receipt = await this.publicClient.waitForTransactionReceipt({
+          hash: txHash,
+          timeout: 45_000,
+          pollingInterval: 300,
+        });
+        if (receipt.status !== "success") {
+          throw new Error(`VaultRouter relayerRefund tx ${txHash} reverted.`);
+        }
+        return { txHash };
+      }
+      throw lastError instanceof Error ? lastError : new Error("Failed to refund escrowed order on-chain.");
     });
   }
 
@@ -560,7 +786,7 @@ export class ArcUsdcService implements IArcUsdcService {
     });
   }
 
-  async executeSponsoredDemoPayment(amountUsdc: number): Promise<ArcPaymentProof> {
+  async executeSponsoredDemoPayment(amountUsdc: number, nonce?: number): Promise<ArcPaymentProof> {
     if (this.netCfg.isMainnet) {
       throw new Error("Sponsored demo execution is strictly disabled on Arc Mainnet.");
     }
@@ -579,6 +805,7 @@ export class ArcUsdcService implements IArcUsdcService {
         account,
         account.address,
         rawValue,
+        nonce,
       );
       return {
         payer: account.address,
@@ -797,7 +1024,34 @@ export class ArcUsdcService implements IArcUsdcService {
         reason: `Unexpected receipt status ${receipt.status}`,
       };
     } catch (err) {
-      // CRITICAL INVARIANT: Missing receipt or nonce advancement NEVER proves failure! Return UNKNOWN.
+      // If our tx has no receipt AND the sender's confirmed (latest) nonce has already strictly passed
+      // this transaction's nonce, a DIFFERENT transaction occupied this nonce on-chain, so our tx can NEVER mine.
+      const sender = (params.fromAddress || this.getTreasuryAddress()) as `0x${string}`;
+      if (
+        typeof params.nonce === "number" &&
+        Number.isInteger(params.nonce) &&
+        params.nonce >= 0 &&
+        sender &&
+        sender !== "0x0000000000000000000000000000000000000000"
+      ) {
+        try {
+          const confirmedNonce = Number(
+            await this.publicClient.getTransactionCount({
+              address: sender,
+              blockTag: "latest",
+            }),
+          );
+          if (confirmedNonce > params.nonce) {
+            return {
+              outcome: "FAILED",
+              txHash: hash,
+              reason: `Confirmed on-chain nonce (${confirmedNonce}) passed tx nonce (${params.nonce}) with no receipt for ${hash}; transaction was superseded and can never mine.`,
+            };
+          }
+        } catch {
+          // If nonce lookup itself fails, fall through safely to UNKNOWN
+        }
+      }
       return {
         outcome: "UNKNOWN",
         txHash: hash,

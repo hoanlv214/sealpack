@@ -693,9 +693,38 @@ export function PromoPassModal({
             {!promoEnabled && (
               <div
                 role="status"
-                className="rounded-xl border border-amber-400/35 bg-amber-400/10 px-3 py-2.5 text-[12px] text-amber-200"
+                className="rounded-xl border border-amber-400/35 bg-amber-400/10 px-3.5 py-3 text-[12px] text-amber-100 space-y-2"
               >
-                No active Promo Pass codes right now. Admins can sign with an authorized wallet to issue one anytime without redeploying.
+                <div className="font-semibold text-amber-200">
+                  No public Promo Codes are active right now.
+                </div>
+                <p className="m-0 text-slate-300 leading-relaxed">
+                  Want to try SealPack right away? Connect any EVM wallet (MetaMask, Rabby, or Coinbase Wallet) and claim free test USDC from the Circle Faucet.
+                </p>
+                <div className="flex flex-wrap gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      onClose();
+                      onOpenConnectWallet();
+                    }}
+                  >
+                    <Wallet size={12} />
+                    <span>Connect Wallet</span>
+                  </button>
+                  {networkConfig.arc.faucetUrl && (
+                    <a
+                      href={networkConfig.arc.faucetUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-sm"
+                      style={{ textDecoration: "none" }}
+                    >
+                      <span>Get Free Test USDC</span>
+                    </a>
+                  )}
+                </div>
               </div>
             )}
 

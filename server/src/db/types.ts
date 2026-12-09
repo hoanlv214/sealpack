@@ -28,7 +28,8 @@ export type OutboxJobType =
   | "ANCHOR_WALRUS_VAULT_REVEAL"
   | "MINT_ARC_ERC721"
   | "WITHDRAW_ARC_ERC721"
-  | "BURN_ARC_ERC721";
+  | "BURN_ARC_ERC721"
+  | "SETTLE_VAULT_ORDER";
 
 export interface ReservedBuybackBatch {
   payoutId: string;
@@ -348,6 +349,7 @@ export interface GiftPackDTO {
   arcTxHash: string;
   arcBlockNumber: number;
   arcExplorerUrl: string;
+  orderId?: string | null;
   sponsored: boolean;
   status: GiftStatus;
   claimedByWallet: string | null;

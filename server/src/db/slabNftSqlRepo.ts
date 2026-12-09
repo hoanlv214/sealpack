@@ -5,7 +5,14 @@ import { CONFIG, getNetworkConfig, type NetworkRuntimeConfig } from "../config.j
 import type { PullRecord } from "../services/store.js";
 import type { MintStatus, OwnershipState } from "./types.js";
 
-export type NoncePurpose = "PAYOUT" | "ERC721_MINT" | "ERC721_WITHDRAW" | "ERC721_BURN";
+export type NoncePurpose =
+  | "PAYOUT"
+  | "ERC721_MINT"
+  | "ERC721_WITHDRAW"
+  | "ERC721_BURN"
+  | "VAULT_SETTLE"
+  | "VAULT_REFUND"
+  | "SPONSORED_DEMO";
 
 export function deriveVaultId(cardInstanceId: string): string {
   const digest = createHash("md5").update(cardInstanceId).digest("hex").slice(0, 8).toUpperCase();
@@ -72,7 +79,7 @@ export async function allocateTreasuryNonceTx(
   const fromLower = params.fromAddress.trim().toLowerCase();
   const toLower = params.toAddress.trim().toLowerCase();
 
-  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`${params.chainId}:${fromLower}`]);
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`arc_nonce:${params.chainId}:${fromLower}`]);
 
   const nonceRes = await client.query<{ next_nonce: string }>(
     `

@@ -49,6 +49,14 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
     void runVerify();
   }, [pullId]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   const cliCmd = data?.walrusVerification.cliVerifyCommand || data?.pull.walrusPullProof?.cliVerifyCommand;
 
   const copyCli = async () => {
@@ -64,7 +72,14 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Unrigged Pull Proof"
+      data-testid="proof-modal"
+      onClick={onClose}
+    >
       <div className="modal-card" style={{ width: "min(620px, 100%)" }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -78,10 +93,15 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
 
         {loading ? (
           <div style={{ padding: 24, textAlign: "center", color: "var(--t2)" }}>
-            Reading live proof from Arc RPC &amp; Walrus storage nodes...
+            Verifying cryptographic commitment on Arc &amp; Walrus...
           </div>
         ) : error ? (
-          <div style={{ padding: 14, color: "#fda4af", fontSize: 13 }}>{error}</div>
+          <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10, alignItems: "flex-start" }}>
+            <div style={{ color: "#fda4af", fontSize: 13 }}>{error}</div>
+            <button type="button" className="btn btn-sm" onClick={() => void runVerify()}>
+              Retry Verification
+            </button>
+          </div>
         ) : data ? (
           <div style={{ display: "grid", gap: 12 }}>
             <div

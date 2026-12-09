@@ -381,7 +381,7 @@ export function PackScoutDrawer({
         } else {
           const msg =
             err instanceof ScoutApiError && err.code === "GEMINI_API_KEY_MISSING"
-              ? "GEMINI_API_KEY is not configured on the server. Add it to .env and restart the server to enable AI insights (live deterministic telemetry above remains active)."
+              ? "Live AI chat is temporarily offline. All deterministic pack EV, odds, and Grail Vault metrics above remain live."
               : err instanceof Error
                 ? err.message
                 : "AI Scout stream failed";
@@ -613,37 +613,36 @@ export function PackScoutDrawer({
             </div>
           )}
 
-          {/* Active UI context pills */}
-          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px] text-slate-400 mono">
-            {context.tab && (
-              <span className="rounded-md bg-white/[0.05] px-2 py-0.5">tab:{context.tab}</span>
-            )}
-            {context.machineId && (
-              <span className="rounded-md bg-white/[0.05] px-2 py-0.5">machine:{context.machineId}</span>
-            )}
-            {context.wallet && (
-              <span className="rounded-md bg-white/[0.05] px-2 py-0.5">wallet:{shortAddr(context.wallet)}</span>
-            )}
-            {context.pullId && (
-              <span className="rounded-md bg-[#C7F284]/10 text-[#C7F284] px-2 py-0.5">
-                pull:{context.pullId.slice(0, 12)}…
-              </span>
-            )}
-          </div>
+          {/* Active UI context pills (dev telemetry only) */}
+          {import.meta.env.DEV && (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px] text-slate-400 mono">
+              {context.tab && (
+                <span className="rounded-md bg-white/[0.05] px-2 py-0.5">tab:{context.tab}</span>
+              )}
+              {context.machineId && (
+                <span className="rounded-md bg-white/[0.05] px-2 py-0.5">machine:{context.machineId}</span>
+              )}
+              {context.wallet && (
+                <span className="rounded-md bg-white/[0.05] px-2 py-0.5">wallet:{shortAddr(context.wallet)}</span>
+              )}
+              {context.pullId && (
+                <span className="rounded-md bg-[#C7F284]/10 text-[#C7F284] px-2 py-0.5">
+                  pull:{context.pullId.slice(0, 12)}…
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Unconfigured Key Banner */}
+        {/* Unconfigured Key Banner (friendly end-user notice) */}
         {status && !status.enabled && (
-          <div className="mx-4 mt-3 rounded-xl border border-amber-400/35 bg-amber-950/25 p-3 text-[12px] text-amber-100">
-            <div className="flex items-center gap-1.5 font-bold text-amber-300">
-              <Terminal size={14} />
-              <span>Gemini API Key Required for Conversational Reasoning</span>
+          <div className="mx-4 mt-3 rounded-xl border border-white/10 bg-[#10161D] p-3 text-[12px] text-slate-300">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-200">
+              <Terminal size={13} className="text-[#C7F284]" />
+              <span>AI Chat Temporarily Offline</span>
             </div>
-            <p className="mt-1 text-slate-300 leading-relaxed">
-              Live deterministic EV and Grail Vault telemetry above works without a key. To enable
-              streaming Gemini collector analysis and tool calling, add{" "}
-              <code className="mono text-[#C7F284]">GEMINI_API_KEY</code> to{" "}
-              <code className="mono text-[#C7F284]">.env</code> and restart the server.
+            <p className="mt-1 m-0 text-slate-400 leading-relaxed">
+              Live expected value (EV), break-even odds, and Grail Vault metrics above are calculated directly from the sealed pools and remain live.
             </p>
           </div>
         )}

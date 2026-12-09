@@ -22,6 +22,35 @@ const CATEGORIES: Array<{ id: ActivityCategory; label: string }> = [
   { id: "trades", label: "Trades" },
 ];
 
+const EVENT_KIND_LABELS: Record<string, string> = {
+  PACK_PULL: "Pack Opened",
+  BATTLE_SETTLED: "Battle Settled",
+  BATTLE_CREATED: "Battle Created",
+  BATTLE_JOINED: "Battle Joined",
+  GIFT_CREATED: "Gift Sent",
+  GIFT_CLAIMED: "Gift Opened",
+  GIFT_CANCELLED: "Gift Cancelled",
+  TRADE_CREATED: "Swap Proposed",
+  TRADE_ACCEPTED: "Swap Completed",
+  TRADE_CANCELLED: "Swap Cancelled",
+  VAULT_CONTRIBUTION: "Vault Funded",
+  VAULT_REVEALED: "Grail Unsealed",
+  BUYBACK: "Instant Buyback",
+};
+
+function formatActivityKind(raw: string): string {
+  const key = raw.trim().toUpperCase();
+  return EVENT_KIND_LABELS[key] || raw.replace(/_/g, " ").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function humanizeActivityText(text: string): string {
+  return text
+    .replace(/\bHIGHEST_FMV\b/g, "Highest Value")
+    .replace(/\bLOWEST_FMV\b/g, "Lowest Value (Crazy)")
+    .replace(/\bREAL_USDC\b/g, "Arc USDC")
+    .replace(/\bSPONSORED_DEMO\b/g, "Promo Sandbox");
+}
+
 function CategoryIcon({ category }: { category: ActivityEventDTO["category"] }) {
   if (category === "battles") return <Swords size={15} style={{ color: "#fb7185", flexShrink: 0 }} />;
   if (category === "gifts") return <Gift size={15} style={{ color: "#38bdf8", flexShrink: 0 }} />;
@@ -99,12 +128,12 @@ export function LiveFeedView({
                 <div className="ax-activity-main">
                   <CategoryIcon category={ev.category} />
                   <div className="ax-activity-text">
-                    <div className="ax-activity-summary" title={`${ev.title} — ${ev.subtitle}`}>
-                      {ev.title} · <span style={{ fontWeight: 400, color: "var(--t2)" }}>{ev.subtitle}</span>
+                    <div className="ax-activity-summary" title={`${humanizeActivityText(ev.title)} — ${humanizeActivityText(ev.subtitle)}`}>
+                      {humanizeActivityText(ev.title)} · <span style={{ fontWeight: 400, color: "var(--t2)" }}>{humanizeActivityText(ev.subtitle)}</span>
                     </div>
                     <div className="ax-social-meta-row">
-                      <span className="mono" style={{ textTransform: "uppercase", color: "var(--t3)" }}>
-                        {ev.kind}
+                      <span className="mono" style={{ color: "var(--t3)" }}>
+                        {formatActivityKind(ev.kind)}
                       </span>
                       <span className="mono">{shortAddr(ev.actorWallet)}</span>
                       {ev.counterpartyWallet && (

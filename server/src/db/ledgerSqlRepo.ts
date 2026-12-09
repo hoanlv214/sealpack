@@ -426,6 +426,23 @@ export async function reserveBuybackBatchSql(
     );
   }
 
+  // Always schedule a safety-net reconciliation job inside the reservation TX (#9)
+  // Delayed 45s so the normal inline broadcast/confirm path completes first without contention.
+  await client.query(
+    `
+    INSERT INTO sealpack_outbox_jobs (
+      job_id, job_type, idempotency_key, status, payload, next_attempt_at
+    )
+    VALUES ($1, 'RECONCILE_ARC_PAYOUT', $2, 'PENDING', $3::jsonb, NOW() + INTERVAL '45 seconds')
+    ON CONFLICT (idempotency_key) DO NOTHING
+    `,
+    [
+      `job_rec_${payoutId}`,
+      `reconcile_payout:${payoutId}`,
+      JSON.stringify({ payoutId }),
+    ],
+  );
+
   return {
     payoutId,
     nonce: allocatedNonce,
@@ -778,6 +795,11 @@ export async function finalizePayoutConfirmedSql(
     ],
   );
 
+  await client.query(
+    `UPDATE sealpack_outbox_jobs SET status = 'COMPLETED', locked_by = NULL, locked_at = NULL, updated_at = NOW() WHERE idempotency_key = $1 AND status <> 'COMPLETED'`,
+    [`reconcile_payout:${params.payoutId}`],
+  );
+
   return { updatedPulls, stagedAnchor: staged };
 }
 
@@ -862,6 +884,11 @@ export async function finalizePayoutFailedSql(
       restored.push(row.card_instance_id);
     }
   }
+  await client.query(
+    `UPDATE sealpack_outbox_jobs SET status = 'COMPLETED', locked_by = NULL, locked_at = NULL, updated_at = NOW() WHERE idempotency_key = $1 AND status <> 'COMPLETED'`,
+    [`reconcile_payout:${params.payoutId}`],
+  );
+
   return { restoredCardInstanceIds: restored };
 }
 
@@ -1238,4 +1265,55 @@ export async function getCardDetailSql(
     })),
     legacyPull: row.legacy_record,
   };
+}
+
+/**
+ * Authoritative wallet collection reader from sealpack_card_instances (#13).
+ * Never suffers from the 500-row in-memory startup truncation.
+ */
+export async function getWalletCollectionSql(pool: Pool, wallet: string): Promise<PullRecord[]> {
+  const walletLower = wallet.trim().toLowerCase();
+  const res = await pool.query<{
+    card_instance_id: string;
+    current_owner_wallet: string | null;
+    ownership_state: OwnershipState;
+    buyback_value_usdc: string;
+    is_demo_sponsored: boolean;
+    funding_source: CardFundingSource;
+    bought_back_at: Date | string | null;
+    legacy_record: PullRecord;
+  }>(
+    `
+    SELECT
+      ci.card_instance_id,
+      ci.current_owner_wallet,
+      ci.ownership_state,
+      ci.buyback_value_usdc::text,
+      COALESCE(ci.is_demo_sponsored, FALSE) AS is_demo_sponsored,
+      ci.funding_source,
+      ci.bought_back_at,
+      sp.record AS legacy_record
+    FROM sealpack_card_instances ci
+    JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
+    WHERE ci.current_owner_wallet = $1
+       OR (ci.ownership_state = 'BOUGHT_BACK' AND LOWER(sp.owner_wallet) = $1)
+    ORDER BY ci.revealed_at DESC
+    LIMIT 1000
+    `,
+    [walletLower],
+  );
+
+  return res.rows.map((r) => {
+    const rec: PullRecord = {
+      ...r.legacy_record,
+      pullId: r.card_instance_id,
+      ownerWallet: r.current_owner_wallet || r.legacy_record.ownerWallet,
+      status: r.ownership_state === "BOUGHT_BACK" ? "BOUGHT_BACK" : r.ownership_state === "OWNED" ? "OWNED" : r.legacy_record.status,
+      buybackValueUsdc: Number(r.buyback_value_usdc),
+      isDemoSponsored: r.is_demo_sponsored,
+      fundingSource: r.funding_source,
+      boughtBackAt: iso(r.bought_back_at) ?? r.legacy_record.boughtBackAt,
+    };
+    return rec;
+  });
 }
