@@ -276,10 +276,10 @@
 @keyframes heroChargePulse {
   0%,
   100% {
-    transform: scale(1.06);
+    transform: scale(1);
   }
   50% {
-    transform: scale(1.095) rotate(-0.8deg);
+    transform: scale(1.03) rotate(-0.6deg);
   }
 }
 @keyframes heroSparkFloat {
@@ -431,10 +431,10 @@
 @keyframes heroChargeSoftScale {
   0%,
   100% {
-    transform: scale(1.04);
+    transform: scale(1);
   }
   50% {
-    transform: scale(1.065);
+    transform: scale(1.02);
   }
 }
 @keyframes comboShine {

@@ -599,16 +599,16 @@ export function ComboPackReveal({
                       tiltRefs.current[idx] = el;
                     }}
                   >
-                    <div className="flip-card-3d w-full">
-                      <div
-                        className={cn(
-                          "flip-card-inner",
-                          isFlipped && "is-flipped",
-                          isHero &&
-                            stage === "hero-charge" &&
-                            (heroTier >= 2 ? "hero-charge-rim rounded-[16px]" : "hero-charge-soft rounded-[16px]"),
-                        )}
-                      >
+                    {/* The charge pulse lives on the OUTER wrapper: an animation on .flip-card-inner would override its rotateY flip */}
+                    <div
+                      className={cn(
+                        "flip-card-3d w-full",
+                        isHero &&
+                          stage === "hero-charge" &&
+                          (heroTier >= 2 ? "hero-charge-rim rounded-[16px]" : "hero-charge-soft rounded-[16px]"),
+                      )}
+                    >
+                      <div className={cn("flip-card-inner", isFlipped && "is-flipped")}>
                         {/* Back Face (Hidden when flipped 180deg) */}
                         <div className="flip-face-back">
                           <SealPackCardBack edition={machine.config.theme} />
