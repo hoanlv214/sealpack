@@ -45,6 +45,7 @@ export function useSealPackWallet() {
     const existing = getStoredAuthSession();
     return existing?.authMode === "promo" ? existing : null;
   });
+  const [isAdminWallet, setIsAdminWallet] = useState(false);
   const authPromiseRef = useRef<Promise<string> | null>(null);
 
   const isPromoSession = Boolean(
@@ -159,6 +160,36 @@ export function useSealPackWallet() {
       setAuthSessionWallet(null);
     }
   }, [activeNetwork, isRealWalletConnected, wagmiAddress, networkConfig.isMainnet, refreshPromoStatus]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!isRealWalletConnected || !wagmiAddress || networkConfig.isMainnet) {
+      setIsAdminWallet(false);
+      return;
+    }
+    void api
+      .checkAdminPromoEligibility(wagmiAddress)
+      .then((res) => {
+        if (!cancelled) setIsAdminWallet(Boolean(res.isAdminWallet));
+      })
+      .catch(() => {
+        if (!cancelled) setIsAdminWallet(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNetwork, isRealWalletConnected, wagmiAddress, networkConfig.isMainnet]);
+
+  const signAdminMessage = useCallback(
+    async (message: string): Promise<string> => {
+      if (!isRealWalletConnected || !wagmiAddress) {
+        await openAppKitModal("Connect");
+        throw new Error("Connect your Admin Wallet first to sign authorization.");
+      }
+      return signMessageAsync({ message });
+    },
+    [isRealWalletConnected, signMessageAsync, wagmiAddress],
+  );
 
   const activatePromoPass = useCallback(
     async (code: string): Promise<StoredAuthSession> => {
@@ -429,6 +460,7 @@ export function useSealPackWallet() {
     address,
     isConnected,
     isRealWalletConnected,
+    isAdminWallet,
     isPromoSession,
     promoSession,
     isWrongNetwork,
@@ -443,6 +475,7 @@ export function useSealPackWallet() {
     refreshPromoStatus,
     exitPromoPass,
     ensureWalletSession,
+    signAdminMessage,
     sendArcUsdc,
     openPackViaRouter,
     contributeVaultViaRouter,

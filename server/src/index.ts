@@ -25,7 +25,13 @@ import { GeminiScoutService, type ScoutContext } from "./services/geminiScout.js
 import { MorseWalrusService, type IMorseWalrusService } from "./services/morseWalrus.js";
 import { buildScoutSnapshot } from "./services/scoutAnalytics.js";
 import { SealPackStore } from "./services/store.js";
-import { PromoQuotaError, WalletAuthService } from "./services/walletAuth.js";
+import {
+  AdminAuthError,
+  type AdminPromoAction,
+  PromoConflictError,
+  PromoQuotaError,
+  WalletAuthService,
+} from "./services/walletAuth.js";
 
 export interface NetworkRuntimeContext {
   networkId: NetworkId;
@@ -38,6 +44,16 @@ export interface NetworkRuntimeContext {
   geminiScout: GeminiScoutService;
 }
 
+function resolveAdminWallets(netCfg: NetworkRuntimeConfig, arc: IArcUsdcService): string[] {
+  if (netCfg.isMainnet) return [...netCfg.arc.adminWallets];
+  const rawTreasury = arc.getTreasuryAddress?.() || "";
+  const list = [...netCfg.arc.adminWallets];
+  if (rawTreasury && rawTreasury !== "0x0000000000000000000000000000000000000000") {
+    list.push(rawTreasury);
+  }
+  return list;
+}
+
 function buildNetworkContext(netCfg: NetworkRuntimeConfig): NetworkRuntimeContext {
   const arc = new ArcUsdcService(netCfg);
   const morse = new MorseWalrusService(netCfg);
@@ -46,6 +62,7 @@ function buildNetworkContext(netCfg: NetworkRuntimeConfig): NetworkRuntimeContex
   const walletAuth = new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId, {
     isMainnet: netCfg.isMainnet,
     promoCodes: netCfg.arc.promoPassCodes,
+    adminWallets: resolveAdminWallets(netCfg, arc),
   });
   const geminiScout = new GeminiScoutService({ store });
   return {
@@ -134,6 +151,7 @@ export function createApp(customDeps?: {
       new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId, {
         isMainnet: netCfg.isMainnet,
         promoCodes: netCfg.arc.promoPassCodes,
+        adminWallets: resolveAdminWallets(netCfg, arc),
       });
     const geminiScout = customDeps?.geminiScout || new GeminiScoutService({ store });
     const injectedCtx: NetworkRuntimeContext = {
@@ -183,21 +201,32 @@ export function createApp(customDeps?: {
   app.use(express.json({ limit: "1mb" }));
 
   // Public runtime network & contract discovery endpoint (strictly zero secrets)
-  app.get("/api/config", (_req, res) => {
-    const publicConfig = buildPublicRuntimeConfig((id) => {
-      const ctx = contexts[id];
-      const slabInfo = ctx.slabNft.getContractInfo();
-      const rawTreasury = ctx.arc.getTreasuryAddress?.() || "";
-      const treasuryAddress =
-        rawTreasury && rawTreasury !== "0x0000000000000000000000000000000000000000" ? rawTreasury : "";
-      return {
-        treasuryAddress,
-        morseConfigured: Boolean(ctx.config.morse.privateKey),
-        publicationId: ctx.config.morse.publicationId || null,
-        slabContractAddress: slabInfo.contractAddress,
-      };
-    });
-    res.json({ ok: true, ...publicConfig });
+  app.get("/api/config", async (_req, res) => {
+    try {
+      await contexts.testnet.store?.ensureInitialized?.().catch(() => undefined);
+      const testnetHasPromo =
+        (await contexts.testnet.walletAuth?.hasActivePromoCodes?.().catch(() => false)) ?? false;
+      const publicConfig = buildPublicRuntimeConfig((id) => {
+        const ctx = contexts[id];
+        const slabInfo = ctx.slabNft.getContractInfo();
+        const rawTreasury = ctx.arc.getTreasuryAddress?.() || "";
+        const treasuryAddress =
+          rawTreasury && rawTreasury !== "0x0000000000000000000000000000000000000000" ? rawTreasury : "";
+        return {
+          treasuryAddress,
+          morseConfigured: Boolean(ctx.config.morse.privateKey),
+          publicationId: ctx.config.morse.publicationId || null,
+          slabContractAddress: slabInfo.contractAddress,
+          promoPassEnabled:
+            !ctx.config.isMainnet &&
+            Boolean(treasuryAddress || ctx.config.arc.treasuryPrivateKey) &&
+            testnetHasPromo,
+        };
+      });
+      res.json({ ok: true, ...publicConfig });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   const rateLimitWrite = createBoundedRateLimiter({
@@ -498,6 +527,7 @@ export function createApp(customDeps?: {
           authenticated: false,
           wallet: null,
           authMode: null,
+          isAdminWallet: false,
           promoLabel: null,
           promoRemaining: null,
           promoMaxUses: null,
@@ -510,6 +540,7 @@ export function createApp(customDeps?: {
         authenticated: true,
         wallet: session.wallet,
         authMode: session.authMode,
+        isAdminWallet: session.authMode === "wallet" && ctx.walletAuth.isAdminWallet(session.wallet),
         promoLabel: session.promoLabel,
         promoRemaining: session.promoRemaining,
         promoMaxUses: session.promoMaxUses,
@@ -521,6 +552,7 @@ export function createApp(customDeps?: {
         authenticated: false,
         wallet: null,
         authMode: null,
+        isAdminWallet: false,
         promoLabel: null,
         promoRemaining: null,
         promoMaxUses: null,
@@ -529,14 +561,212 @@ export function createApp(customDeps?: {
     }
   });
 
+  app.get("/api/admin/promo-codes/eligibility", (req, res) => {
+    const ctx = ctxOf(req);
+    if (ctx.config.isMainnet) {
+      res.json({ ok: true, isAdminWallet: false });
+      return;
+    }
+    const wallet = typeof req.query.wallet === "string" ? req.query.wallet : "";
+    res.json({
+      ok: true,
+      isAdminWallet: ctx.walletAuth.isAdminWallet(wallet),
+    });
+  });
+
+  app.post("/api/admin/promo-codes/challenge", rateLimitAuth, async (req, res) => {
+    try {
+      const ctx = ctxOf(req);
+      if (ctx.config.isMainnet) {
+        res.status(403).json({
+          ok: false,
+          code: "MAINNET_PROMO_DISABLED",
+          error: "Promo Pass administration is disabled on Arc + Walrus Mainnet.",
+        });
+        return;
+      }
+      await ctx.store.ensureInitialized();
+      const actionRaw = String(req.body?.action || "").trim().toUpperCase();
+      if (actionRaw !== "CREATE_PROMO_CODE" && actionRaw !== "REVOKE_PROMO_CODE") {
+        res.status(400).json({ ok: false, error: "Invalid admin action." });
+        return;
+      }
+      const action = actionRaw as AdminPromoAction;
+      const summary = ctx.walletAuth.buildAdminActionSummary({
+        action,
+        code: req.body?.code !== undefined ? String(req.body.code) : undefined,
+        maxUses: req.body?.maxUses !== undefined ? Number(req.body.maxUses) : undefined,
+        expiresInHours:
+          req.body?.expiresInHours !== undefined && req.body?.expiresInHours !== null
+            ? Number(req.body.expiresInHours)
+            : null,
+        targetCodeHash: req.body?.targetCodeHash !== undefined ? String(req.body.targetCodeHash) : undefined,
+      });
+      const issued = await ctx.walletAuth.issueAdminActionChallenge({
+        wallet: String(req.body?.wallet || ""),
+        action,
+        summary,
+      });
+      res.json({ ok: true, action, summary, ...issued });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get(
+    "/api/admin/promo-codes",
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    async (req, res) => {
+      try {
+        const ctx = ctxOf(req);
+        if (ctx.config.isMainnet) {
+          res.status(403).json({
+            ok: false,
+            code: "MAINNET_PROMO_DISABLED",
+            error: "Promo Pass administration is disabled on Arc + Walrus Mainnet.",
+          });
+          return;
+        }
+        const aReq = req as AuthedRequest;
+        if (!aReq.isAdminAuth && !ctx.walletAuth.isAdminWallet(aReq.authWallet)) {
+          res.status(403).json({
+            ok: false,
+            code: "ADMIN_WALLET_REQUIRED",
+            error: "Connected wallet is not authorized as a SealPack Admin.",
+          });
+          return;
+        }
+        await ctx.store.ensureInitialized();
+        const codes = await ctx.walletAuth.listPromoCodes();
+        res.json({ ok: true, codes });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.post("/api/admin/promo-codes", rateLimitWrite, async (req, res) => {
+    try {
+      const ctx = ctxOf(req);
+      if (ctx.config.isMainnet) {
+        res.status(403).json({
+          ok: false,
+          code: "MAINNET_PROMO_DISABLED",
+          error: "Promo Pass administration is disabled on Arc + Walrus Mainnet.",
+        });
+        return;
+      }
+      await ctx.store.ensureInitialized();
+      const rawCode = String(req.body?.code || "");
+      const maxUses = req.body?.maxUses !== undefined ? Number(req.body.maxUses) : 15;
+      const expiresInHours =
+        req.body?.expiresInHours !== undefined && req.body?.expiresInHours !== null
+          ? Number(req.body.expiresInHours)
+          : null;
+      const note = req.body?.note !== undefined ? String(req.body.note) : null;
+
+      const summary = ctx.walletAuth.buildAdminActionSummary({
+        action: "CREATE_PROMO_CODE",
+        code: rawCode,
+        maxUses,
+        expiresInHours,
+      });
+
+      const adminHeader = String(req.header("x-admin-key") || "").trim();
+      const hasAdminKey = Boolean(CONFIG.adminApiKey && adminHeader && adminHeader === CONFIG.adminApiKey);
+      const adminWallet = hasAdminKey
+        ? String(req.body?.wallet || ctx.arc.getTreasuryAddress?.() || "0x0000000000000000000000000000000000000000").trim().toLowerCase()
+        : await ctx.walletAuth.verifyAdminActionSignature({
+            wallet: String(req.body?.wallet || ""),
+            nonce: String(req.body?.nonce || ""),
+            signature: String(req.body?.signature || ""),
+            expectedAction: "CREATE_PROMO_CODE",
+            expectedSummary: summary,
+          });
+
+      const promoCode = await ctx.walletAuth.createDynamicPromoCode({
+        rawCode,
+        maxUses,
+        expiresInHours,
+        note,
+        adminWallet,
+      });
+      res.status(201).json({ ok: true, promoCode });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof PromoConflictError) {
+        res.status(409).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAuthErr = /signature|nonce|does not match/i.test(msg);
+      res.status(isAuthErr ? 401 : 400).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post("/api/admin/promo-codes/:codeHash/revoke", rateLimitWrite, async (req, res) => {
+    try {
+      const ctx = ctxOf(req);
+      if (ctx.config.isMainnet) {
+        res.status(403).json({
+          ok: false,
+          code: "MAINNET_PROMO_DISABLED",
+          error: "Promo Pass administration is disabled on Arc + Walrus Mainnet.",
+        });
+        return;
+      }
+      await ctx.store.ensureInitialized();
+      const targetCodeHash = String(req.params.codeHash || "").trim().toLowerCase();
+      const summary = ctx.walletAuth.buildAdminActionSummary({
+        action: "REVOKE_PROMO_CODE",
+        targetCodeHash,
+      });
+
+      const adminHeader = String(req.header("x-admin-key") || "").trim();
+      const hasAdminKey = Boolean(CONFIG.adminApiKey && adminHeader && adminHeader === CONFIG.adminApiKey);
+      const adminWallet = hasAdminKey
+        ? String(req.body?.wallet || ctx.arc.getTreasuryAddress?.() || "0x0000000000000000000000000000000000000000").trim().toLowerCase()
+        : await ctx.walletAuth.verifyAdminActionSignature({
+            wallet: String(req.body?.wallet || ""),
+            nonce: String(req.body?.nonce || ""),
+            signature: String(req.body?.signature || ""),
+            expectedAction: "REVOKE_PROMO_CODE",
+            expectedSummary: summary,
+          });
+
+      const result = await ctx.walletAuth.revokeDynamicPromoCode({
+        codeHash: targetCodeHash,
+        adminWallet,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ ok: false, code: err.code, error: err.message });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = /not found/i.test(msg) ? 404 : /signature|nonce|does not match/i.test(msg) ? 401 : 400;
+      res.status(status).json({ ok: false, error: msg });
+    }
+  });
+
   app.get("/api/health", async (req, res) => {
     try {
       const ctx = ctxOf(req);
       await ctx.store.ensureInitialized();
-      const [treasury, morseStatus, storage] = await Promise.all([
+      const [treasury, morseStatus, storage, hasActivePromo] = await Promise.all([
         ctx.arc.getTreasuryInfo(),
         ctx.morse.getStatus(),
         ctx.store.getStorageHealth(),
+        ctx.walletAuth?.hasActivePromoCodes?.().catch(() => false) ?? Promise.resolve(false),
       ]);
       const slabInfo = ctx.slabNft.getContractInfo();
       const rawTreasury = treasury.treasuryAddress || "";
@@ -551,6 +781,7 @@ export function createApp(customDeps?: {
           morseConfigured: Boolean(ctx.config.morse.privateKey),
           publicationId: morseStatus.publicationId || ctx.config.morse.publicationId || null,
           sponsoredDemoAvailable: treasury.sponsoredDemoAvailable,
+          promoPassEnabled: !ctx.config.isMainnet && Boolean(cleanTreasury) && hasActivePromo,
           slabContractAddress: slabInfo.contractAddress,
         }),
         storage,

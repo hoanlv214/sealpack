@@ -44,7 +44,7 @@ import { friendlyError } from "./utils/errors";
 
 
 export function App() {
-  const { activeNetwork, networkConfig, isMainnet } = useNetwork();
+  const { activeNetwork, networkConfig, isMainnet, refreshRuntimeConfig } = useNetwork();
   const [activeModule, setActiveModule] = useState<ModuleId>("gacha");
   const [subTabsByModule, setSubTabsByModule] = useState<Record<ModuleId, SubTabId>>(
     () => ({ ...INITIAL_SUBTABS_BY_MODULE }),
@@ -96,6 +96,8 @@ export function App() {
   const {
     address: walletAddress,
     isConnected,
+    isRealWalletConnected,
+    isAdminWallet,
     isPromoSession,
     promoSession,
     isWrongNetwork,
@@ -109,6 +111,7 @@ export function App() {
     refreshPromoStatus,
     exitPromoPass,
     ensureWalletSession,
+    signAdminMessage,
     openPackViaRouter,
     contributeVaultViaRouter,
     createBattleViaRouter,
@@ -925,6 +928,7 @@ export function App() {
           setScoutOpen(true);
         }}
         isPromoSession={isPromoSession}
+        isAdminWallet={isAdminWallet}
         promoRemaining={promoSession?.promoRemaining ?? null}
         onOpenPromoPass={() => setPromoModalOpen(true)}
       />
@@ -1212,9 +1216,15 @@ export function App() {
         open={promoModalOpen}
         promoSession={promoSession}
         isPromoSession={isPromoSession}
+        isRealWalletConnected={isRealWalletConnected}
+        realWalletAddress={walletAddress}
+        isAdminWallet={isAdminWallet}
         onActivate={activatePromoPass}
         onExit={exitPromoPass}
         onOpenConnectWallet={() => void handleOpenConnect()}
+        onEnsureWalletSession={ensureWalletSession}
+        onSignAdminMessage={signAdminMessage}
+        onConfigChanged={() => void refreshRuntimeConfig()}
         onClose={() => setPromoModalOpen(false)}
       />
 

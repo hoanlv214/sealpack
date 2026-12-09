@@ -8,6 +8,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import {
+  loadRuntimeConfig,
   setActiveNetworkId,
   type NetworkId,
   type PublicNetworkConfig,
@@ -23,12 +24,13 @@ interface NetworkContextValue {
   isMainnet: boolean;
   switchingNetwork: boolean;
   selectNetwork: (next: NetworkId) => Promise<void>;
+  refreshRuntimeConfig: () => Promise<void>;
 }
 
 const NetworkContext = createContext<NetworkContextValue | null>(null);
 
 export function NetworkProvider({
-  runtimeConfig,
+  runtimeConfig: initialRuntimeConfig,
   initialNetwork,
   children,
 }: {
@@ -36,8 +38,18 @@ export function NetworkProvider({
   initialNetwork: NetworkId;
   children: ReactNode;
 }) {
+  const [runtimeConfig, setRuntimeConfig] = useState<PublicRuntimeConfig>(initialRuntimeConfig);
   const [activeNetwork, setActiveNetwork] = useState<NetworkId>(initialNetwork);
   const [switchingNetwork, setSwitchingNetwork] = useState(false);
+
+  const refreshRuntimeConfig = useCallback(async () => {
+    try {
+      const fresh = await loadRuntimeConfig();
+      setRuntimeConfig(fresh);
+    } catch {
+      // Ignore transient config refresh failures
+    }
+  }, []);
 
   const selectNetwork = useCallback(
     async (next: NetworkId) => {
@@ -94,8 +106,9 @@ export function NetworkProvider({
       isMainnet: networkConfig.isMainnet,
       switchingNetwork,
       selectNetwork,
+      refreshRuntimeConfig,
     };
-  }, [activeNetwork, runtimeConfig, selectNetwork, switchingNetwork]);
+  }, [activeNetwork, refreshRuntimeConfig, runtimeConfig, selectNetwork, switchingNetwork]);
 
   return (
     <NetworkContext.Provider value={value}>{children}</NetworkContext.Provider>

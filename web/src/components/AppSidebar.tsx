@@ -25,6 +25,7 @@ export interface AppSidebarProps {
   onCloseMobile: () => void;
   onOpenScout: () => void;
   isPromoSession?: boolean;
+  isAdminWallet?: boolean;
   promoRemaining?: number | null;
   onOpenPromoPass?: () => void;
 }
@@ -64,6 +65,7 @@ export function AppSidebar({
   onCloseMobile,
   onOpenScout,
   isPromoSession = false,
+  isAdminWallet = false,
   promoRemaining = null,
   onOpenPromoPass,
 }: AppSidebarProps) {
@@ -88,11 +90,18 @@ export function AppSidebar({
         label: "Promo Pass",
         icon: Ticket,
         active: isPromoSession,
-        badge: isPromoSession && promoRemaining !== null ? `${promoRemaining} left` : "PASS",
+        badge:
+          isPromoSession && promoRemaining !== null
+            ? `${promoRemaining} left`
+            : isAdminWallet
+              ? "ADMIN"
+              : "PASS",
         meta:
           isPromoSession && promoRemaining !== null
             ? `Active · ${promoRemaining} left`
-            : "Testnet · No Wallet",
+            : isAdminWallet
+              ? "Admin · Create / Revoke"
+              : "Testnet · No Wallet",
       });
     }
     if (networkConfig.arc.faucetUrl) {

@@ -181,6 +181,22 @@ function authSessionStorageKey(): string {
   return `sealpack_wallet_session_v1:${getActiveNetworkId()}`;
 }
 
+export interface AdminPromoCodeDTO {
+  codeHash: string;
+  promoLabel: string;
+  maxUses: number;
+  usedCount: number;
+  remaining: number;
+  note: string | null;
+  createdByWallet: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  revokedByWallet: string | null;
+  createdAt: string;
+  status: "ACTIVE" | "EXHAUSTED" | "EXPIRED" | "REVOKED";
+  source: "database" | "env";
+}
+
 export interface PromoAuthSessionPayload {
   ok: boolean;
   token: string;
@@ -296,11 +312,62 @@ export const api = {
       authenticated: boolean;
       wallet: string | null;
       authMode?: "wallet" | "promo" | null;
+      isAdminWallet?: boolean;
       promoLabel?: string | null;
       promoRemaining?: number | null;
       promoMaxUses?: number | null;
       expiresAt?: string | null;
     }>("/api/auth/me"),
+  checkAdminPromoEligibility: (wallet: string) =>
+    reqJson<{ ok: boolean; isAdminWallet: boolean }>(
+      `/api/admin/promo-codes/eligibility?wallet=${encodeURIComponent(wallet)}`,
+    ),
+  listAdminPromoCodes: () =>
+    reqJson<{ ok: boolean; codes: AdminPromoCodeDTO[] }>("/api/admin/promo-codes"),
+  requestAdminPromoChallenge: (body: {
+    wallet: string;
+    action: "CREATE_PROMO_CODE" | "REVOKE_PROMO_CODE";
+    code?: string;
+    maxUses?: number;
+    expiresInHours?: number | null;
+    targetCodeHash?: string;
+  }) =>
+    reqJson<{
+      ok: boolean;
+      action: "CREATE_PROMO_CODE" | "REVOKE_PROMO_CODE";
+      summary: string;
+      nonce: string;
+      wallet: string;
+      message: string;
+      expiresAt: string;
+    }>("/api/admin/promo-codes/challenge", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  createAdminPromoCode: (body: {
+    code: string;
+    maxUses: number;
+    expiresInHours?: number | null;
+    note?: string;
+    wallet: string;
+    nonce: string;
+    signature: string;
+  }) =>
+    reqJson<{ ok: boolean; promoCode: AdminPromoCodeDTO }>("/api/admin/promo-codes", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  revokeAdminPromoCode: (
+    codeHash: string,
+    body: { wallet: string; nonce: string; signature: string },
+  ) =>
+    reqJson<{ ok: boolean; codeHash: string; revoked: boolean; revokedSessionsCount: number }>(
+      `/api/admin/promo-codes/${encodeURIComponent(codeHash)}/revoke`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
   getHealth: () =>
     reqJson<{ ok: boolean; treasury: TreasuryStatus; morse: Record<string, unknown> }>("/api/health"),
   getMachines: () => reqJson<{ ok: boolean; machines: MachineSummary[] }>("/api/machines"),

@@ -64,6 +64,17 @@ export function resolveGeminiModel(rawModel?: string): string {
   return candidate;
 }
 
+export function parseAdminWallets(raw: string): string[] {
+  const seen = new Set<string>();
+  for (const part of String(raw || "").split(",")) {
+    const clean = part.trim().toLowerCase();
+    if (/^0x[0-9a-f]{40}$/.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+    }
+  }
+  return Array.from(seen);
+}
+
 export interface PromoCodeConfig {
   codeHash: string;
   label: string;
@@ -120,6 +131,7 @@ export interface NetworkRuntimeConfig {
     vaultRouterContractAddress: string;
     allowPublicSponsoredDemo: boolean;
     promoPassCodes: PromoCodeConfig[];
+    adminWallets: string[];
   };
   morse: {
     network: NetworkId;
@@ -319,6 +331,9 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
         promoPassCodes: parsePromoPassCodes(
           envFirst("TESTNET_PROMO_CODES", "SEALPACK_TESTNET_PROMO_CODES"),
         ),
+        adminWallets: parseAdminWallets(
+          envFirst("SEALPACK_ADMIN_WALLETS", "ADMIN_WALLETS"),
+        ),
       },
       morse: {
         network: "testnet",
@@ -387,6 +402,7 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
       vaultRouterContractAddress: envFirst("ARC_MAINNET_VAULT_ROUTER_CONTRACT") || preset.vaultRouterContractAddress,
       allowPublicSponsoredDemo: false,
       promoPassCodes: [],
+      adminWallets: parseAdminWallets(envFirst("SEALPACK_MAINNET_ADMIN_WALLETS")),
     },
     morse: {
       network: "mainnet",
@@ -439,6 +455,7 @@ export function toPublicNetworkConfig(
     morseConfigured?: boolean;
     publicationId?: string | null;
     sponsoredDemoAvailable?: boolean;
+    promoPassEnabled?: boolean;
     slabContractAddress?: string | null;
     vaultRouterContractAddress?: string | null;
   },
@@ -460,11 +477,13 @@ export function toPublicNetworkConfig(
       sponsoredDemoAvailable:
         overrides?.sponsoredDemoAvailable ??
         Boolean(!net.isMainnet && net.arc.treasuryPrivateKey && net.arc.allowPublicSponsoredDemo),
-      promoPassEnabled: Boolean(
-        !net.isMainnet &&
-          (net.arc.treasuryPrivateKey || overrides?.treasuryAddress) &&
-          net.arc.promoPassCodes.length > 0,
-      ),
+      promoPassEnabled:
+        overrides?.promoPassEnabled ??
+        Boolean(
+          !net.isMainnet &&
+            (net.arc.treasuryPrivateKey || overrides?.treasuryAddress) &&
+            net.arc.promoPassCodes.length > 0,
+        ),
       storageBackend: net.storage.databaseUrl ? "postgres" : "json_file",
     },
     arc: {

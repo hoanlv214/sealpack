@@ -4,11 +4,13 @@ import type http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { privateKeyToAccount } from "viem/accounts";
 import {
   getNetworkConfig,
   parsePromoPassCodes,
   type NetworkId,
   type NetworkRuntimeConfig,
+  type PromoCodeConfig,
 } from "../src/config.js";
 import { createApp, type NetworkRuntimeContext } from "../src/index.js";
 import type { ArcPaymentProof, ArcPayoutReceipt, ArcTreasuryInfo, IArcUsdcService } from "../src/services/arcUsdc.js";
@@ -78,11 +80,15 @@ function loopbackRequest(opts: {
   });
 }
 
-function makePromoContext(networkId: NetworkId, stateFilePath: string): NetworkRuntimeContext {
+function makePromoContext(
+  networkId: NetworkId,
+  stateFilePath: string,
+  opts?: { promoPassCodes?: PromoCodeConfig[]; adminWallets?: string[] },
+): NetworkRuntimeContext {
   const baseCfg = getNetworkConfig(networkId);
   const promoPassCodes = baseCfg.isMainnet
     ? []
-    : parsePromoPassCodes(`${SECRET_TEST_CODE}:4`);
+    : opts?.promoPassCodes ?? parsePromoPassCodes(`${SECRET_TEST_CODE}:4`);
   const netCfg: NetworkRuntimeConfig = {
     ...baseCfg,
     enabled: true,
@@ -93,6 +99,7 @@ function makePromoContext(networkId: NetworkId, stateFilePath: string): NetworkR
       slabContractAddress: "",
       allowPublicSponsoredDemo: false,
       promoPassCodes,
+      adminWallets: opts?.adminWallets ?? [],
     },
     morse: {
       ...baseCfg.morse,
@@ -247,6 +254,10 @@ function makePromoContext(networkId: NetworkId, stateFilePath: string): NetworkR
   const walletAuth = new WalletAuthService(() => store.getRawPool(), netCfg.arc.chainId, {
     isMainnet: netCfg.isMainnet,
     promoCodes: netCfg.arc.promoPassCodes,
+    adminWallets: [
+      ...netCfg.arc.adminWallets,
+      ...(netCfg.isMainnet ? [] : ["0x9999999999999999999999999999999999999999"]),
+    ],
   });
   return {
     networkId,
@@ -464,5 +475,254 @@ describe("Testnet Promo Code Pass Auth & Isolation Suite", () => {
     });
     expect(withdrawRes.status).toBe(403);
     expect(JSON.parse(withdrawRes.text).code).toBe("PROMO_SESSION_RESTRICTED");
+  });
+
+  it("allows authorized Admin Wallet to create & revoke dynamic promo codes via EIP-191 signatures with zero redeploy and instant session termination", async () => {
+    const adminAccount = privateKeyToAccount(
+      "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    );
+    const outsiderAccount = privateKeyToAccount(
+      "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+    );
+
+    const testnetState = resolve(tmpdir(), `sealpack-dyn-t-${Date.now()}.json`);
+    const mainnetState = resolve(tmpdir(), `sealpack-dyn-m-${Date.now()}.json`);
+    tempFiles.push(testnetState, mainnetState);
+
+    const testnetCtx = makePromoContext("testnet", testnetState, {
+      promoPassCodes: [],
+      adminWallets: [adminAccount.address.toLowerCase()],
+    });
+    const mainnetCtx = makePromoContext("mainnet", mainnetState, {
+      promoPassCodes: [],
+      adminWallets: [adminAccount.address.toLowerCase()],
+    });
+
+    const { app } = createApp({
+      defaultNetwork: "testnet",
+      requireWalletAuth: true,
+      networkContexts: { testnet: testnetCtx, mainnet: mainnetCtx },
+    });
+
+    const server = app.listen(0, "127.0.0.1");
+    servers.push(server);
+    const port = (server.address() as AddressInfo).port;
+
+    // 1. Initially promoPassEnabled is false when zero env & zero DB codes exist
+    const cfgBefore = JSON.parse((await loopbackRequest({ port, path: "/api/config" })).text);
+    expect(cfgBefore.networks.testnet.ready.promoPassEnabled).toBe(false);
+
+    // 2. Eligibility check separates admin vs non-admin without exposing list
+    const adminElig = JSON.parse(
+      (
+        await loopbackRequest({
+          port,
+          path: `/api/admin/promo-codes/eligibility?wallet=${adminAccount.address}`,
+        })
+      ).text,
+    );
+    expect(adminElig.isAdminWallet).toBe(true);
+
+    const outsiderElig = JSON.parse(
+      (
+        await loopbackRequest({
+          port,
+          path: `/api/admin/promo-codes/eligibility?wallet=${outsiderAccount.address}`,
+        })
+      ).text,
+    );
+    expect(outsiderElig.isAdminWallet).toBe(false);
+
+    // 3. Non-admin wallet fails challenge with 403 ADMIN_WALLET_REQUIRED
+    const outsiderChall = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes/challenge",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        wallet: outsiderAccount.address,
+        action: "CREATE_PROMO_CODE",
+        code: "DYNAMIC-2026",
+        maxUses: 5,
+      }),
+    });
+    expect(outsiderChall.status).toBe(403);
+    expect(JSON.parse(outsiderChall.text).code).toBe("ADMIN_WALLET_REQUIRED");
+
+    // 4. Admin wallet requests CREATE_PROMO_CODE challenge & signs EIP-191 message
+    const dynamicCode = "DYN-JUDGE-2026";
+    const createChallRes = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes/challenge",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        wallet: adminAccount.address,
+        action: "CREATE_PROMO_CODE",
+        code: dynamicCode,
+        maxUses: 5,
+        expiresInHours: 24,
+      }),
+    });
+    expect(createChallRes.status).toBe(200);
+    const createChall = JSON.parse(createChallRes.text);
+    const createSig = await adminAccount.signMessage({ message: createChall.message });
+
+    // 5. Parameter tampering (changing maxUses from 5 -> 50) after signing fails
+    const tamperedRes = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: dynamicCode,
+        maxUses: 50,
+        expiresInHours: 24,
+        wallet: adminAccount.address,
+        nonce: createChall.nonce,
+        signature: createSig,
+      }),
+    });
+    expect(tamperedRes.status).toBe(401);
+
+    // 6. Submitting exact signed payload creates dynamic promo code (even though nonces are single-use, request a fresh one)
+    const createChall2 = JSON.parse(
+      (
+        await loopbackRequest({
+          port,
+          path: "/api/admin/promo-codes/challenge",
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            wallet: adminAccount.address,
+            action: "CREATE_PROMO_CODE",
+            code: dynamicCode,
+            maxUses: 5,
+            expiresInHours: 24,
+          }),
+        })
+      ).text,
+    );
+    const createSig2 = await adminAccount.signMessage({ message: createChall2.message });
+
+    const createdRes = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: dynamicCode,
+        maxUses: 5,
+        expiresInHours: 24,
+        note: "Judge pass",
+        wallet: adminAccount.address,
+        nonce: createChall2.nonce,
+        signature: createSig2,
+      }),
+    });
+    expect(createdRes.status).toBe(201);
+    const created = JSON.parse(createdRes.text);
+    expect(created.promoCode.status).toBe("ACTIVE");
+    expect(created.promoCode.maxUses).toBe(5);
+    expect(created.promoCode.source).toBe("database");
+
+    // 7. Replaying same signed nonce fails (401)
+    const replayRes = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: dynamicCode,
+        maxUses: 5,
+        expiresInHours: 24,
+        wallet: adminAccount.address,
+        nonce: createChall2.nonce,
+        signature: createSig2,
+      }),
+    });
+    expect(replayRes.status).toBe(401);
+
+    // 8. /api/config dynamically flips promoPassEnabled -> true without server restart
+    const cfgAfterCreate = JSON.parse((await loopbackRequest({ port, path: "/api/config" })).text);
+    expect(cfgAfterCreate.networks.testnet.ready.promoPassEnabled).toBe(true);
+
+    // 9. Guest redeems newly created dynamic code & opens 1 sponsored pack
+    const guestSess = JSON.parse(
+      (
+        await loopbackRequest({
+          port,
+          path: "/api/auth/promo",
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: dynamicCode }),
+        })
+      ).text,
+    );
+    expect(guestSess.ok).toBe(true);
+    expect(guestSess.promoRemaining).toBe(5);
+
+    const guestRip = await loopbackRequest({
+      port,
+      path: "/api/packs/rip",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${guestSess.token}`,
+      },
+      body: JSON.stringify({
+        machineId: "spark",
+        playerWallet: guestSess.wallet,
+        quantity: 1,
+        demoSponsored: true,
+      }),
+    });
+    expect(guestRip.status).toBe(200);
+
+    // 10. Admin signs REVOKE_PROMO_CODE challenge -> terminates guest's live session & disables promoPassEnabled immediately
+    const revokeChall = JSON.parse(
+      (
+        await loopbackRequest({
+          port,
+          path: "/api/admin/promo-codes/challenge",
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            wallet: adminAccount.address,
+            action: "REVOKE_PROMO_CODE",
+            targetCodeHash: created.promoCode.codeHash,
+          }),
+        })
+      ).text,
+    );
+    const revokeSig = await adminAccount.signMessage({ message: revokeChall.message });
+    const revokeRes = await loopbackRequest({
+      port,
+      path: `/api/admin/promo-codes/${created.promoCode.codeHash}/revoke`,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        wallet: adminAccount.address,
+        nonce: revokeChall.nonce,
+        signature: revokeSig,
+      }),
+    });
+    expect(revokeRes.status).toBe(200);
+    expect(JSON.parse(revokeRes.text).revokedSessionsCount).toBe(1);
+
+    // Live guest session is immediately invalidated
+    const meAfterRevoke = JSON.parse(
+      (
+        await loopbackRequest({
+          port,
+          path: "/api/auth/me",
+          headers: { Authorization: `Bearer ${guestSess.token}` },
+        })
+      ).text,
+    );
+    expect(meAfterRevoke.authenticated).toBe(false);
+
+    const cfgAfterRevoke = JSON.parse((await loopbackRequest({ port, path: "/api/config" })).text);
+    expect(cfgAfterRevoke.networks.testnet.ready.promoPassEnabled).toBe(false);
   });
 });
