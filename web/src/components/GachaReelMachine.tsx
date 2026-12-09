@@ -4,7 +4,7 @@ import type { MachineSummary, PullRecord } from "../services/api";
 import { soundEngine } from "../services/sound";
 import { RARITY_COLORS } from "./CardArtwork";
 import { ComboPackReveal } from "./ComboPackReveal";
-import { FoilPackArt } from "./FoilPackArt";
+import { FoilPackArt, PACK_SILHOUETTE_CLIP } from "./FoilPackArt";
 import { cn } from "../utils/cn";
 
 export type ReelPhase = "idle" | "spinning" | "landing" | "revealed";
@@ -433,7 +433,7 @@ export function GachaReelMachine({
                   className="carousel-pack-item absolute border-0 bg-transparent p-0 cursor-pointer focus:outline-none select-none"
                   style={{ willChange: "transform, opacity" }}
                 >
-                  <div className="carousel-pack-inner relative rounded-[14px] overflow-hidden">
+                  <div className="carousel-pack-inner relative">
                     <FoilPackArt
                       machineId={machine.config.id}
                       priceUsdc={machine.config.packPriceUsdc * quantity}
@@ -445,7 +445,7 @@ export function GachaReelMachine({
                       data-pack-shade
                       aria-hidden="true"
                       className="pointer-events-none absolute inset-0 bg-[#05080b]"
-                      style={{ opacity: 0 }}
+                      style={{ opacity: 0, clipPath: PACK_SILHOUETTE_CLIP }}
                     />
                   </div>
                 </button>
@@ -457,12 +457,13 @@ export function GachaReelMachine({
         {phase === "spinning" && (
           <div className="relative flex flex-col items-center justify-center h-[320px]">
             <div className="stage-contact-shadow" />
-            <div ref={trackRef} data-testid="gacha-reel-track" className="pack-staging-shake">
+            <div ref={trackRef} data-testid="gacha-reel-track">
               <FoilPackArt
                 machineId={machine.config.id}
                 priceUsdc={machine.config.packPriceUsdc * quantity}
                 quantity={quantity}
                 size="rip"
+                state="charge"
                 shimmer
               />
             </div>

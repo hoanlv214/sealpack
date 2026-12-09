@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Check, Coins, ExternalLink, FastForward, RotateCcw, ShieldCheck, Sparkles } from "lucide-react";
 import type { MachineSummary, PullRecord } from "../services/api";
 import { soundEngine } from "../services/sound";
@@ -9,7 +9,7 @@ import { friendlyError } from "../utils/errors";
 
 export type VideoRevealStage =
   | "peel"
-  | "emerge"
+  | "burst"
   | "fan"
   | "flip-seq"
   | "hero-charge"
@@ -27,6 +27,12 @@ interface ComboPackRevealProps {
   onOpenProof: (pullId: string) => void;
   onResetToIdle: () => void;
 }
+
+const MACHINE_SPARK_COLORS: Record<string, string> = {
+  spark: "#34d399",
+  nova: "#38bdf8",
+  sovereign: "#fbbf24",
+};
 
 function SealPackCardBack({ edition }: { edition: string }) {
   return (
@@ -82,6 +88,28 @@ const HERO_SPARKS = [
   { left: "38%", bottom: "12%", delay: "0.56s" },
 ];
 
+/** Deterministic pseudo-random (stable between renders, no Math.random in render). */
+function seeded(n: number): number {
+  const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+/** Glitter that shoots out of the torn pouch mouth during the burst stage. */
+const BURST_SPARKS = Array.from({ length: 26 }, (_, i) => {
+  const angle = Math.PI * (1.1 + 0.8 * seeded(i + 1));
+  const dist = 110 + seeded(i + 31) * 210;
+  return {
+    sx: Math.cos(angle) * dist,
+    sy: Math.sin(angle) * dist * 0.92 + 24,
+    delay: Math.round(seeded(i + 61) * 240),
+    dur: 720 + Math.round(seeded(i + 91) * 520),
+    size: 3 + seeded(i + 7) * 5,
+  };
+});
+
+/** Vertical offset (px) of the torn mouth from the centre of the 330px stage (pack = 310px tall). */
+const MOUTH_OFFSET_PX = -116;
+
 export function ComboPackReveal({
   machine,
   pulls,
@@ -107,7 +135,8 @@ export function ComboPackReveal({
   const onHeroDoneRef = useRef(onHeroRevealed);
   onHeroDoneRef.current = onHeroRevealed;
 
-  // Run the 6-stage video choreography automatically
+  // Run the video choreography automatically:
+  // tear strip -> cards burst out of the pouch -> settle in a fan -> flip L→R -> hero charge -> hero reveal
   useEffect(() => {
     if (startAtSummary) {
       setStage("summary");
@@ -124,24 +153,27 @@ export function ComboPackReveal({
       });
 
     const runSequence = async () => {
-      // Stage 1: Peel top strip off the foil booster pouch
+      // Stage 1: pouch squeezes, a glowing tear line cuts across, the top strip peels off
       setStage("peel");
       setFlippedCount(0);
       soundEngine.playPackTear();
-      await wait(turboMode ? 260 : 560);
+      await wait(turboMode ? 470 : 1000);
       if (cancelled) return;
 
-      // Stage 2: Face-down card stack rises out while pouch drops away
-      setStage("emerge");
-      soundEngine.playReelTick(0.8);
-      await wait(turboMode ? 280 : 600);
+      // Stage 2: cards blast out of the mouth, tumble in the air and land in a fan
+      setStage("burst");
+      soundEngine.playPackBurst();
+      const stagger = turboMode ? 40 : 85;
+      for (let i = 0; i < count; i++) {
+        timers.push(window.setTimeout(() => soundEngine.playReelTick(0.45 + i * 0.12), 140 + i * stagger));
+      }
+      await wait(turboMode ? 740 : 1320);
       if (cancelled) return;
 
       if (count > 1) {
-        // Stage 3: Spread into curved face-down fan
+        // Stage 3: short settle beat on the face-down fan
         setStage("fan");
-        soundEngine.playReelTick(0.6);
-        await wait(turboMode ? 230 : 500);
+        await wait(turboMode ? 90 : 220);
         if (cancelled) return;
 
         // Stage 4: Flip cards 0 .. N-2 sequentially left to right
@@ -152,6 +184,9 @@ export function ComboPackReveal({
           await wait(turboMode ? 140 : 320);
           if (cancelled) return;
         }
+      } else {
+        await wait(turboMode ? 60 : 160);
+        if (cancelled) return;
       }
 
       // Stage 5: Hero card (still face-down) zooms to center + electric rim charge
@@ -204,6 +239,7 @@ export function ComboPackReveal({
   );
 
   const heroColor = heroPull ? RARITY_COLORS[heroPull.card.rarity].border : "#C7F284";
+  const sparkColor = MACHINE_SPARK_COLORS[machine.config.id] || "#C7F284";
 
   const handleBuybackSelected = async () => {
     if (!selectedPull) return;
@@ -250,13 +286,35 @@ export function ComboPackReveal({
     return { x, y, rot, scale, z };
   };
 
-  const showPouch = stage === "peel" || stage === "emerge";
+  /** CSS variables that drive the "blast out of the pouch, tumble, land in the fan" keyframes. */
+  const getFlyVars = (idx: number): CSSProperties => {
+    const { x, y, rot, scale } = getFanTransform(idx, false);
+    const side = count === 1 ? 0 : (idx - (count - 1) / 2) / Math.max(1, (count - 1) / 2);
+    const vars: Record<string, string> = {
+      "--fx": `${x.toFixed(1)}px`,
+      "--fy": `${y.toFixed(1)}px`,
+      "--frot": `${rot.toFixed(1)}deg`,
+      "--fs": scale.toFixed(3),
+      "--ax": `${(x * 0.5 + side * 46).toFixed(1)}px`,
+      "--ay": `${(-(98 + (idx % 2) * 28) - Math.abs(side) * 10).toFixed(1)}px`,
+      "--arot": `${(rot * 2.2 + side * 26).toFixed(1)}deg`,
+      "--arx": `${16 + (idx % 2) * 10}deg`,
+      "--ary": `${(side * 24).toFixed(1)}deg`,
+      "--fly-delay": `${idx * (turboMode ? 40 : 85)}ms`,
+      "--fly-dur": turboMode ? "520ms" : "900ms",
+    };
+    return vars as CSSProperties;
+  };
+
+  const showPouch = stage === "peel" || stage === "burst";
   const showFan = stage !== "peel";
+  const isHeroStage = stage === "hero-charge" || stage === "hero-reveal";
 
   return (
     <div
       className="relative w-full min-h-[340px] flex flex-col items-center justify-center"
-      style={{ "--hero-glow": heroColor } as React.CSSProperties}
+      data-turbo={turboMode ? "true" : "false"}
+      style={{ "--hero-glow": heroColor, "--pack-accent": sparkColor } as React.CSSProperties}
     >
       {/* Top-right Skip button during video choreography */}
       {stage !== "summary" && (
@@ -264,84 +322,31 @@ export function ComboPackReveal({
           type="button"
           onClick={handleSkip}
           data-testid="skip-reveal-btn"
-          className="absolute -top-2 right-0 z-40 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#11171D]/90 px-3 py-1 text-[11.5px] font-semibold text-slate-300 hover:text-white hover:border-[#C7F284]/50 cursor-pointer"
+          className="absolute -top-2 right-0 z-[70] inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#11171D]/90 px-3 py-1 text-[11.5px] font-semibold text-slate-300 hover:text-white hover:border-[#C7F284]/50 cursor-pointer"
         >
           <span>Skip</span>
           <FastForward size={12} />
         </button>
       )}
 
-      {/* STAGE 1 & 2: Foil Pouch Top Strip Peel -> Card Stack Emergence */}
-      {showPouch && (
+      <div className="relative w-full flex flex-col items-center">
+        {/* Card Fan Stage (also hosts the pouch overlay + burst effects) */}
         <div
-          className="relative flex items-center justify-center h-[320px] w-full"
-          data-testid="combo-stage-pouch"
-        >
-          {stage === "emerge" && (
-            <div className="combo-ray-burst pointer-events-none absolute w-[460px] h-[460px] rounded-full" />
-          )}
-
-          {/* Face-down card stack sliding upward out of the cut pouch */}
-          {stage === "emerge" && (
-            <div className="combo-stack-rise relative z-20 flex items-center justify-center">
-              {pulls.map((p, i) => (
-                <div
-                  key={p.pullId}
-                  className="absolute w-[172px] aspect-[5/7.4]"
-                  style={{
-                    transform: `translate3d(${(i - (count - 1) / 2) * 14}px, ${Math.abs(i - (count - 1) / 2) * 3}px, ${-i * 4}px) rotate(${(i - (count - 1) / 2) * 3.5}deg)`,
-                    zIndex: 30 - i,
-                  }}
-                >
-                  <SealPackCardBack edition={machine.config.theme} />
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Foil Pouch Wrapper (drops away cleanly in stage 2) */}
-          <div className={cn("relative z-30", stage === "emerge" && "combo-pouch-drop")}>
-            <div className="relative">
-              {stage === "peel" && (
-                <>
-                  <div className="pack-tear-beam" aria-hidden="true" />
-                  <div className="pack-top-peel absolute -top-1 inset-x-0 h-6 z-30 rounded-t-[16px] bg-gradient-to-r from-white/25 via-emerald-300/35 to-white/20 border-b border-white/40 pointer-events-none" />
-                </>
-              )}
-              <FoilPackArt
-                machineId={machine.config.id}
-                priceUsdc={machine.config.packPriceUsdc * count}
-                quantity={count}
-                size="rip"
-                tearing={stage === "peel"}
-              />
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* STAGE 3–6 & SUMMARY: Fan -> Left-to-Right Flip -> Center Hero Charge & Flip -> Final Interactive Fan */}
-      {showFan && (
-        <div
+          data-testid="combo-card-fan"
           className={cn(
-            "relative w-full flex flex-col items-center",
-            stage === "emerge" && "opacity-0 pointer-events-none h-0 overflow-hidden",
+            "combo-fan-stage relative w-full flex items-center justify-center",
+            isHeroStage ? "h-[365px]" : "h-[330px]",
+            stage === "burst" && "combo-impact-shake",
           )}
         >
-          {/* Card Fan Stage */}
-          <div
-            data-testid="combo-card-fan"
-            className={cn(
-              "relative w-full flex items-center justify-center",
-              stage === "hero-charge" || stage === "hero-reveal" ? "h-[365px]" : "h-[330px]",
-            )}
-          >
-            {pulls.map((pull, idx) => {
+          {showFan &&
+            pulls.map((pull, idx) => {
               const isHero = idx === heroIndex;
               const isFlipped = idx < flippedCount;
               const isSelected = idx === selectedIndex && stage === "summary";
-              const isHeroSpotlight = isHero && (stage === "hero-charge" || stage === "hero-reveal");
-              const dimmedForHero = !isHero && (stage === "hero-charge" || stage === "hero-reveal");
+              const isHeroSpotlight = isHero && isHeroStage;
+              const dimmedForHero = !isHero && isHeroStage;
+              const isFlying = stage === "burst";
 
               const { x, y, rot, scale, z } = getFanTransform(idx, stage === "summary");
 
@@ -367,12 +372,14 @@ export function ComboPackReveal({
                     "absolute transition-[transform,opacity,filter] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]",
                     count === 1 ? "w-[200px]" : "w-[172px]",
                     stage === "summary" && "cursor-pointer",
+                    isFlying && "combo-card-fly",
                   )}
                   style={{
                     transform,
                     zIndex: isHeroSpotlight ? 90 : isSelected ? 70 : z,
                     opacity: dimmedForHero ? 0.28 : 1,
                     filter: dimmedForHero ? "blur(1.8px) brightness(0.65)" : undefined,
+                    ...(isFlying ? getFlyVars(idx) : null),
                   }}
                 >
                   {/* Dramatic Hero Explosion Flash */}
@@ -420,141 +427,196 @@ export function ComboPackReveal({
                 </div>
               );
             })}
-          </div>
 
-          {/* Summary Bar & Batch Actions (Visible once choreography finishes or Skipped) */}
-          {stage === "summary" && selectedPull && (
+          {/* Burst FX: light beam + glitter shooting out of the torn mouth */}
+          {stage === "burst" && (
+            <div className="pointer-events-none absolute inset-0 z-[55]" aria-hidden="true">
+              <div className="combo-mouth-beam" style={{ top: `calc(50% + ${MOUTH_OFFSET_PX}px)` }} />
+              <div
+                className="combo-ray-burst absolute left-1/2 w-[460px] h-[460px] rounded-full"
+                style={{ top: `calc(50% + ${MOUTH_OFFSET_PX}px)`, marginLeft: -230, marginTop: -230 }}
+              />
+              {BURST_SPARKS.map((sp, i) => (
+                <span
+                  key={i}
+                  className="combo-spark"
+                  style={
+                    {
+                      left: "50%",
+                      top: `calc(50% + ${MOUTH_OFFSET_PX}px)`,
+                      width: sp.size,
+                      height: sp.size,
+                      "--sx": `${sp.sx.toFixed(1)}px`,
+                      "--sy": `${sp.sy.toFixed(1)}px`,
+                      "--sd": `${turboMode ? Math.round(sp.dur * 0.6) : sp.dur}ms`,
+                      "--sdelay": `${turboMode ? Math.round(sp.delay * 0.5) : sp.delay}ms`,
+                      "--spark-color": sparkColor,
+                    } as CSSProperties
+                  }
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Candy-wrapper pouch: squeezes, tears open, then collapses away while the cards fly out */}
+          {showPouch && (
             <div
-              data-testid="reel-revealed-spotlight"
-              className="stat-reveal relative z-30 mt-3 w-full rounded-2xl border border-white/10 bg-[#0C1116]/92 p-4 backdrop-blur-md"
+              className="pointer-events-none absolute inset-0 z-[60] flex items-center justify-center"
+              data-testid="combo-stage-pouch"
             >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="mono text-[10.5px] font-semibold tracking-wider text-sky-400 uppercase">
-                    {count > 1 ? `CARD ${selectedIndex + 1} OF ${count} · ` : ""}
-                    ARC TX #{selectedPull.arcPayment.blockNumber} →{" "}
-                    {selectedPull.walrusPullProof?.mode === "live_walrus_morse"
-                      ? "WALRUS REVEAL VERIFIED"
-                      : "ANCHORING WALRUS PROOF"}
-                  </div>
-                  <div className="mt-0.5 flex items-baseline gap-2.5 flex-wrap">
-                    <h3 className="m-0 text-[18px] font-bold text-white">{selectedPull.card.name}</h3>
-                    <span className="mono text-[12px] text-[#C7F284] font-semibold">
-                      ${selectedPull.card.fmvUsdc.toFixed(2)} FMV
-                    </span>
-                    <span className="mono text-[11.5px] text-amber-400">
-                      (Buyback ${selectedPull.buybackValueUsdc.toFixed(4)})
-                    </span>
-                  </div>
-                </div>
-
-                {count > 1 && (
-                  <div className="flex items-center gap-3 rounded-xl border border-white/[0.07] bg-[#090D10] px-3.5 py-2">
-                    <div>
-                      <div className="text-[10px] text-slate-400">Combo Value</div>
-                      <div className="mono text-[13.5px] font-bold text-white">
-                        ${totalFmv.toFixed(2)} USDC
-                      </div>
-                    </div>
-                    <div className="h-6 w-px bg-white/10" />
-                    <div>
-                      <div className="text-[10px] text-slate-400">All Buyback</div>
-                      <div className="mono text-[13.5px] font-bold text-amber-400">
-                        ${ownedPulls.length > 0 ? totalOwnedBuyback.toFixed(4) : totalSettledBuyback.toFixed(4)}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Buyback Settled Banner (when selected OR whole combo bought back) */}
-              {(selectedPull.status === "BOUGHT_BACK" || (count > 1 && ownedPulls.length === 0)) &&
-              (selectedPull.arcBuyback || boughtBackPulls[0]?.arcBuyback) ? (
-                <div
-                  data-testid="buyback-settled-banner"
-                  className="mt-3 rounded-xl border border-emerald-500/40 bg-emerald-500/12 px-3.5 py-2.5 text-[12px] flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div className="flex items-center gap-1.5 font-bold text-emerald-300">
-                    <Check size={14} />
-                    <span>
-                      Instant Buyback Settled: +$
-                      {(
-                        (selectedPull.arcBuyback?.amountUsdc && count === 1
-                          ? selectedPull.arcBuyback.amountUsdc
-                          : boughtBackPulls.length > 1
-                            ? boughtBackPulls[0].arcBuyback?.amountUsdc || totalSettledBuyback
-                            : selectedPull.arcBuyback?.amountUsdc) ?? totalSettledBuyback
-                      ).toFixed(4)}{" "}
-                      USDC on Arc
-                    </span>
-                  </div>
-                  <a
-                    href={(selectedPull.arcBuyback || boughtBackPulls[0]?.arcBuyback)?.explorerUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="tx-link inline-flex items-center gap-1"
-                  >
-                    ArcScan Buyback Tx <ExternalLink size={11} />
-                  </a>
-                </div>
-              ) : null}
-
-              {errMsg ? <div className="mt-2 text-[12px] text-rose-300">{errMsg}</div> : null}
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                {count > 1 && ownedPulls.length > 1 && (
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={handleBuybackAll}
-                    data-testid="instant-buyback-all-btn"
-                    className="btn btn-gold btn-sm"
-                  >
-                    <Sparkles size={14} />
-                    <span>
-                      {busyAction === "batch"
-                        ? "Settling Combo Payout..."
-                        : `Instant Buyback All (${ownedPulls.length}) · $${totalOwnedBuyback.toFixed(4)}`}
-                    </span>
-                  </button>
-                )}
-
-                {selectedPull.status === "OWNED" && (
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={handleBuybackSelected}
-                    data-testid="instant-buyback-btn"
-                    className={cn("btn btn-sm", count === 1 || ownedPulls.length === 1 ? "btn-gold" : "")}
-                  >
-                    <Coins size={14} />
-                    <span>
-                      {busyAction === "one"
-                        ? "Settling..."
-                        : `Instant Buyback · $${selectedPull.buybackValueUsdc.toFixed(4)}`}
-                    </span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => onOpenProof(selectedPull.pullId)}
-                  data-testid="verify-pull-proof-btn"
-                  className="btn btn-sm"
-                >
-                  <ShieldCheck size={14} className="text-emerald-400" />
-                  <span>Verify Unrigged Proof</span>
-                </button>
-
-                <button type="button" onClick={onResetToIdle} className="btn btn-primary btn-sm ml-auto">
-                  <RotateCcw size={13} />
-                  <span>{count > 1 ? "Rip Another Combo" : "Rip Another Pack"}</span>
-                </button>
+              <div
+                className={cn(stage === "burst" && "combo-pouch-collapse")}
+                style={
+                  {
+                    "--collapse-delay": turboMode ? "170ms" : "380ms",
+                    "--collapse-dur": turboMode ? "380ms" : "640ms",
+                  } as CSSProperties
+                }
+              >
+                <FoilPackArt
+                  machineId={machine.config.id}
+                  priceUsdc={machine.config.packPriceUsdc * count}
+                  quantity={count}
+                  size="rip"
+                  state={stage === "peel" ? "tear" : "opened"}
+                />
               </div>
             </div>
           )}
         </div>
-      )}
+
+        {/* Summary Bar & Batch Actions (Visible once choreography finishes or Skipped) */}
+        {stage === "summary" && selectedPull && (
+          <div
+            data-testid="reel-revealed-spotlight"
+            className="stat-reveal relative z-30 mt-3 w-full rounded-2xl border border-white/10 bg-[#0C1116]/92 p-4 backdrop-blur-md"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="mono text-[10.5px] font-semibold tracking-wider text-sky-400 uppercase">
+                  {count > 1 ? `CARD ${selectedIndex + 1} OF ${count} · ` : ""}
+                  ARC TX #{selectedPull.arcPayment.blockNumber} →{" "}
+                  {selectedPull.walrusPullProof?.mode === "live_walrus_morse"
+                    ? "WALRUS REVEAL VERIFIED"
+                    : "ANCHORING WALRUS PROOF"}
+                </div>
+                <div className="mt-0.5 flex items-baseline gap-2.5 flex-wrap">
+                  <h3 className="m-0 text-[18px] font-bold text-white">{selectedPull.card.name}</h3>
+                  <span className="mono text-[12px] text-[#C7F284] font-semibold">
+                    ${selectedPull.card.fmvUsdc.toFixed(2)} FMV
+                  </span>
+                  <span className="mono text-[11.5px] text-amber-400">
+                    (Buyback ${selectedPull.buybackValueUsdc.toFixed(4)})
+                  </span>
+                </div>
+              </div>
+
+              {count > 1 && (
+                <div className="flex items-center gap-3 rounded-xl border border-white/[0.07] bg-[#090D10] px-3.5 py-2">
+                  <div>
+                    <div className="text-[10px] text-slate-400">Combo Value</div>
+                    <div className="mono text-[13.5px] font-bold text-white">
+                      ${totalFmv.toFixed(2)} USDC
+                    </div>
+                  </div>
+                  <div className="h-6 w-px bg-white/10" />
+                  <div>
+                    <div className="text-[10px] text-slate-400">All Buyback</div>
+                    <div className="mono text-[13.5px] font-bold text-amber-400">
+                      ${ownedPulls.length > 0 ? totalOwnedBuyback.toFixed(4) : totalSettledBuyback.toFixed(4)}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Buyback Settled Banner (when selected OR whole combo bought back) */}
+            {(selectedPull.status === "BOUGHT_BACK" || (count > 1 && ownedPulls.length === 0)) &&
+            (selectedPull.arcBuyback || boughtBackPulls[0]?.arcBuyback) ? (
+              <div
+                data-testid="buyback-settled-banner"
+                className="mt-3 rounded-xl border border-emerald-500/40 bg-emerald-500/12 px-3.5 py-2.5 text-[12px] flex flex-wrap items-center justify-between gap-2"
+              >
+                <div className="flex items-center gap-1.5 font-bold text-emerald-300">
+                  <Check size={14} />
+                  <span>
+                    Instant Buyback Settled: +$
+                    {(
+                      (selectedPull.arcBuyback?.amountUsdc && count === 1
+                        ? selectedPull.arcBuyback.amountUsdc
+                        : boughtBackPulls.length > 1
+                          ? boughtBackPulls[0].arcBuyback?.amountUsdc || totalSettledBuyback
+                          : selectedPull.arcBuyback?.amountUsdc) ?? totalSettledBuyback
+                    ).toFixed(4)}{" "}
+                    USDC on Arc
+                  </span>
+                </div>
+                <a
+                  href={(selectedPull.arcBuyback || boughtBackPulls[0]?.arcBuyback)?.explorerUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="tx-link inline-flex items-center gap-1"
+                >
+                  ArcScan Buyback Tx <ExternalLink size={11} />
+                </a>
+              </div>
+            ) : null}
+
+            {errMsg ? <div className="mt-2 text-[12px] text-rose-300">{errMsg}</div> : null}
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {count > 1 && ownedPulls.length > 1 && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={handleBuybackAll}
+                  data-testid="instant-buyback-all-btn"
+                  className="btn btn-gold btn-sm"
+                >
+                  <Sparkles size={14} />
+                  <span>
+                    {busyAction === "batch"
+                      ? "Settling Combo Payout..."
+                      : `Instant Buyback All (${ownedPulls.length}) · $${totalOwnedBuyback.toFixed(4)}`}
+                  </span>
+                </button>
+              )}
+
+              {selectedPull.status === "OWNED" && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={handleBuybackSelected}
+                  data-testid="instant-buyback-btn"
+                  className={cn("btn btn-sm", count === 1 || ownedPulls.length === 1 ? "btn-gold" : "")}
+                >
+                  <Coins size={14} />
+                  <span>
+                    {busyAction === "one"
+                      ? "Settling..."
+                      : `Instant Buyback · $${selectedPull.buybackValueUsdc.toFixed(4)}`}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => onOpenProof(selectedPull.pullId)}
+                data-testid="verify-pull-proof-btn"
+                className="btn btn-sm"
+              >
+                <ShieldCheck size={14} className="text-emerald-400" />
+                <span>Verify Unrigged Proof</span>
+              </button>
+
+              <button type="button" onClick={onResetToIdle} className="btn btn-primary btn-sm ml-auto">
+                <RotateCcw size={13} />
+                <span>{count > 1 ? "Rip Another Combo" : "Rip Another Pack"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

@@ -1,97 +1,326 @@
+import type { CSSProperties } from "react";
 import type { MachineSummary } from "../services/api";
 import { cn } from "../utils/cn";
 
 type MachineId = MachineSummary["config"]["id"];
 
+export type PackState = "idle" | "charge" | "tear" | "opened";
+
 interface PackVisualTheme {
+  art: string;
   shellBg: string;
   crimpBg: string;
   accent: string;
   secondary: string;
+  light: string;
+  deep: string;
   label: string;
   editionTag: string;
 }
 
 const PACK_VISUALS: Record<MachineId, PackVisualTheme> = {
   spark: {
-    shellBg:
-      "linear-gradient(155deg, #062825 0%, #0d4b42 36%, #0c7465 56%, #08302c 78%, #041918 100%)",
+    art: "/packs/spark.jpg",
+    shellBg: "linear-gradient(155deg, #062825 0%, #0d4b42 36%, #0c7465 56%, #08302c 78%, #041918 100%)",
     crimpBg:
-      "linear-gradient(180deg, rgba(255,255,255,0.28) 0%, rgba(16,185,129,0.22) 50%, rgba(0,0,0,0.45) 100%)",
+      "linear-gradient(180deg, #d9fff1 0%, #5ee9b5 38%, #0f766e 74%, #04302b 100%)",
     accent: "#34d399",
     secondary: "#22d3ee",
+    light: "#b6fbe3",
+    deep: "#0f9d78",
     label: "SPARK",
     editionTag: "CYBER RELICS",
   },
   nova: {
-    shellBg:
-      "linear-gradient(155deg, #081c3a 0%, #153e7a 36%, #2563eb 54%, #102a56 76%, #050f24 100%)",
+    art: "/packs/nova.jpg",
+    shellBg: "linear-gradient(155deg, #081c3a 0%, #153e7a 36%, #2563eb 54%, #102a56 76%, #050f24 100%)",
     crimpBg:
-      "linear-gradient(180deg, rgba(255,255,255,0.32) 0%, rgba(56,189,248,0.26) 50%, rgba(0,0,0,0.48) 100%)",
+      "linear-gradient(180deg, #e8f4ff 0%, #7cc4ff 38%, #1d4ed8 74%, #0a1840 100%)",
     accent: "#38bdf8",
     secondary: "#a78bfa",
+    light: "#d4ecff",
+    deep: "#2563eb",
     label: "NOVA",
     editionTag: "MECHA SERIES",
   },
   sovereign: {
-    shellBg:
-      "linear-gradient(155deg, #271604 0%, #6b3f07 34%, #d97706 52%, #522d04 75%, #160c02 100%)",
+    art: "/packs/sovereign.jpg",
+    shellBg: "linear-gradient(155deg, #271604 0%, #6b3f07 34%, #d97706 52%, #522d04 75%, #160c02 100%)",
     crimpBg:
-      "linear-gradient(180deg, rgba(254,243,199,0.42) 0%, rgba(245,158,11,0.32) 50%, rgba(0,0,0,0.5) 100%)",
+      "linear-gradient(180deg, #fff6d6 0%, #fcd34d 38%, #b45309 74%, #2c1604 100%)",
     accent: "#fbbf24",
-    secondary: "#c7f284",
+    secondary: "#fde68a",
+    light: "#fff1b8",
+    deep: "#c2750a",
     label: "SOVEREIGN",
     editionTag: "GRAIL ARCHIVE",
   },
 };
 
-function renderCrestSvg(machineId: MachineId, accent: string, secondary: string) {
-  if (machineId === "sovereign") {
-    return (
-      <svg viewBox="0 0 120 120" className="w-full h-full drop-shadow-[0_4px_14px_rgba(245,158,11,0.5)]" aria-hidden="true">
-        <defs>
-          <radialGradient id="crest-sov" cx="50%" cy="45%" r="55%">
-            <stop offset="0%" stopColor={accent} stopOpacity="0.65" />
-            <stop offset="100%" stopColor="transparent" />
-          </radialGradient>
-        </defs>
-        <circle cx="60" cy="60" r="52" fill="url(#crest-sov)" />
-        <polygon points="60,14 96,42 82,92 38,92 24,42" fill="rgba(12,8,2,0.72)" stroke={accent} strokeWidth="2.4" />
-        <path d="M36 74 L42 42 L60 56 L78 42 L84 74 Z" fill={accent} fillOpacity="0.88" stroke="#fff7ed" strokeWidth="1.2" />
-        <circle cx="60" cy="30" r="5" fill={secondary} />
-      </svg>
-    );
+/* ---------------------------------------------------------------------------
+ * Candy-sachet silhouette: serrated crimped teeth on the top & bottom, puffy
+ * pillow sides, and a jagged tear line (TEAR_Y) used to split the pouch into a
+ * flying "strip" and the open "body" when the pack is ripped.
+ * ------------------------------------------------------------------------- */
+const TOP_AMP = 2.0;
+const TEAR_Y = 12.5;
+const TEETH = 18;
+const JAG_TEETH = 22;
+const JAG_AMP = 1.15;
+
+const fmt = (x: number, y: number) => `${x.toFixed(2)}% ${y.toFixed(2)}%`;
+
+function edgeInset(y: number): number {
+  const k = Math.sin(Math.PI * Math.min(1, Math.max(0, y / 100)));
+  return 3.6 * (1 - Math.pow(k, 0.5));
+}
+const leftX = (y: number) => edgeInset(y);
+const rightX = (y: number) => 100 - edgeInset(y);
+
+function topTeeth(): string[] {
+  const xl = leftX(0);
+  const xr = rightX(0);
+  const pts: string[] = [];
+  for (let i = 0; i <= TEETH; i++) {
+    pts.push(fmt(xl + ((xr - xl) * i) / TEETH, i % 2 === 0 ? 0 : TOP_AMP));
   }
-  if (machineId === "nova") {
-    return (
-      <svg viewBox="0 0 120 120" className="w-full h-full drop-shadow-[0_4px_14px_rgba(56,189,248,0.5)]" aria-hidden="true">
-        <defs>
-          <radialGradient id="crest-nova" cx="50%" cy="45%" r="55%">
-            <stop offset="0%" stopColor={accent} stopOpacity="0.6" />
-            <stop offset="100%" stopColor="transparent" />
-          </radialGradient>
-        </defs>
-        <circle cx="60" cy="60" r="52" fill="url(#crest-nova)" />
-        <polygon points="60,12 94,38 84,88 60,104 36,88 26,38" fill="rgba(6,16,38,0.78)" stroke={accent} strokeWidth="2.2" />
-        <polygon points="60,24 78,44 70,76 60,88 50,76 42,44" fill={secondary} fillOpacity="0.24" stroke="#e0f2fe" strokeWidth="1.3" />
-        <circle cx="60" cy="56" r="10" fill="#fff" />
-        <circle cx="60" cy="56" r="5" fill={accent} />
-      </svg>
-    );
+  return pts;
+}
+
+function bottomTeeth(): string[] {
+  const xl = leftX(100);
+  const xr = rightX(100);
+  const pts: string[] = [];
+  for (let i = 0; i <= TEETH; i++) {
+    pts.push(fmt(xr - ((xr - xl) * i) / TEETH, i % 2 === 0 ? 100 : 100 - TOP_AMP));
   }
+  return pts;
+}
+
+function rightSide(y0: number, y1: number): string[] {
+  const pts: string[] = [];
+  for (let y = y0; y < y1; y += 3) pts.push(fmt(rightX(y), y));
+  pts.push(fmt(rightX(y1), y1));
+  return pts;
+}
+
+function leftSide(y1: number, y0: number): string[] {
+  const pts: string[] = [];
+  for (let y = y1; y > y0; y -= 3) pts.push(fmt(leftX(y), y));
+  pts.push(fmt(leftX(y0), y0));
+  return pts;
+}
+
+function jagEdge(): string[] {
+  const xl = leftX(TEAR_Y);
+  const xr = rightX(TEAR_Y);
+  const pts: string[] = [];
+  for (let i = 0; i <= JAG_TEETH; i++) {
+    pts.push(fmt(xl + ((xr - xl) * i) / JAG_TEETH, TEAR_Y + (i % 2 === 0 ? -JAG_AMP : JAG_AMP)));
+  }
+  return pts;
+}
+
+const CLIP_FULL = `polygon(${[
+  ...topTeeth(),
+  ...rightSide(TOP_AMP, 100 - TOP_AMP),
+  ...bottomTeeth(),
+  ...leftSide(100 - TOP_AMP, TOP_AMP),
+].join(", ")})`;
+
+const CLIP_STRIP = `polygon(${[
+  ...topTeeth(),
+  ...rightSide(TOP_AMP, TEAR_Y),
+  ...jagEdge().reverse(),
+  ...leftSide(TEAR_Y, TOP_AMP),
+].join(", ")})`;
+
+const CLIP_BODY = `polygon(${[
+  ...jagEdge(),
+  ...rightSide(TEAR_Y, 100 - TOP_AMP),
+  ...bottomTeeth(),
+  ...leftSide(100 - TOP_AMP, TEAR_Y),
+].join(", ")})`;
+
+/** Same silhouette as the pouch; used to mask overlays (e.g. carousel depth shade). */
+export const PACK_SILHOUETTE_CLIP = CLIP_FULL;
+
+function PackFace({
+  vis,
+  machineId,
+  priceUsdc,
+  quantity,
+  size,
+  shimmer,
+}: {
+  vis: PackVisualTheme;
+  machineId: MachineId;
+  priceUsdc: number;
+  quantity: number;
+  size: "thumb" | "stage" | "rip";
+  shimmer: boolean;
+}) {
+  const isThumb = size === "thumb";
+  const isRip = size === "rip";
+
+  const titleSize = isThumb ? "text-[11px]" : isRip ? "text-[35px]" : "text-[29px]";
+  const subSize = isRip ? "text-[13px]" : "text-[11px]";
+
+  const titleStyle: CSSProperties = {
+    backgroundImage: `linear-gradient(180deg, #ffffff 0%, ${vis.light} 40%, ${vis.deep} 56%, ${vis.light} 100%)`,
+    WebkitBackgroundClip: "text",
+    backgroundClip: "text",
+    color: "transparent",
+    WebkitTextStroke: isThumb ? "0.4px rgba(0,0,0,0.7)" : "1.1px rgba(2,6,12,0.78)",
+    filter: `drop-shadow(0 2px 0 rgba(0,0,0,0.65)) drop-shadow(0 0 10px ${vis.accent}88)`,
+    transform: "skewX(-8deg)",
+  };
+
   return (
-    <svg viewBox="0 0 120 120" className="w-full h-full drop-shadow-[0_4px_14px_rgba(52,211,153,0.48)]" aria-hidden="true">
-      <defs>
-        <radialGradient id="crest-spark" cx="50%" cy="45%" r="55%">
-          <stop offset="0%" stopColor={accent} stopOpacity="0.58" />
-          <stop offset="100%" stopColor="transparent" />
-        </radialGradient>
-      </defs>
-      <circle cx="60" cy="60" r="52" fill="url(#crest-spark)" />
-      <rect x="28" y="28" width="64" height="64" rx="14" transform="rotate(45 60 60)" fill="rgba(4,24,22,0.8)" stroke={accent} strokeWidth="2.4" />
-      <circle cx="60" cy="60" r="20" fill="none" stroke={secondary} strokeWidth="2" />
-      <path d="M64 38 L47 62 L59 62 L55 82 L74 56 L62 56 Z" fill="#ecfdf5" stroke={accent} strokeWidth="1" />
-    </svg>
+    <div className="absolute inset-0 overflow-hidden" style={{ background: vis.shellBg }}>
+      {/* Key art */}
+      <img
+        src={vis.art}
+        alt=""
+        draggable={false}
+        className="absolute inset-0 h-full w-full object-cover select-none pointer-events-none"
+        style={{ objectPosition: "50% 28%" }}
+      />
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          background:
+            "linear-gradient(180deg, rgba(0,0,0,0.22) 0%, transparent 26%, transparent 50%, rgba(2,6,10,0.82) 88%, rgba(2,6,10,0.92) 100%)",
+        }}
+      />
+
+      {/* Crinkled mylar foil */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          mixBlendMode: "overlay",
+          opacity: 0.95,
+          backgroundImage: [
+            "linear-gradient(104deg, transparent 0 8%, rgba(255,255,255,0.26) 11%, transparent 15% 31%, rgba(0,0,0,0.3) 36%, transparent 41% 58%, rgba(255,255,255,0.2) 63%, transparent 68% 84%, rgba(0,0,0,0.28) 90%, transparent 95%)",
+            "linear-gradient(84deg, transparent 0 20%, rgba(255,255,255,0.14) 24%, transparent 29% 70%, rgba(255,255,255,0.16) 76%, transparent 80%)",
+            "repeating-linear-gradient(0deg, rgba(255,255,255,0.04) 0 1px, transparent 1px 5px)",
+          ].join(", "),
+        }}
+      />
+
+      {/* Iridescent holo wash */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          mixBlendMode: "screen",
+          opacity: 0.22,
+          backgroundImage: `linear-gradient(118deg, transparent 18%, ${vis.accent} 36%, ${vis.secondary} 50%, #ffffff 56%, transparent 78%)`,
+        }}
+      />
+
+      {/* Pillow puff shading on the sides */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          background:
+            "linear-gradient(90deg, rgba(0,0,0,0.62) 0%, rgba(0,0,0,0) 13%, rgba(0,0,0,0) 87%, rgba(0,0,0,0.62) 100%)",
+        }}
+      />
+
+      {/* Top crimp */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-x-0 top-0"
+        style={{
+          height: "7.5%",
+          backgroundImage: `repeating-linear-gradient(90deg, rgba(255,255,255,0.6) 0 1.3px, rgba(0,0,0,0.38) 1.3px 3.4px), ${vis.crimpBg}`,
+          boxShadow: "inset 0 -1px 0 rgba(0,0,0,0.45)",
+        }}
+      />
+
+      {/* Bottom crimp */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-x-0 bottom-0"
+        style={{
+          height: "7.5%",
+          backgroundImage: `repeating-linear-gradient(90deg, rgba(255,255,255,0.6) 0 1.3px, rgba(0,0,0,0.38) 1.3px 3.4px), ${vis.crimpBg}`,
+          boxShadow: "inset 0 1px 0 rgba(0,0,0,0.45)",
+        }}
+      />
+
+      {/* Brand row */}
+      {!isThumb && (
+        <div className="absolute inset-x-[9%] flex items-center justify-between" style={{ top: "9.2%" }}>
+          <span className="mono text-[8.5px] font-bold tracking-[0.2em] text-white/85 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+            SEALPACK
+          </span>
+          <span
+            className="mono rounded-[5px] px-1.5 py-[1px] text-[8px] font-bold tracking-wider"
+            style={{
+              background: "rgba(0,0,0,0.55)",
+              color: vis.accent,
+              border: `1px solid ${vis.accent}66`,
+            }}
+          >
+            {quantity > 1 ? `${quantity} SLABS` : "1 SLAB"}
+          </span>
+        </div>
+      )}
+
+      {/* Title plaque */}
+      <div
+        className="absolute inset-x-[8%] flex flex-col items-center"
+        style={{ bottom: isThumb ? "10%" : "10.5%" }}
+      >
+        <div
+          className={cn("font-black italic uppercase leading-[0.92] tracking-[-0.02em]", titleSize)}
+          style={titleStyle}
+        >
+          {vis.label}
+        </div>
+        {!isThumb && (
+          <div
+            className={cn("mt-0.5 flex items-center gap-1.5 font-black italic tracking-[0.34em] text-white", subSize)}
+            style={{ textShadow: `0 1px 0 rgba(0,0,0,0.8), 0 0 8px ${vis.accent}` }}
+          >
+            <span style={{ color: vis.accent }}>◆</span>
+            <span>PACK</span>
+            <span style={{ color: vis.accent }}>◆</span>
+          </div>
+        )}
+        {!isThumb && (
+          <div
+            className="mono mt-1.5 w-full rounded-[3px] py-[2.5px] text-center text-[8px] font-bold tracking-[0.08em] text-white/90 uppercase whitespace-nowrap"
+            style={{
+              background: "linear-gradient(180deg, rgba(8,16,36,0.92), rgba(2,6,14,0.95))",
+              border: `1px solid ${vis.accent}55`,
+              boxShadow: `inset 0 1px 0 rgba(255,255,255,0.14), 0 0 10px ${vis.accent}33`,
+            }}
+          >
+            {quantity > 1 ? `${quantity} graded cards` : "1 graded card"} · ${priceUsdc.toFixed(2)}
+          </div>
+        )}
+      </div>
+
+      {/* Glossy specular streak */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          mixBlendMode: "screen",
+          opacity: 0.62,
+          background:
+            "linear-gradient(112deg, rgba(255,255,255,0.42) 0%, rgba(255,255,255,0.1) 18%, transparent 34%, transparent 70%, rgba(255,255,255,0.12) 92%)",
+        }}
+      />
+
+      {shimmer && <div className="pack-shimmer-sweep" aria-hidden="true" data-machine={machineId} />}
+    </div>
   );
 }
 
@@ -102,6 +331,7 @@ export function FoilPackArt({
   size = "stage",
   shimmer = false,
   tearing = false,
+  state,
   className,
 }: {
   machineId: MachineId;
@@ -109,120 +339,81 @@ export function FoilPackArt({
   quantity?: number;
   size?: "thumb" | "stage" | "rip";
   shimmer?: boolean;
+  /** @deprecated use state="tear" */
   tearing?: boolean;
+  state?: PackState;
   className?: string;
 }) {
   const vis = PACK_VISUALS[machineId] || PACK_VISUALS.spark;
+  const resolvedState: PackState = state ?? (tearing ? "tear" : "idle");
   const isThumb = size === "thumb";
   const isRip = size === "rip";
 
   const dims = isThumb
-    ? "w-[74px] h-[104px] rounded-[10px]"
+    ? "w-[74px] h-[104px]"
     : isRip
-      ? "w-[216px] h-[310px] rounded-[16px]"
-      : "w-[178px] h-[256px] rounded-[14px]";
+      ? "w-[216px] h-[310px]"
+      : "w-[178px] h-[256px]";
 
-  const crimpH = isThumb ? "h-[9px]" : "h-[16px]";
+  const split = resolvedState === "tear" || resolvedState === "opened";
+  const face = (
+    <PackFace
+      vis={vis}
+      machineId={machineId}
+      priceUsdc={priceUsdc}
+      quantity={quantity}
+      size={size}
+      shimmer={shimmer && !split}
+    />
+  );
 
   return (
     <div
       className={cn(
-        "relative select-none overflow-hidden flex flex-col justify-between border border-white/25",
-        "shadow-[inset_0_1px_0_rgba(255,255,255,0.4),0_20px_44px_-12px_rgba(0,0,0,0.85)]",
+        "pack-sachet relative select-none",
+        resolvedState === "tear" && "is-tearing",
+        resolvedState === "charge" && "is-charging",
         dims,
         className,
       )}
-      style={{ background: vis.shellBg }}
+      style={{ "--pack-accent": vis.accent, "--pack-secondary": vis.secondary } as CSSProperties}
     >
-      {/* Vertical Metallic Foil Sheen Ribs */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 opacity-35"
-        style={{
-          backgroundImage:
-            "linear-gradient(90deg, rgba(255,255,255,0.18) 0%, transparent 18%, rgba(0,0,0,0.28) 36%, rgba(255,255,255,0.22) 52%, transparent 68%, rgba(255,255,255,0.14) 88%, rgba(0,0,0,0.3) 100%)",
-        }}
-      />
-
-      {/* Active Shimmer Sweep */}
-      {shimmer && <div className="pack-shimmer-sweep" aria-hidden="true" />}
-
-      {/* Glowing Tear Beam */}
-      {tearing && <div className="pack-tear-beam" aria-hidden="true" />}
-
-      {/* Top Crimp Cap (flies off when tearing) */}
-      <div
-        className={cn(
-          "relative z-10 w-full border-b border-black/40 flex items-center justify-center",
-          crimpH,
-          tearing && "pack-cap-fly",
-        )}
-        style={{
-          backgroundImage: `repeating-linear-gradient(90deg, rgba(255,255,255,0.28) 0 2px, rgba(0,0,0,0.24) 2px 5px), ${vis.crimpBg}`,
-        }}
-      >
-        {!isThumb && (
-          <span className="mono text-[8px] font-bold tracking-[0.22em] text-white/75 uppercase">
-            SEALED · WALRUS
-          </span>
-        )}
-      </div>
-
-      {/* Center Pack Artwork & Foil Emblem */}
-      <div className={cn("relative z-10 flex-1 flex flex-col items-center justify-between", isThumb ? "px-1.5 py-2" : "px-3.5 py-4")}>
-        {!isThumb && (
-          <div className="w-full flex items-center justify-between text-[9px] mono font-semibold tracking-wider text-white/80">
-            <span>SEALPACK</span>
-            <span
-              className="px-1.5 py-0.5 rounded text-[8.5px] font-bold"
-              style={{ background: "rgba(0,0,0,0.45)", color: vis.accent, border: `1px solid ${vis.accent}55` }}
-            >
-              {quantity > 1 ? `${quantity} SLABS` : "1 SLAB"}
-            </span>
-          </div>
-        )}
-
-        <div className={cn("flex items-center justify-center", isThumb ? "w-9 h-9" : isRip ? "w-28 h-28" : "w-24 h-24")}>
-          {renderCrestSvg(machineId, vis.accent, vis.secondary)}
+      {!split && (
+        <div className="absolute inset-0" style={{ clipPath: CLIP_FULL }}>
+          {face}
         </div>
+      )}
 
-        <div className="w-full text-center">
+      {split && (
+        <>
+          {/* Light spilling out of the freshly torn mouth */}
           <div
-            className={cn(
-              "font-black tracking-tight text-white leading-none drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)]",
-              isThumb ? "text-[11px]" : isRip ? "text-[24px]" : "text-[20px]",
-            )}
-          >
-            {vis.label}
+            aria-hidden="true"
+            className="pack-mouth-glow absolute z-[4]"
+            style={{ top: `${TEAR_Y - 5}%`, left: "7%", right: "7%", height: "12%" }}
+          />
+
+          <div className="absolute inset-0 z-[2]" style={{ clipPath: CLIP_BODY }}>
+            {face}
           </div>
-          {!isThumb && (
-            <div className="mono text-[9.5px] font-semibold tracking-[0.16em] text-white/80 mt-1">
-              {vis.editionTag}
-            </div>
+
+          {resolvedState === "tear" && (
+            <>
+              <div
+                className="pack-strip-fly absolute inset-0 z-[5]"
+                style={{ clipPath: CLIP_STRIP, transformOrigin: `0% ${TEAR_Y}%` }}
+              >
+                {face}
+              </div>
+              <div
+                aria-hidden="true"
+                className="pack-tear-line absolute z-[6]"
+                style={{ top: `${TEAR_Y - 0.6}%`, left: "-5%", right: "-5%" }}
+              />
+            </>
           )}
-          <div
-            className={cn(
-              "mono inline-flex items-center justify-center rounded-full font-bold text-white mt-1.5",
-              isThumb ? "px-1.5 py-0.5 text-[9px]" : "px-2.5 py-0.5 text-[11px]",
-            )}
-            style={{
-              background: "rgba(0,0,0,0.52)",
-              border: `1px solid ${vis.accent}66`,
-            }}
-          >
-            ${priceUsdc.toFixed(2)} USDC
-          </div>
-        </div>
-      </div>
-
-      {/* Bottom Metallic Crimp Seal */}
-      <div
-        className={cn("relative z-10 w-full border-t border-white/20", crimpH)}
-        style={{
-          backgroundImage:
-            "repeating-linear-gradient(90deg, rgba(255,255,255,0.24) 0 2px, rgba(0,0,0,0.28) 2px 5px)",
-        }}
-      />
+        </>
+      )}
     </div>
   );
 }

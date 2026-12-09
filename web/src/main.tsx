@@ -16,6 +16,13 @@ import "./styles/index.css";
 
 const queryClient = new QueryClient();
 
+// DEV-only animation playground (tree-shaken from production builds): http://localhost:5175/?preview=pack-open
+const PackOpenPreview = import.meta.env.DEV
+  ? React.lazy(() => import("./dev/PackOpenPreview").then((m) => ({ default: m.PackOpenPreview })))
+  : null;
+const isPackPreview =
+  import.meta.env.DEV && new URLSearchParams(window.location.search).get("preview") === "pack-open";
+
 function RootBootstrap() {
   const [bootState, setBootState] = useState<{
     status: "loading" | "ready" | "error";
@@ -89,7 +96,13 @@ function RootBootstrap() {
           runtimeConfig={bootState.runtimeConfig}
           initialNetwork={bootState.initialNetwork}
         >
-          <App />
+          {isPackPreview && PackOpenPreview ? (
+            <React.Suspense fallback={null}>
+              <PackOpenPreview />
+            </React.Suspense>
+          ) : (
+            <App />
+          )}
           <Toaster position="bottom-right" richColors theme="dark" closeButton />
         </NetworkProvider>
       </QueryClientProvider>

@@ -127,6 +127,65 @@ class SoundEngine {
     this.playPackTear();
   }
 
+  /** Cue 2b: Foil "pop" + rising whoosh as the cards burst out of the torn pouch */
+  playPackBurst(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    // Low air pop
+    const pop = ctx.createOscillator();
+    const popGain = ctx.createGain();
+    pop.type = "sine";
+    pop.frequency.setValueAtTime(190, now);
+    pop.frequency.exponentialRampToValueAtTime(52, now + 0.16);
+    popGain.gain.setValueAtTime(0.2, now);
+    popGain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    pop.connect(popGain);
+    popGain.connect(ctx.destination);
+    pop.start(now);
+    pop.stop(now + 0.22);
+
+    // Rising whoosh
+    const size = Math.floor(ctx.sampleRate * 0.7);
+    const buffer = ctx.createBuffer(1, size, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < size; i++) {
+      const t = i / size;
+      data[i] = (Math.random() * 2 - 1) * Math.sin(Math.PI * Math.min(1, t * 1.15)) * (1 - t * 0.35);
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.setValueAtTime(500, now);
+    filter.frequency.exponentialRampToValueAtTime(4200, now + 0.55);
+    filter.Q.value = 0.9;
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(0.0001, now);
+    nGain.gain.exponentialRampToValueAtTime(0.13, now + 0.12);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.7);
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(ctx.destination);
+    noise.start(now);
+
+    // Glitter
+    [1318.5, 1568, 2093, 1760].forEach((freq, i) => {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      const t0 = now + 0.08 + i * 0.07;
+      o.type = "triangle";
+      o.frequency.setValueAtTime(freq, t0);
+      g.gain.setValueAtTime(0.045, t0);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.22);
+      o.connect(g);
+      g.connect(ctx.destination);
+      o.start(t0);
+      o.stop(t0 + 0.24);
+    });
+  }
+
   /** Cue 3: Crisp 3D card turn & magnetic slab snap */
   playCardFlip(): void {
     const ctx = this.ensureContext();
