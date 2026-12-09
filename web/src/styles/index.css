@@ -410,6 +410,39 @@
   }
 }
 
+@property --slab-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes slabTrail {
+  to {
+    --slab-angle: 360deg;
+  }
+}
+
+@keyframes slabSheenDrift {
+  from {
+    background-position: 0% 0;
+  }
+  to {
+    background-position: 100% 0;
+  }
+}
+
+@keyframes heroChargeSoft {
+  0%,
+  100% {
+    transform: scale(1.04);
+    box-shadow: 0 0 22px 2px rgba(255, 255, 255, 0.1);
+  }
+  50% {
+    transform: scale(1.065);
+    box-shadow: 0 0 30px 4px rgba(255, 255, 255, 0.18);
+  }
+}
+
 @keyframes comboCardRise {
   0% {
     opacity: 0;
@@ -1774,19 +1807,96 @@
     inset: 0;
     pointer-events: none;
     mix-blend-mode: screen;
-    opacity: 0.28;
-    background: linear-gradient(
+    opacity: 0.3;
+    background-size: 240% 100%;
+    background-position: 30% 0;
+  }
+
+  /* Foil is tinted by the card's own rarity: rare = cool blue, epic = violet/magenta, mythic = gold prism */
+  .collector-slab.rarity-rare .slab-foil-sheen {
+    opacity: 0.34;
+    background-image: linear-gradient(
       118deg,
-      transparent 16%,
-      rgba(56, 189, 248, 0.28) 36%,
-      rgba(199, 242, 132, 0.32) 48%,
-      rgba(245, 158, 11, 0.26) 60%,
-      transparent 80%
+      transparent 22%,
+      rgba(56, 189, 248, 0.38) 44%,
+      rgba(186, 230, 253, 0.44) 52%,
+      transparent 74%
+    );
+  }
+
+  .collector-slab.rarity-epic .slab-foil-sheen {
+    opacity: 0.4;
+    background-image: linear-gradient(
+      118deg,
+      transparent 14%,
+      rgba(168, 85, 247, 0.42) 34%,
+      rgba(236, 72, 153, 0.36) 48%,
+      rgba(56, 189, 248, 0.3) 62%,
+      transparent 82%
     );
   }
 
   .collector-slab.rarity-mythic .slab-foil-sheen {
-    opacity: 0.42;
+    opacity: 0.52;
+    background-image: linear-gradient(
+      118deg,
+      transparent 10%,
+      rgba(255, 214, 102, 0.46) 26%,
+      rgba(255, 120, 200, 0.32) 40%,
+      rgba(120, 255, 235, 0.34) 54%,
+      rgba(140, 160, 255, 0.34) 68%,
+      transparent 88%
+    );
+  }
+
+  .combo-fan-stage .slab-foil-sheen,
+  .collector-slab:hover .slab-foil-sheen {
+    animation: slabSheenDrift 4.8s ease-in-out infinite alternate;
+  }
+
+  /* Edge light that travels around epic / mythic slabs (visible while revealing or hovering) */
+  .slab-trail {
+    display: none;
+    position: absolute;
+    inset: 0;
+    z-index: 26;
+    border-radius: inherit;
+    padding: 2px;
+    pointer-events: none;
+    background: conic-gradient(
+      from var(--slab-angle),
+      transparent 0 58%,
+      color-mix(in srgb, var(--trail-color, #ffffff) 92%, transparent) 84%,
+      #ffffff 95%,
+      transparent 100%
+    );
+    -webkit-mask:
+      linear-gradient(#fff 0 0) content-box,
+      linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#fff 0 0) content-box,
+      linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+    animation: slabTrail 3.2s linear infinite;
+  }
+
+  .collector-slab.rarity-mythic .slab-trail {
+    animation-duration: 2.5s;
+    background: conic-gradient(
+      from var(--slab-angle),
+      transparent 0 48%,
+      #ffd36a 68%,
+      #ff5ad9 76%,
+      #5affea 84%,
+      #ffffff 94%,
+      transparent 100%
+    );
+  }
+
+  .combo-fan-stage .collector-slab .slab-trail,
+  .collector-slab:hover .slab-trail {
+    display: block;
   }
 
   .slab-card-caption {
@@ -2044,21 +2154,65 @@
     pointer-events: none;
     opacity: 0;
     transition: opacity 0.4s ease;
-    background: linear-gradient(
-      115deg,
-      transparent 15%,
-      #ff5ad9 30%,
-      #5affea 42%,
-      #fff27a 54%,
-      #7a8bff 66%,
-      transparent 82%
-    );
     background-size: 260% 100%;
     background-position: var(--hx, 50%) 0;
   }
 
-  .combo-holo.is-active {
-    opacity: 0.45;
+  /* Holo only exists on rare+ cards and is tinted to match the card */
+  .combo-holo.holo-rare {
+    background-image: linear-gradient(
+      115deg,
+      transparent 22%,
+      rgba(56, 189, 248, 0.9) 42%,
+      rgba(224, 242, 254, 0.95) 52%,
+      transparent 72%
+    );
+  }
+
+  .combo-holo.holo-epic {
+    background-image: linear-gradient(
+      115deg,
+      transparent 15%,
+      #a855f7 32%,
+      #ec4899 46%,
+      #38bdf8 60%,
+      transparent 80%
+    );
+  }
+
+  .combo-holo.holo-mythic {
+    background-image: linear-gradient(
+      115deg,
+      transparent 12%,
+      #ffd36a 26%,
+      #ff5ad9 38%,
+      #5affea 50%,
+      #7a8bff 62%,
+      #fff27a 74%,
+      transparent 88%
+    );
+  }
+
+  .combo-holo.holo-rare.is-active {
+    opacity: 0.3;
+  }
+
+  .combo-holo.holo-epic.is-active {
+    opacity: 0.4;
+  }
+
+  .combo-holo.holo-mythic.is-active {
+    opacity: 0.52;
+  }
+
+  /* Common / uncommon hero: calm, non-coloured charge */
+  .hero-charge-soft {
+    animation: heroChargeSoft 0.8s ease-in-out infinite;
+  }
+
+  .hero-flash-burst.is-soft {
+    inset: -10%;
+    filter: saturate(0.15) brightness(0.9);
   }
 
   .combo-ring {
@@ -2219,7 +2373,10 @@
     .combo-card-settle,
     .combo-card-lift,
     .combo-shine.is-on,
-    .combo-ring {
+    .combo-ring,
+    .slab-trail,
+    .slab-foil-sheen,
+    .hero-charge-soft {
       animation: none !important;
     }
 

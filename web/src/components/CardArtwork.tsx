@@ -15,10 +15,10 @@ export const RARITY_COLORS: Record<
     shortTag: "COMMON",
   },
   uncommon: {
-    border: "#10b981",
-    glow: "rgba(16,185,129,0.34)",
-    bg: "linear-gradient(165deg, #0b241d 0%, #071411 55%, #0e2e24 100%)",
-    labelBg: "#065f46",
+    border: "#5f9c88",
+    glow: "rgba(95,156,136,0.10)",
+    bg: "linear-gradient(165deg, #12201c 0%, #0b1311 55%, #121f1b 100%)",
+    labelBg: "#2f5a4c",
     tag: "UNCOMMON",
     shortTag: "UNCOMMON",
   },
@@ -46,6 +46,15 @@ export const RARITY_COLORS: Record<
     tag: "MYTHIC GRAIL",
     shortTag: "MYTHIC",
   },
+};
+
+/** 0 = plain, 1 = soft tint, 2+ = foil/holo. Only rare and above get colourful effects. */
+export const RARITY_TIER: Record<CardTemplate["rarity"], number> = {
+  common: 0,
+  uncommon: 1,
+  rare: 2,
+  epic: 3,
+  mythic: 4,
 };
 
 interface ArtworkSpec {
@@ -195,12 +204,17 @@ export function CardSlab({
         borderColor: `${meta.border}99`,
         boxShadow: `0 18px 42px -12px ${meta.glow}, inset 0 1px 0 rgba(255,255,255,0.28), inset 0 -1px 0 rgba(0,0,0,0.6)`,
         background: meta.bg,
+        "--trail-color": meta.border,
         transform:
           interactive && tilt.hovering
             ? `perspective(900px) rotateX(${tilt.rx.toFixed(2)}deg) rotateY(${tilt.ry.toFixed(2)}deg) scale(1.03)`
             : undefined,
-      }}
+      } as CSSProperties}
     >
+      {/* Light that travels around the edge — epic & mythic only, tinted by the card's own rarity */}
+      {(card.rarity === "epic" || card.rarity === "mythic") && (
+        <div className="slab-trail" aria-hidden="true" />
+      )}
       {/* Interactive Acrylic Case Specular Glare */}
       <div
         className="slab-holo-glare"
@@ -278,7 +292,7 @@ export function CardSlab({
           }
         />
 
-        {/* Subtle Holographic Prism Foil Overlay on Rare / Epic / Mythic */}
+        {/* Prism foil that matches the card's rarity — rare / epic / mythic only, never on common or uncommon */}
         {(card.rarity === "rare" || card.rarity === "epic" || card.rarity === "mythic") && (
           <div className="slab-foil-sheen" aria-hidden="true" />
         )}

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { Check, Coins, ExternalLink, FastForward, RotateCcw, ShieldCheck, Sparkles } from "lucide-react";
 import type { MachineSummary, PullRecord } from "../services/api";
 import { soundEngine } from "../services/sound";
-import { CardSlab, RARITY_COLORS } from "./CardArtwork";
+import { CardSlab, RARITY_COLORS, RARITY_TIER } from "./CardArtwork";
 import { FoilPackArt } from "./FoilPackArt";
 import { cn } from "../utils/cn";
 import { friendlyError } from "../utils/errors";
@@ -267,9 +267,13 @@ export function ComboPackReveal({
     onHeroDoneRef.current();
   };
 
-  // Holographic tilt that follows the pointer (hero card after the reveal, selected card afterwards)
-  const tiltIdx =
+  // Holographic tilt that follows the pointer — only for rare+ cards (hero after the reveal, selected card afterwards)
+  const tiltCandidate =
     stage === "hero-reveal" ? heroIndex : stage === "summary" ? (count === 1 ? 0 : selectedIndex) : -1;
+  const tiltIdx =
+    tiltCandidate >= 0 && pulls[tiltCandidate] && RARITY_TIER[pulls[tiltCandidate].card.rarity] >= 2
+      ? tiltCandidate
+      : -1;
 
   useEffect(() => {
     if (tiltIdx < 0 || reducedMotion) return;
@@ -315,6 +319,9 @@ export function ComboPackReveal({
   );
 
   const heroColor = heroPull ? RARITY_COLORS[heroPull.card.rarity].border : "#C7F284";
+  /** Celebration scales with rarity: common/uncommon stay calm, rare+ get colour, epic/mythic get the full show. */
+  const heroTier = heroPull ? RARITY_TIER[heroPull.card.rarity] : 0;
+  const heroIsMythic = heroPull?.card.rarity === "mythic";
   const sparkColor = MACHINE_SPARK_COLORS[machine.config.id] || "#C7F284";
 
   const handleBuybackSelected = async () => {
@@ -469,13 +476,17 @@ export function ComboPackReveal({
                     ...(isRising || isSettling || isLifting ? getFanVars(idx) : null),
                   }}
                 >
-                  {/* Dramatic Hero Explosion Flash */}
+                  {/* Dramatic Hero Explosion Flash (muted for common / uncommon) */}
                   {isHero && stage === "hero-reveal" && (
-                    <div key={flashKey} className="hero-flash-burst" aria-hidden="true" />
+                    <div
+                      key={flashKey}
+                      className={cn("hero-flash-burst", heroTier < 2 && "is-soft")}
+                      aria-hidden="true"
+                    />
                   )}
 
-                  {/* Electric Sparks around Face-Down Hero Charge */}
-                  {isHero && stage === "hero-charge" && (
+                  {/* Electric Sparks around Face-Down Hero Charge (rare+ only) */}
+                  {isHero && stage === "hero-charge" && heroTier >= 2 && (
                     <div className="pointer-events-none absolute -inset-4 z-30" aria-hidden="true">
                       {HERO_SPARKS.map((sp, sIdx) => (
                         <span
@@ -498,7 +509,9 @@ export function ComboPackReveal({
                         className={cn(
                           "flip-card-inner",
                           isFlipped && "is-flipped",
-                          isHero && stage === "hero-charge" && "hero-charge-rim rounded-[16px]",
+                          isHero &&
+                            stage === "hero-charge" &&
+                            (heroTier >= 2 ? "hero-charge-rim rounded-[16px]" : "hero-charge-soft rounded-[16px]"),
                         )}
                       >
                         {/* Back Face (Hidden when flipped 180deg) */}
@@ -514,14 +527,16 @@ export function ComboPackReveal({
                             compact={count > 1 && !isHeroSpotlight}
                             interactive={isHeroSpotlight || (stage === "summary" && (count === 1 || isSelected))}
                           />
-                          {/* Holographic foil that slides with the tilt */}
-                          <div
-                            aria-hidden="true"
-                            className={cn("combo-holo", isTilt && "is-active")}
-                            ref={(el) => {
-                              holoRefs.current[idx] = el;
-                            }}
-                          />
+                          {/* Holographic foil — rare+ only, tinted to match the card's rarity */}
+                          {RARITY_TIER[pull.card.rarity] >= 2 && (
+                            <div
+                              aria-hidden="true"
+                              className={cn("combo-holo", `holo-${pull.card.rarity}`, isTilt && "is-active")}
+                              ref={(el) => {
+                                holoRefs.current[idx] = el;
+                              }}
+                            />
+                          )}
                           {/* One-shot shine sweep right after the flip */}
                           <div
                             aria-hidden="true"
@@ -540,8 +555,8 @@ export function ComboPackReveal({
               );
             })}
 
-          {/* Hero reveal burst: omni-directional glitter in two colours */}
-          {stage === "hero-reveal" && (
+          {/* Hero reveal burst: omni-directional glitter, rare+ only (gold accents on mythic) */}
+          {stage === "hero-reveal" && heroTier >= 2 && (
             <div key={`hero-fx-${flashKey}`} className="pointer-events-none absolute inset-0 z-[80]" aria-hidden="true">
               {HERO_BURST_SPARKS.map((sp, i) => (
                 <span
@@ -557,7 +572,7 @@ export function ComboPackReveal({
                       "--sy": `${sp.sy.toFixed(1)}px`,
                       "--sd": `${T(sp.dur)}ms`,
                       "--sdelay": `${T(sp.delay)}ms`,
-                      "--spark-color": sp.gold ? "#ffd36a" : heroColor,
+                      "--spark-color": sp.gold && heroIsMythic ? "#ffd36a" : heroColor,
                     } as CSSProperties
                   }
                 />
