@@ -86,7 +86,11 @@ export function initReownAppKit(
         typeof window !== "undefined"
           ? window.location.origin
           : "http://localhost:5175",
-      icons: [],
+      icons: [
+        typeof window !== "undefined"
+          ? `${window.location.origin}/apple-touch-icon.png`
+          : "https://sealpack.vercel.app/apple-touch-icon.png",
+      ],
     },
     projectId,
     features: {

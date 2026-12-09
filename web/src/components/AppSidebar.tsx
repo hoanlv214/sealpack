@@ -181,7 +181,9 @@ export function AppSidebar({
             onFocus={(e) => handleFocusIn(e, { label: "SealPack Home" })}
             onBlur={hideTooltip}
           >
-            <div className="brand-mark">SP</div>
+            <div className="brand-mark">
+              <img src="/logo.png" alt="SealPack" className="brand-mark-img" />
+            </div>
             {!showDesktopCollapsed && (
               <div className="min-w-0">
                 <div className="brand-title">SealPack</div>

@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/sealpack-logo.png" alt="SealPack Logo" width="72" />
+</p>
+
 # SealPack Architecture & Security Model
 
 This document describes the cryptographic fairness guarantees, economic isolation rules, PostgreSQL transactional guarantees, ERC-721 custody state machine, and authentication architecture used in **SealPack**.

@@ -49,7 +49,9 @@ function RootBootstrap() {
   if (bootState.status === "loading") {
     return (
       <div className="min-h-screen bg-[#0B1015] text-slate-200 flex flex-col items-center justify-center gap-3 px-6">
-        <div className="brand-mark">SP</div>
+        <div className="brand-mark">
+          <img src="/logo.png" alt="SealPack" className="brand-mark-img" />
+        </div>
         <div className="mono text-[13px] text-slate-300">
           Loading SealPack Arc + Walrus configuration...
         </div>
@@ -60,7 +62,9 @@ function RootBootstrap() {
   if (bootState.status === "error" || !bootState.runtimeConfig || !bootState.initialNetwork) {
     return (
       <div className="min-h-screen bg-[#0B1015] text-slate-200 flex flex-col items-center justify-center gap-4 px-6 text-center">
-        <div className="brand-mark">SP</div>
+        <div className="brand-mark">
+          <img src="/logo.png" alt="SealPack" className="brand-mark-img" />
+        </div>
         <h1 className="text-[18px] font-bold text-white m-0">
           Configuration Unavailable
         </h1>

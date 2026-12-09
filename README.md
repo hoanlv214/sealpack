@@ -1,4 +1,15 @@
-# SealPack — Provably Fair Sealed Gacha, Pack Battles & On-Chain Slab Vault
+<p align="center">
+  <img src="docs/assets/sealpack-logo.png" alt="SealPack Logo" width="120" />
+</p>
+
+<h1 align="center">SealPack — Provably Fair Sealed Gacha, Pack Battles &amp; On-Chain Slab Vault</h1>
+
+<p align="center">
+  <a href="https://sealpack.vercel.app"><strong>Live App</strong></a> ·
+  <a href="https://sealpack-api.onrender.com/api/config"><strong>Live API</strong></a> ·
+  <a href="docs/ARCHITECTURE.md"><strong>Architecture</strong></a> ·
+  <a href="docs/API.md"><strong>API Reference</strong></a>
+</p>
 
 **SealPack** is a provably fair digital trading-card gacha, battle arena, and collector exchange powered by **Arc Testnet** (USDC + custodial ERC-721 slabs) and **Walrus Testnet via Morse** (pre-sealed commitment storage & reveal proofs).
 

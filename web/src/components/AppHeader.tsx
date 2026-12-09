@@ -166,7 +166,9 @@ export function AppHeader({
               onGoHome();
             }}
           >
-            <div className="brand-mark">SP</div>
+            <div className="brand-mark">
+              <img src="/logo.png" alt="SealPack" className="brand-mark-img" />
+            </div>
             <span className="brand-title">SealPack</span>
           </a>
 
