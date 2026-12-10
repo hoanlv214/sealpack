@@ -20,6 +20,7 @@ import { PackControlSidebar, PackStrip } from "./components/PackShelf";
 import { PackConnectModal } from "./components/PackConnectModal";
 import { PromoPassModal } from "./components/PromoPassModal";
 import { ProofModal } from "./components/ProofModal";
+import { PacksHomeSkeleton } from "./components/SkeletonScreens";
 import { SocialHubView } from "./components/SocialHubView";
 import { WhatsInsideSection } from "./components/WhatsInsideSection";
 import { useNetwork } from "./context/NetworkContext";
@@ -56,6 +57,9 @@ export function App() {
     window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, [activeModule, activeSubTab]);
   const [machines, setMachines] = useState<MachineSummary[]>([]);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [collectionLoading, setCollectionLoading] = useState(false);
+  const [activityLoading, setActivityLoading] = useState(false);
   const [selectedMachineId, setSelectedMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
   const [treasury, setTreasury] = useState<TreasuryStatus | null>(null);
   const [vault, setVault] = useState<VaultState | null>(null);
@@ -199,6 +203,7 @@ export function App() {
 
   const refreshActivity = useCallback(async (category: ActivityCategory) => {
     const reqId = ++activityReqIdRef.current;
+    setActivityLoading(true);
     try {
       const actRes = await api.fetchActivityFeed({ category, limit: 50 });
       if (reqId === activityReqIdRef.current) {
@@ -206,10 +211,17 @@ export function App() {
       }
     } catch (err) {
       console.warn("Activity refresh error:", err);
+    } finally {
+      if (reqId === activityReqIdRef.current) {
+        setActivityLoading(false);
+      }
     }
   }, [activeNetwork]);
 
   const refreshAll = useCallback(async () => {
+    if (isConnected && walletAddress) {
+      setCollectionLoading(true);
+    }
     try {
       const [healthRes, machRes, feedRes, vaultRes, battlesRes, giftsRes, tradesRes] = await Promise.all([
         api.getHealth(),
@@ -228,6 +240,7 @@ export function App() {
       setBattles(battlesRes.battles || []);
       setGifts(giftsRes.gifts || []);
       setTrades(tradesRes.trades || []);
+      setInitialLoading(false);
       setLeaderboardTick((n) => n + 1);
       void refreshActivity(activityCategoryRef.current);
 
@@ -240,6 +253,9 @@ export function App() {
       }
     } catch (err) {
       console.warn("Refresh error:", err);
+    } finally {
+      setInitialLoading(false);
+      setCollectionLoading(false);
     }
   }, [activeNetwork, isConnected, refetchBalance, refreshActivity, walletAddress]);
 
@@ -1014,7 +1030,8 @@ export function App() {
               />
             ) : (
               <>
-                {activeModule === "gacha" && activeSubTab === "packs" && selectedMachine && (
+                {activeModule === "gacha" && activeSubTab === "packs" && (
+                  selectedMachine ? (
                   <div className="flex flex-col gap-5">
                     {/* Top Compact Booster Pack Selector Row */}
                     <PackStrip
@@ -1098,6 +1115,26 @@ export function App() {
                       }}
                     />
                   </div>
+                  ) : initialLoading ? (
+                    <PacksHomeSkeleton />
+                  ) : (
+                    <div className="panel flex flex-col items-center justify-center gap-3 py-12 text-center">
+                      <div className="text-[15px] font-bold text-white">Unable to load sealed pack machines</div>
+                      <p className="text-[12.5px] text-slate-400 m-0 max-w-md">
+                        Backend pools did not respond yet. Retry to load Spark, Nova, and Sovereign machines.
+                      </p>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          setInitialLoading(true);
+                          void refreshAll();
+                        }}
+                      >
+                        Retry Loading Pools
+                      </button>
+                    </div>
+                  )
                 )}
 
                 {activeModule === "gacha" && activeSubTab === "vault" && (
@@ -1117,6 +1154,7 @@ export function App() {
                   <CollectionView
                     walletAddress={activeWallet}
                     items={collection.items}
+                    loading={collectionLoading}
                     totalOwned={collection.totalOwned}
                     totalFmv={collection.totalPortfolioFmvUsdc}
                     totalBuyback={collection.totalBuybackValueUsdc}
@@ -1145,6 +1183,7 @@ export function App() {
                   <BattlesView
                     machines={machines}
                     battles={battles}
+                    loading={initialLoading}
                     walletAddress={activeWallet}
                     treasury={treasury}
                     isConnected={isConnected}
@@ -1190,6 +1229,7 @@ export function App() {
                   <LiveFeedView
                     items={feed}
                     activityEvents={activityEvents}
+                    loading={initialLoading || activityLoading}
                     activeCategory={activityCategory}
                     onCategoryChange={(cat) => setActivityCategory(cat)}
                     onRefreshActivity={() => void refreshActivity(activityCategory)}

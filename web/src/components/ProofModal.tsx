@@ -3,6 +3,7 @@ import { Check, Copy, ExternalLink, ShieldCheck, Sparkles, X } from "lucide-reac
 import { toast } from "sonner";
 import { useNetwork } from "../context/NetworkContext";
 import { api, type PullRecord } from "../services/api";
+import { ProofModalSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
 interface ProofModalProps {
@@ -92,9 +93,7 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
         </div>
 
         {loading ? (
-          <div style={{ padding: 24, textAlign: "center", color: "var(--t2)" }}>
-            Verifying cryptographic commitment on Arc &amp; Walrus...
-          </div>
+          <ProofModalSkeleton />
         ) : error ? (
           <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10, alignItems: "flex-start" }}>
             <div style={{ color: "#fda4af", fontSize: 13 }}>{error}</div>

@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { WagmiProvider } from "wagmi";
 import { Toaster } from "sonner";
 import App from "./App";
+import { SealLoader } from "./components/SealLoader";
 import {
   loadRuntimeConfig,
   resolveInitialNetwork,
@@ -31,14 +32,16 @@ function RootBootstrap() {
     error?: string;
   }>({ status: "loading" });
 
-  const bootstrap = useCallback(async () => {
+  const bootstrap = useCallback(async (signal?: AbortSignal) => {
     setBootState({ status: "loading" });
     try {
-      const runtimeConfig = await loadRuntimeConfig();
+      const runtimeConfig = await loadRuntimeConfig({ signal });
+      if (signal?.aborted) return;
       const initialNetwork = resolveInitialNetwork(runtimeConfig);
       initReownAppKit(runtimeConfig, initialNetwork);
       setBootState({ status: "ready", runtimeConfig, initialNetwork });
     } catch (err) {
+      if (signal?.aborted) return;
       setBootState({
         status: "error",
         error:
@@ -50,16 +53,16 @@ function RootBootstrap() {
   }, []);
 
   useEffect(() => {
-    void bootstrap();
+    const controller = new AbortController();
+    void bootstrap(controller.signal);
+    return () => controller.abort();
   }, [bootstrap]);
 
   if (bootState.status === "loading") {
     return (
-      <div className="min-h-screen bg-[#0B1015] text-slate-200 flex flex-col items-center justify-center gap-3 px-6">
-        <div className="brand-mark">
-          <img src="/logo.png" alt="SealPack" className="brand-mark-img" />
-        </div>
-        <div className="mono text-[13px] text-slate-300">
+      <div className="min-h-screen bg-[#0B1015] text-slate-200 flex flex-col items-center justify-center gap-4 px-6">
+        <SealLoader size={104} label="Loading SealPack Arc + Walrus configuration" />
+        <div className="mono text-[13px] text-slate-300 text-center">
           Loading SealPack Arc + Walrus configuration...
         </div>
       </div>
@@ -97,7 +100,13 @@ function RootBootstrap() {
           initialNetwork={bootState.initialNetwork}
         >
           {isPackPreview && PackOpenPreview ? (
-            <React.Suspense fallback={null}>
+            <React.Suspense
+              fallback={
+                <div className="min-h-screen bg-[#0B1015] flex items-center justify-center">
+                  <SealLoader size={88} label="Loading preview" />
+                </div>
+              }
+            >
               <PackOpenPreview />
             </React.Suspense>
           ) : (

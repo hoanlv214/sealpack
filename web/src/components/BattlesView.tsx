@@ -11,10 +11,12 @@ import { shortAddr } from "../services/wallet";
 import { cn } from "../utils/cn";
 import { friendlyError } from "../utils/errors";
 import { CardSlab } from "./CardArtwork";
+import { BattlesSkeleton } from "./SkeletonScreens";
 
 interface BattlesViewProps {
   machines: MachineSummary[];
   battles: BattleDetail[];
+  loading?: boolean;
   walletAddress: string;
   treasury: TreasuryStatus | null;
   isConnected: boolean;
@@ -42,6 +44,7 @@ function statusChipClass(status: BattleDetail["status"]) {
 export function BattlesView({
   machines,
   battles,
+  loading = false,
   walletAddress,
   treasury: _treasury,
   isConnected,
@@ -116,6 +119,10 @@ export function BattlesView({
 
   const openCount = battles.filter((b) => b.status === "OPEN").length;
   const settledCount = battles.filter((b) => b.status === "SETTLED").length;
+
+  if (loading && machines.length === 0 && battles.length === 0) {
+    return <BattlesSkeleton />;
+  }
 
   return (
     <section className="ax-page" data-testid="battles-view">

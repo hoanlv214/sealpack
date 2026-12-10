@@ -3,6 +3,7 @@ import { Award, Bot, Crown, RefreshCw, Sparkles, Swords, Trophy } from "lucide-r
 import { api, type LeaderboardResponse, type LeaderboardSortBy } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { cn } from "../utils/cn";
+import { LeaderboardRowsSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
 interface LeaderboardViewProps {
@@ -156,6 +157,7 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
             </tr>
           </thead>
           <tbody>
+            {loading && (!data || data.entries.length === 0) && <LeaderboardRowsSkeleton />}
             {data?.entries.map((entry) => {
               const isViewer = Boolean(cleanViewerLower && entry.wallet.toLowerCase() === cleanViewerLower);
               return (

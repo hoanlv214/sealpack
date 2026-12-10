@@ -3,6 +3,7 @@ import { CheckCircle2, Clock, Coins, ExternalLink, ShieldAlert, Sparkles, X } fr
 import { toast } from "sonner";
 import { api, isCardBuybackEligible, type CardInstanceDetail } from "../services/api";
 import { CardSlab } from "./CardArtwork";
+import { CardDetailSkeleton } from "./SkeletonScreens";
 import { VerifyPanel } from "./VerifyPanel";
 import { friendlyError } from "../utils/errors";
 
@@ -104,7 +105,7 @@ export function CardDetailModal({
         </div>
 
         {loading && !detail ? (
-          <div style={{ padding: 28, textAlign: "center", color: "var(--t2)" }}>Loading card provenance ledger...</div>
+          <CardDetailSkeleton />
         ) : error ? (
           <div style={{ padding: 14, color: "#fda4af", fontSize: 13 }}>{error}</div>
         ) : detail ? (

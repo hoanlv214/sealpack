@@ -5,11 +5,13 @@ import { CardSlab } from "./CardArtwork";
 import { CardDetailModal } from "./CardDetailModal";
 import { ProgressionView } from "./ProgressionView";
 import { SetBinderView } from "./SetBinderView";
+import { CollectionGridSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
 interface CollectionViewProps {
   walletAddress: string;
   items: PullRecord[];
+  loading?: boolean;
   totalOwned: number;
   totalFmv: number;
   totalBuyback: number;
@@ -26,6 +28,7 @@ interface CollectionViewProps {
 export function CollectionView({
   walletAddress,
   items,
+  loading = false,
   totalOwned,
   totalFmv,
   totalBuyback,
@@ -355,7 +358,9 @@ export function CollectionView({
 
           {err ? <div style={{ color: "#fda4af", fontSize: 13 }}>{err}</div> : null}
 
-          {visible.length === 0 ? (
+          {loading && items.length === 0 ? (
+            <CollectionGridSkeleton />
+          ) : visible.length === 0 ? (
             <div className="panel" style={{ textAlign: "center", color: "var(--t2)", padding: 40 }}>
               No slabs here yet. Open a Spark, Nova, or Sovereign pack to start your collection!
             </div>

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Award, CheckCircle2, Flame, Gift, Layers, Sparkles, Trophy } from "lucide-react";
 import { toast } from "sonner";
 import type { ProgressionResponse } from "../services/api";
+import { ProgressionSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
 interface ProgressionViewProps {
@@ -21,11 +22,7 @@ export function ProgressionView({
   const [busyCosmetic, setBusyCosmetic] = useState<string | null>(null);
 
   if (loading && !progression) {
-    return (
-      <div className="panel" style={{ textAlign: "center", padding: 36, color: "var(--t2)" }}>
-        Loading Progression Ledger, Collection Score v1 &amp; Cosmetics...
-      </div>
-    );
+    return <ProgressionSkeleton />;
   }
 
   if (!progression) {

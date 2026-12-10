@@ -91,33 +91,95 @@ export function resolveInitialNetwork(runtimeConfig: PublicRuntimeConfig): Netwo
   return resolved;
 }
 
-export async function loadRuntimeConfig(): Promise<PublicRuntimeConfig> {
-  const res = await fetch(apiUrl("/api/config"), {
-    headers: { Accept: "application/json" },
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
-  const payload = (await res.json().catch(() => ({}))) as Partial<PublicRuntimeConfig> & {
-    ok?: boolean;
-    error?: string;
-  };
-  if (
-    !res.ok ||
-    !payload.networks?.testnet?.arc?.chainId ||
-    !payload.networks?.mainnet?.arc?.chainId
-  ) {
-    throw new Error(
-      payload.error || `Failed to load SealPack runtime config (${res.status}).`,
-    );
+}
+
+class NonRetryableConfigError extends Error {}
+
+export async function loadRuntimeConfig(opts?: {
+  retries?: number;
+  retryDelayMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<PublicRuntimeConfig> {
+  const maxRetries = opts?.retries ?? 4;
+  const retryDelayMs = opts?.retryDelayMs ?? 900;
+  const timeoutMs = opts?.timeoutMs ?? 15_000;
+  const outerSignal = opts?.signal;
+
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (outerSignal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+
+    const attemptCtrl = new AbortController();
+    const forwardAbort = () => attemptCtrl.abort();
+    outerSignal?.addEventListener("abort", forwardAbort, { once: true });
+    const timeoutId = window.setTimeout(() => attemptCtrl.abort(), timeoutMs);
+
+    try {
+      const res = await fetch(apiUrl("/api/config"), {
+        headers: { Accept: "application/json" },
+        signal: attemptCtrl.signal,
+      });
+      const payload = (await res.json().catch(() => ({}))) as Partial<PublicRuntimeConfig> & {
+        ok?: boolean;
+        error?: string;
+      };
+      if (
+        !res.ok ||
+        !payload.networks?.testnet?.arc?.chainId ||
+        !payload.networks?.mainnet?.arc?.chainId
+      ) {
+        const errMsg = payload.error || `Failed to load SealPack runtime config (${res.status}).`;
+        // Fail fast on 4xx client errors; retry on 5xx / incomplete startup payloads
+        if (res.status >= 400 && res.status < 500) {
+          throw new NonRetryableConfigError(errMsg);
+        }
+        throw new Error(errMsg);
+      }
+      const normalized: PublicRuntimeConfig = {
+        defaultNetwork: parseNetworkIdOrNull(payload.defaultNetwork) || "testnet",
+        walletConnectProjectId: String(payload.walletConnectProjectId || ""),
+        networks: payload.networks,
+      };
+      runtimeConfigCache = normalized;
+      if (!activeNetworkIdCache) {
+        resolveInitialNetwork(normalized);
+      }
+      return normalized;
+    } catch (err) {
+      if (outerSignal?.aborted || err instanceof NonRetryableConfigError) {
+        throw err;
+      }
+      lastError = err;
+      if (attempt < maxRetries) {
+        await sleepWithSignal(retryDelayMs * (attempt + 1), outerSignal);
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      outerSignal?.removeEventListener("abort", forwardAbort);
+    }
   }
-  const normalized: PublicRuntimeConfig = {
-    defaultNetwork: parseNetworkIdOrNull(payload.defaultNetwork) || "testnet",
-    walletConnectProjectId: String(payload.walletConnectProjectId || ""),
-    networks: payload.networks,
-  };
-  runtimeConfigCache = normalized;
-  if (!activeNetworkIdCache) {
-    resolveInitialNetwork(normalized);
-  }
-  return normalized;
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Unable to load SealPack runtime config from backend.");
 }
 
 export function getRuntimeConfig(): PublicRuntimeConfig {

@@ -3,10 +3,12 @@ import { useNetwork } from "../context/NetworkContext";
 import type { ActivityCategory, ActivityEventDTO, PullRecord } from "../services/api";
 import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
+import { ActivityFeedSkeleton } from "./SkeletonScreens";
 
 interface LiveFeedViewProps {
   items: PullRecord[];
   activityEvents?: ActivityEventDTO[];
+  loading?: boolean;
   activeCategory?: ActivityCategory;
   onCategoryChange?: (category: ActivityCategory) => void;
   onRefreshActivity?: () => void;
@@ -64,6 +66,7 @@ function CategoryIcon({ category }: { category: ActivityEventDTO["category"] }) 
 export function LiveFeedView({
   items,
   activityEvents = [],
+  loading = false,
   activeCategory = "all",
   onCategoryChange,
   onRefreshActivity,
@@ -72,6 +75,7 @@ export function LiveFeedView({
 }: LiveFeedViewProps) {
   const { networkConfig } = useNetwork();
   const showUnified = activityEvents.length > 0 || activeCategory !== "all";
+  const showSkeleton = loading && activityEvents.length === 0 && (activeCategory !== "all" || items.length === 0);
 
   return (
     <div className="ax-social-shell" data-testid="activity-feed-view">
@@ -119,7 +123,9 @@ export function LiveFeedView({
         </div>
       </div>
 
-      {showUnified ? (
+      {showSkeleton ? (
+        <ActivityFeedSkeleton />
+      ) : showUnified ? (
         <div className="ax-activity-list" data-testid="unified-activity-list">
           {activityEvents.length === 0 ? (
             <div className="panel" style={{ padding: 28, textAlign: "center", color: "var(--t3)" }}>

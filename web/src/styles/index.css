@@ -2430,6 +2430,47 @@
     .combo-ring {
       display: none !important;
     }
+
+    .sk-box {
+      animation: none !important;
+    }
+  }
+
+  /* Skeleton Screen Shimmer Utilities */
+  @keyframes skeletonShimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+
+  .sk-box {
+    background: linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.035) 0%,
+      rgba(199, 242, 132, 0.085) 50%,
+      rgba(255, 255, 255, 0.035) 100%
+    );
+    background-size: 220% 100%;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 10px;
+    animation: skeletonShimmer 1.65s ease-in-out infinite;
+  }
+
+  .sk-pill {
+    border-radius: 9999px;
+  }
+
+  .sk-pack {
+    aspect-ratio: 1 / 2.25;
+    border-radius: 8px;
+  }
+
+  .sk-slab {
+    aspect-ratio: 5 / 8;
+    border-radius: 14px;
   }
 
   /* P0 Unlockable Slab Cosmetic Frames & Binder Silhouettes */

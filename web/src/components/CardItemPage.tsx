@@ -16,6 +16,7 @@ import { useNetwork } from "../context/NetworkContext";
 import { api, isCardBuybackEligible, type CardInstanceDetail, type OnChainVerificationResult } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
+import { CardDetailSkeleton } from "./SkeletonScreens";
 import { VerifyPanel } from "./VerifyPanel";
 import { friendlyError } from "../utils/errors";
 
@@ -215,9 +216,7 @@ export function CardItemPage({
       </div>
 
       {loading ? (
-        <div className="panel" style={{ padding: 36, textAlign: "center", color: "var(--t2)" }}>
-          Loading on-chain slab provenance...
-        </div>
+        <CardDetailSkeleton />
       ) : error || !detail ? (
         <div className="panel" style={{ padding: 28, color: "#fca5a5" }}>
           {error || "Card instance not found."}

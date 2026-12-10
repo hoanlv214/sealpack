@@ -4,6 +4,7 @@ import { useNetwork } from "../context/NetworkContext";
 import type { TreasuryStatus, VaultState } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
+import { GrailVaultSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
 interface GrailVaultViewProps {
@@ -34,7 +35,7 @@ export function GrailVaultView({
   const [err, setErr] = useState("");
 
   if (!vault) {
-    return <div className="panel">Loading Crowd-Funded Grail Vault...</div>;
+    return <GrailVaultSkeleton />;
   }
 
   const isRevealed = vault.status === "REVEALED";

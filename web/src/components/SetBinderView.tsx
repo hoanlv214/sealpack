@@ -1,6 +1,7 @@
 import { Award, CheckCircle2, History, Lock } from "lucide-react";
 import type { BinderResponse, CardTemplate } from "../services/api";
 import { CardSlab } from "./CardArtwork";
+import { SetBinderSkeleton } from "./SkeletonScreens";
 
 interface SetBinderViewProps {
   binder: BinderResponse | null;
@@ -16,11 +17,7 @@ export function SetBinderView({
   onSelectCardInstance,
 }: SetBinderViewProps) {
   if (loading && !binder) {
-    return (
-      <div className="panel" style={{ textAlign: "center", padding: 36, color: "var(--t2)" }}>
-        Loading Set Binder &amp; milestone progress from Neon Vault Ledger...
-      </div>
-    );
+    return <SetBinderSkeleton />;
   }
 
   if (!binder) {
