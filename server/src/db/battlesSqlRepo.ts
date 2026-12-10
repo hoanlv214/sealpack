@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { MACHINE_MAP, type CardTemplate, type MachineConfig, type MachineId, type RarityTier } from "../catalog/cards.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
+import { computeDuelTier, STARTING_RATING } from "../services/deckDuelEngine.js";
 import { computeCollectionScoreV1 } from "../services/progression.js";
 import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type MachinePool } from "../services/poolEngine.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
@@ -1098,7 +1099,7 @@ export async function getLeaderboardSql(
   const limit = Math.min(100, Math.max(1, params.limit || 50));
   const viewerLower = params.viewerWallet ? params.viewerWallet.trim().toLowerCase() : null;
 
-  const [ownedRes, xpRes, battleStatsRes, cosRes] = await Promise.all([
+  const [ownedRes, xpRes, battleStatsRes, cosRes, duelStatsRes] = await Promise.all([
     pool.query<{
       wallet: string;
       collection_id: string;
@@ -1143,6 +1144,14 @@ export async function getLeaderboardSql(
       `,
       [HOUSE_BOT_WALLET],
     ),
+    pool.query<{ wallet_address: string; rating: number; wins: number; losses: number; draws: number }>(
+      `
+      SELECT wallet_address, rating, wins, losses, draws
+      FROM sealpack_duel_standings
+      WHERE season_id = 'S1' AND wallet_address <> $1
+      `,
+      [HOUSE_BOT_WALLET],
+    ),
   ]);
 
   const cardsByWallet = new Map<
@@ -1169,6 +1178,22 @@ export async function getLeaderboardSql(
 
   const xpMap = new Map(xpRes.rows.map((x) => [x.wallet, x]));
   const battleMap = new Map(battleStatsRes.rows.map((b) => [b.wallet, b]));
+  const duelMap = new Map(
+    duelStatsRes.rows.map((d) => {
+      const rating = Number(d.rating ?? STARTING_RATING);
+      const wins = Number(d.wins ?? 0);
+      const played = wins + Number(d.losses ?? 0) + Number(d.draws ?? 0);
+      return [
+        d.wallet_address,
+        {
+          duelRating: rating,
+          duelsPlayed: played,
+          duelsWon: wins,
+          duelTier: computeDuelTier(rating),
+        },
+      ];
+    }),
+  );
   const badgeMap = new Map<string, string>();
   const frameMap = new Map<string, string>();
   for (const c of cosRes.rows) {
@@ -1180,6 +1205,7 @@ export async function getLeaderboardSql(
     ...cardsByWallet.keys(),
     ...xpMap.keys(),
     ...battleMap.keys(),
+    ...duelMap.keys(),
   ]);
   if (viewerLower && /^0x[0-9a-f]{40}$/.test(viewerLower) && viewerLower !== HOUSE_BOT_WALLET) {
     allWallets.add(viewerLower);
@@ -1191,6 +1217,7 @@ export async function getLeaderboardSql(
     const scoreBreak = computeCollectionScoreV1(owned?.cards || []);
     const xpRow = xpMap.get(w);
     const batRow = battleMap.get(w);
+    const duelRow = duelMap.get(w);
     entriesUnsorted.push({
       wallet: w,
       isHouseBot: false,
@@ -1202,6 +1229,10 @@ export async function getLeaderboardSql(
       totalPortfolioFmvUsdc: roundUsdc(owned?.fmv ?? 0, 4),
       battlesPlayed: batRow?.battles_played ?? 0,
       battlesWon: batRow?.battles_won ?? 0,
+      duelRating: duelRow?.duelRating ?? STARTING_RATING,
+      duelsPlayed: duelRow?.duelsPlayed ?? 0,
+      duelsWon: duelRow?.duelsWon ?? 0,
+      duelTier: duelRow?.duelTier ?? "BRONZE",
       equippedBadgeName: badgeMap.get(w) ?? null,
       equippedFrameClass: frameMap.get(w) ?? null,
     });
@@ -1213,6 +1244,17 @@ export async function getLeaderboardSql(
     }
     if (sortBy === "battles") {
       return b.battlesWon - a.battlesWon || b.battlesPlayed - a.battlesPlayed || b.collectionScoreV1 - a.collectionScoreV1;
+    }
+    if (sortBy === "duels") {
+      const aActive = a.duelsPlayed > 0 ? 1 : 0;
+      const bActive = b.duelsPlayed > 0 ? 1 : 0;
+      if (bActive !== aActive) return bActive - aActive;
+      return (
+        b.duelRating - a.duelRating ||
+        b.duelsWon - a.duelsWon ||
+        b.duelsPlayed - a.duelsPlayed ||
+        b.collectionScoreV1 - a.collectionScoreV1
+      );
     }
     if (sortBy === "fmv") {
       return b.totalPortfolioFmvUsdc - a.totalPortfolioFmvUsdc || b.collectionScoreV1 - a.collectionScoreV1;

@@ -7,6 +7,7 @@ import {
   Grid,
   Layers,
   PackageOpen,
+  Shield,
   Swords,
   Trophy,
 } from "lucide-react";
@@ -15,6 +16,7 @@ export type ModuleId = "gacha" | "vault" | "exchange" | "explorer";
 
 export type SubTabId =
   | "packs"
+  | "deck-duel"
   | "battles"
   | "vault"
   | "slabs"
@@ -48,7 +50,7 @@ export const SIDEBAR_MODULES: ModuleSpec[] = [
   {
     id: "gacha",
     label: "Gacha",
-    subtitle: "Packs, Battles & Grail Vault",
+    subtitle: "Packs, Deck Duel & Vault",
     icon: PackageOpen,
     defaultSubTab: "packs",
   },
@@ -80,6 +82,7 @@ export const SIDEBAR_MODULES: ModuleSpec[] = [
 export const MODULE_SUBTABS: Record<ModuleId, SubTabSpec[]> = {
   gacha: [
     { id: "packs", moduleId: "gacha", label: "Packs", icon: PackageOpen },
+    { id: "deck-duel", moduleId: "gacha", label: "Deck Duel", icon: Shield, badge: "FREE" },
     { id: "battles", moduleId: "gacha", label: "Battles", icon: Swords, badge: "P1" },
     { id: "vault", moduleId: "gacha", label: "Grail Vault", icon: Archive },
   ],

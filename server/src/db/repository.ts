@@ -34,6 +34,27 @@ import {
   recordVerificationResultSql,
 } from "./progressionSqlRepo.js";
 import {
+  claimDailyFreePackSql,
+  getDailyStatusSql,
+  getMyShowcaseSettingsSql,
+  getPublicShowcaseSql,
+  getRetentionMetricsSql,
+  updateMyShowcaseSettingsSql,
+} from "./retentionSqlRepo.js";
+import {
+  getDuelDetailSql,
+  getDuelStandingsSql,
+  getMyDuelDeckSql,
+  listDuelOpponentsSql,
+  listDuelsSql,
+  playDeckDuelSql,
+  saveDuelDeckSql,
+  setDefenseConsentSql,
+  verifyDuelByIdSql,
+  type PlayDeckDuelParams,
+} from "./deckDuelSqlRepo.js";
+import type { ReplayVerificationResult } from "../services/deckDuelEngine.js";
+import {
   recordWalrusVaultRevealedSql,
   rotateVaultSql,
   saveVaultContributionSql,
@@ -50,13 +71,23 @@ import type {
   BattleWinRule,
   BinderResponseDTO,
   CardInstanceDetailDTO,
+  DailyClaimResultDTO,
+  DailyStatusDTO,
+  DuelDeckDTO,
+  DuelOpponentOfferDTO,
+  DuelRecordDTO,
+  DuelStandingDTO,
   GiftPackDTO,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
   OutboxJobRecord,
   PayoutRecordSummary,
+  PlayDeckDuelResultDTO,
   ProgressionResponseDTO,
+  PublicShowcaseDTO,
   ReservedBuybackBatch,
+  RetentionMetricsDTO,
+  ShowcaseSettingsDTO,
   StagedBuybackAnchorPayload,
   TradeOfferDTO,
   TradeStatus,
@@ -479,6 +510,46 @@ export interface IStateRepository {
   }): Promise<void>;
   getTokenMetadataJson?(tokenIdOrCardId: string, contractAddress?: string): Promise<Record<string, unknown> | null>;
   hasCardVerifyXp?(cardInstanceId: string, wallet: string): Promise<boolean>;
+
+  // Retention Foundation (Daily Free Pull + Public Showcase + Telemetry)
+  getDailyStatus?(wallet: string, nowOverride?: Date): Promise<DailyStatusDTO>;
+  claimDailyFreePack?(params: {
+    wallet: string;
+    stateSnapshot?: PersistedState;
+    nowOverride?: Date;
+    idempotencyKey?: string | null;
+  }): Promise<DailyClaimResultDTO>;
+  getMyShowcaseSettings?(wallet: string): Promise<ShowcaseSettingsDTO>;
+  updateMyShowcaseSettings?(params: {
+    wallet: string;
+    isPublic: boolean;
+    displayName?: string;
+    bio?: string;
+    featuredCardIds?: string[];
+    stateSnapshot?: PersistedState;
+  }): Promise<ShowcaseSettingsDTO>;
+  getPublicShowcase?(params: {
+    targetWallet: string;
+    viewerWallet?: string | null;
+    stateSnapshot?: PersistedState;
+  }): Promise<PublicShowcaseDTO | null>;
+  getRetentionMetrics?(stateSnapshot?: PersistedState): Promise<RetentionMetricsDTO>;
+
+  // Phase 3B: 3-Slab Deck Duel (Postgres-backed repository delegates)
+  getMyDuelDeck?(wallet: string): Promise<DuelDeckDTO | null>;
+  saveDuelDeck?(params: { wallet: string; deckName?: string; cardInstanceIds: string[] }): Promise<DuelDeckDTO>;
+  setDefenseConsent?(params: { wallet: string; enabled: boolean }): Promise<DuelDeckDTO>;
+  listDuelOpponents?(params: {
+    challengerWallet: string;
+    seasonId?: string;
+    nowOverride?: Date;
+    offerSecretOverride?: string;
+  }): Promise<DuelOpponentOfferDTO[]>;
+  playDeckDuel?(params: PlayDeckDuelParams): Promise<PlayDeckDuelResultDTO>;
+  getDuelDetail?(duelId: string): Promise<DuelRecordDTO | null>;
+  listDuels?(params: { wallet?: string; limit?: number; includePractice?: boolean }): Promise<DuelRecordDTO[]>;
+  verifyDuelById?(duelId: string): Promise<ReplayVerificationResult | null>;
+  getDuelStandings?(params?: { seasonId?: string; limit?: number }): Promise<DuelStandingDTO[]>;
 }
 
 export function extractMaskedDbHost(connectionString: string): string | null {
@@ -724,6 +795,117 @@ export class JsonFileRepository implements IStateRepository {
     return this.p0.equipCosmetic(params.stateSnapshot || this.lastState, params.wallet, params.cosmeticId);
   }
 
+  setClockForTests(nowFn: () => Date) {
+    this.p0.setClock(nowFn);
+  }
+
+  async getDailyStatus(wallet: string, nowOverride?: Date): Promise<DailyStatusDTO> {
+    return this.p0.getDailyStatus(wallet, nowOverride);
+  }
+
+  async claimDailyFreePack(params: {
+    wallet: string;
+    stateSnapshot?: PersistedState;
+    nowOverride?: Date;
+    idempotencyKey?: string | null;
+  }): Promise<DailyClaimResultDTO> {
+    const snap = params.stateSnapshot || this.lastState;
+    const res = this.p0.claimDailyFreePack(snap, params.wallet, params.nowOverride, params.idempotencyKey);
+    this.writeSnapshot(snap || undefined);
+    return res;
+  }
+
+  async getMyShowcaseSettings(wallet: string): Promise<ShowcaseSettingsDTO> {
+    return this.p0.getMyShowcaseSettings(wallet);
+  }
+
+  async updateMyShowcaseSettings(params: {
+    wallet: string;
+    isPublic: boolean;
+    displayName?: string;
+    bio?: string;
+    featuredCardIds?: string[];
+    stateSnapshot?: PersistedState;
+  }): Promise<ShowcaseSettingsDTO> {
+    return this.p0.updateMyShowcaseSettings(params.stateSnapshot || this.lastState, params);
+  }
+
+  async getPublicShowcase(params: {
+    targetWallet: string;
+    viewerWallet?: string | null;
+    stateSnapshot?: PersistedState;
+  }): Promise<PublicShowcaseDTO | null> {
+    return this.p0.getPublicShowcase(params.stateSnapshot || this.lastState, params);
+  }
+
+  async getLeaderboard(params: {
+    sortBy?: LeaderboardSortBy;
+    limit?: number;
+    viewerWallet?: string;
+  }): Promise<LeaderboardResponseDTO> {
+    return this.p0.getLeaderboard(this.lastState, params);
+  }
+
+  async getActivityFeed(params: {
+    category?: ActivityCategory;
+    limit?: number;
+  }): Promise<ActivityEventDTO[]> {
+    return this.p0.getActivityFeed(this.lastState, params);
+  }
+
+  async getRetentionMetrics(stateSnapshot?: PersistedState): Promise<RetentionMetricsDTO> {
+    return this.p0.getRetentionMetrics(stateSnapshot || this.lastState);
+  }
+
+  async getMyDuelDeck(wallet: string): Promise<DuelDeckDTO | null> {
+    return this.p0.getMyDuelDeck(this.lastState, wallet);
+  }
+
+  async saveDuelDeck(params: {
+    wallet: string;
+    deckName?: string;
+    cardInstanceIds: string[];
+  }): Promise<DuelDeckDTO> {
+    return this.p0.saveDuelDeck(this.lastState, params);
+  }
+
+  async setDefenseConsent(params: { wallet: string; enabled: boolean }): Promise<DuelDeckDTO> {
+    return this.p0.setDefenseConsent(this.lastState, params);
+  }
+
+  async listDuelOpponents(params: {
+    challengerWallet: string;
+    seasonId?: string;
+    nowOverride?: Date;
+    offerSecretOverride?: string;
+  }): Promise<DuelOpponentOfferDTO[]> {
+    return this.p0.listDuelOpponents(this.lastState, params);
+  }
+
+  async playDeckDuel(params: PlayDeckDuelParams): Promise<PlayDeckDuelResultDTO> {
+    return this.p0.playDeckDuel(this.lastState, params);
+  }
+
+  async getDuelDetail(duelId: string): Promise<DuelRecordDTO | null> {
+    return this.p0.getDuelDetail(duelId);
+  }
+
+  async listDuels(params: {
+    wallet?: string;
+    limit?: number;
+    includePractice?: boolean;
+  }): Promise<DuelRecordDTO[]> {
+    return this.p0.listDuels(params);
+  }
+
+  async verifyDuelById(duelId: string): Promise<ReplayVerificationResult | null> {
+    return this.p0.verifyDuelById(duelId);
+  }
+
+  async getDuelStandings(params?: { seasonId?: string; limit?: number }): Promise<DuelStandingDTO[]> {
+    return this.p0.getDuelStandings(params);
+  }
+
   async close(): Promise<void> {
     // No persistent connection to close
   }
@@ -960,7 +1142,7 @@ export class PostgresRepository implements IStateRepository {
           created_at: Date | string;
         }>(`SELECT machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at FROM sealpack_pools`),
         this.pool.query<{ record: PullRecord }>(
-          `SELECT record FROM sealpack_pulls ORDER BY created_at DESC LIMIT 500`,
+          `SELECT record FROM sealpack_pulls WHERE machine_id <> 'daily_capsule' ORDER BY created_at DESC LIMIT 500`,
         ),
         this.pool.query<{ tx_hash: string; consumed_for: string }>(
           `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes ORDER BY created_at DESC LIMIT 2000`,
@@ -1017,13 +1199,15 @@ export class PostgresRepository implements IStateRepository {
     const pulls = pullsRes.rows.map((r) => r.record);
     // Defensively reconcile any already-committed pull slots against the active pool snapshot
     for (const pull of pulls) {
-      const pool = pools[pull.machineId];
-      if (pool && pool.poolId === pull.poolId) {
-        const slot = pool.slots[pull.slotIndex];
-        if (slot && !slot.opened) {
-          slot.opened = true;
-          slot.openedAt = pull.createdAt;
-          slot.pullId = pull.pullId;
+      if (pull.machineId === "spark" || pull.machineId === "nova" || pull.machineId === "sovereign") {
+        const pool = pools[pull.machineId];
+        if (pool && pool.poolId === pull.poolId) {
+          const slot = pool.slots[pull.slotIndex];
+          if (slot && !slot.opened) {
+            slot.opened = true;
+            slot.openedAt = pull.createdAt;
+            slot.pullId = pull.pullId;
+          }
         }
       }
     }
@@ -1885,6 +2069,131 @@ export class PostgresRepository implements IStateRepository {
   ): Promise<Record<string, unknown> | null> {
     await this.init();
     return getTokenMetadataJsonSql(this.pool, tokenIdOrCardId, this.netCfg, contractAddress);
+  }
+
+  async getDailyStatus(wallet: string, nowOverride?: Date): Promise<DailyStatusDTO> {
+    await this.init();
+    return getDailyStatusSql(this.pool, wallet, nowOverride);
+  }
+
+  async claimDailyFreePack(params: {
+    wallet: string;
+    stateSnapshot?: PersistedState;
+    nowOverride?: Date;
+    idempotencyKey?: string | null;
+  }): Promise<DailyClaimResultDTO> {
+    await this.init();
+    return this.withTx((client) =>
+      claimDailyFreePackSql(
+        client,
+        {
+          wallet: params.wallet,
+          nowOverride: params.nowOverride,
+          idempotencyKey: params.idempotencyKey,
+        },
+        this.netCfg,
+      ),
+    );
+  }
+
+  async getMyShowcaseSettings(wallet: string): Promise<ShowcaseSettingsDTO> {
+    await this.init();
+    return getMyShowcaseSettingsSql(this.pool, wallet);
+  }
+
+  async updateMyShowcaseSettings(params: {
+    wallet: string;
+    isPublic: boolean;
+    displayName?: string;
+    bio?: string;
+    featuredCardIds?: string[];
+    stateSnapshot?: PersistedState;
+  }): Promise<ShowcaseSettingsDTO> {
+    await this.init();
+    return this.withTx((client) =>
+      updateMyShowcaseSettingsSql(client, {
+        wallet: params.wallet,
+        isPublic: params.isPublic,
+        displayName: params.displayName,
+        bio: params.bio,
+        featuredCardIds: params.featuredCardIds,
+      }),
+    );
+  }
+
+  async getPublicShowcase(params: {
+    targetWallet: string;
+    viewerWallet?: string | null;
+    stateSnapshot?: PersistedState;
+  }): Promise<PublicShowcaseDTO | null> {
+    await this.init();
+    return getPublicShowcaseSql(this.pool, this.withTxBound, {
+      targetWallet: params.targetWallet,
+      viewerWallet: params.viewerWallet,
+    });
+  }
+
+  async getRetentionMetrics(_stateSnapshot?: PersistedState): Promise<RetentionMetricsDTO> {
+    await this.init();
+    return getRetentionMetricsSql(this.pool);
+  }
+
+  async getMyDuelDeck(wallet: string): Promise<DuelDeckDTO | null> {
+    await this.init();
+    return getMyDuelDeckSql(this.pool, wallet);
+  }
+
+  async saveDuelDeck(params: {
+    wallet: string;
+    deckName?: string;
+    cardInstanceIds: string[];
+  }): Promise<DuelDeckDTO> {
+    await this.init();
+    return this.withTx((client) => saveDuelDeckSql(client, params));
+  }
+
+  async setDefenseConsent(params: { wallet: string; enabled: boolean }): Promise<DuelDeckDTO> {
+    await this.init();
+    return this.withTx((client) => setDefenseConsentSql(client, params));
+  }
+
+  async listDuelOpponents(params: {
+    challengerWallet: string;
+    seasonId?: string;
+    nowOverride?: Date;
+    offerSecretOverride?: string;
+  }): Promise<DuelOpponentOfferDTO[]> {
+    await this.init();
+    return listDuelOpponentsSql(this.pool, params);
+  }
+
+  async playDeckDuel(params: PlayDeckDuelParams): Promise<PlayDeckDuelResultDTO> {
+    await this.init();
+    return this.withTx((client) => playDeckDuelSql(client, params));
+  }
+
+  async getDuelDetail(duelId: string): Promise<DuelRecordDTO | null> {
+    await this.init();
+    return getDuelDetailSql(this.pool, duelId);
+  }
+
+  async listDuels(params: {
+    wallet?: string;
+    limit?: number;
+    includePractice?: boolean;
+  }): Promise<DuelRecordDTO[]> {
+    await this.init();
+    return listDuelsSql(this.pool, params);
+  }
+
+  async verifyDuelById(duelId: string): Promise<ReplayVerificationResult | null> {
+    await this.init();
+    return verifyDuelByIdSql(this.pool, duelId);
+  }
+
+  async getDuelStandings(params?: { seasonId?: string; limit?: number }): Promise<DuelStandingDTO[]> {
+    await this.init();
+    return getDuelStandingsSql(this.pool, params);
   }
 
   async close(): Promise<void> {

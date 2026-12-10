@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, ExternalLink, Gift, Layers, PackageOpen, RefreshCw, Swords } from "lucide-react";
+import { Activity, ArrowLeftRight, ExternalLink, Gift, Layers, PackageOpen, RefreshCw, Shield, Swords } from "lucide-react";
 import { useNetwork } from "../context/NetworkContext";
 import type { ActivityCategory, ActivityEventDTO, PullRecord } from "../services/api";
 import { soundEngine } from "../services/sound";
@@ -14,12 +14,14 @@ interface LiveFeedViewProps {
   onRefreshActivity?: () => void;
   onOpenProof: (pullId: string) => void;
   onSelectCard?: (cardInstanceId: string) => void;
+  onInspectDuel?: (duelId: string) => void;
 }
 
 const CATEGORIES: Array<{ id: ActivityCategory; label: string }> = [
   { id: "all", label: "All Events" },
   { id: "pulls", label: "Packs & Vault" },
   { id: "battles", label: "Battles" },
+  { id: "duels", label: "Deck Duels" },
   { id: "gifts", label: "Gifts" },
   { id: "trades", label: "Trades" },
 ];
@@ -27,6 +29,7 @@ const CATEGORIES: Array<{ id: ActivityCategory; label: string }> = [
 const EVENT_KIND_LABELS: Record<string, string> = {
   PACK_PULL: "Pack Opened",
   BATTLE_SETTLED: "Battle Settled",
+  DUEL_SETTLED: "Deck Duel",
   BATTLE_CREATED: "Battle Created",
   BATTLE_JOINED: "Battle Joined",
   GIFT_CREATED: "Gift Sent",
@@ -58,6 +61,7 @@ function humanizeActivityText(text: string): string {
 
 function CategoryIcon({ category }: { category: ActivityEventDTO["category"] }) {
   if (category === "battles") return <Swords size={15} style={{ color: "#fb7185", flexShrink: 0 }} />;
+  if (category === "duels") return <Shield size={15} style={{ color: "#c7f284", flexShrink: 0 }} />;
   if (category === "gifts") return <Gift size={15} style={{ color: "#38bdf8", flexShrink: 0 }} />;
   if (category === "trades") return <ArrowLeftRight size={15} style={{ color: "#34d399", flexShrink: 0 }} />;
   return <PackageOpen size={15} style={{ color: "var(--primary)", flexShrink: 0 }} />;
@@ -72,6 +76,7 @@ export function LiveFeedView({
   onRefreshActivity,
   onOpenProof,
   onSelectCard,
+  onInspectDuel,
 }: LiveFeedViewProps) {
   const { networkConfig } = useNetwork();
   const showUnified = activityEvents.length > 0 || activeCategory !== "all";
@@ -158,6 +163,17 @@ export function LiveFeedView({
                     <span className="mono" style={{ fontSize: 12, fontWeight: 700, color: "var(--gold)" }}>
                       ${ev.amountUsdc.toFixed(2)} USDC
                     </span>
+                  )}
+
+                  {ev.kind === "DUEL_SETTLED" && onInspectDuel && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onInspectDuel(ev.referenceId)}
+                    >
+                      <Shield size={12} />
+                      <span>Watch Replay</span>
+                    </button>
                   )}
 
                   {ev.primaryCardInstanceId && onSelectCard && (

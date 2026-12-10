@@ -4,9 +4,7 @@ import { applyBaselineMigration } from "./001_baseline.js";
 import { applyP0SchemaMigration } from "./002_ledger_schema.js";
 import { applyP0Seed } from "./002_ledger_seed.js";
 import { applyP1BattlesSchemaMigration } from "./003_battles_schema.js";
-import { applyP1Seed } from "./003_battles_seed.js";
 import { applyP2SocialSchemaMigration } from "./004_social_schema.js";
-import { applyP2Seed } from "./004_social_seed.js";
 import { applyP3OnchainNftSchemaMigration } from "./005_onchain_nft_schema.js";
 import { applySecurityVaultHardeningMigration } from "./006_security_vault_hardening.js";
 import { applyP01EconomicIsolationMigration } from "./007_economic_isolation.js";
@@ -14,6 +12,9 @@ import { applyPromoPassMigration } from "./008_promo_pass_sessions.js";
 import { applyDynamicPromoCodesMigration } from "./009_dynamic_promo_codes.js";
 import { applySecurityAuditHardeningMigration } from "./010_security_audit_hardening.js";
 import { applyAuditRound2HardeningMigration } from "./011_audit_round2_hardening.js";
+import { applyRetentionFoundationMigration } from "./012_retention_foundation.js";
+import { applyRetentionHardeningMigration } from "./013_retention_hardening.js";
+import { applyDeckDuelMigration } from "./014_deck_duel.js";
 
 const DDL_ADVISORY_LOCK_KEY = 904200201;
 
@@ -47,9 +48,9 @@ export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promi
 export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
   try {
     const check = await pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010', '011')`,
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010', '011', '012', '013', '013_seed', '014', '014_seed')`,
     );
-    if ((check.rows[0]?.cnt ?? 0) >= 14) {
+    if ((check.rows[0]?.cnt ?? 0) >= 19) {
       return;
     }
   } catch {
@@ -67,6 +68,7 @@ export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
     applied = new Set();
   }
 
+  // Run DDL + cumulative seed atomically in one transaction so a mid-crash never leaves schema without seed
   await withDdlTx(pool, async (client) => {
     await client.query(SCHEMA_SQL);
     if (!applied.has("001")) await applyBaselineMigration(client);
@@ -80,11 +82,22 @@ export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
     if (!applied.has("009")) await applyDynamicPromoCodesMigration(client);
     if (!applied.has("010")) await applySecurityAuditHardeningMigration(client);
     if (!applied.has("011")) await applyAuditRound2HardeningMigration(client);
-  });
-  await withDdlTx(pool, async (client) => {
+    if (!applied.has("012")) await applyRetentionFoundationMigration(client);
+    if (!applied.has("013")) await applyRetentionHardeningMigration(client);
+    if (!applied.has("014")) await applyDeckDuelMigration(client);
+
     await applyP0Seed(client);
-    await applyP1Seed(client);
-    await applyP2Seed(client);
+    await client.query(
+      `
+      INSERT INTO sealpack_schema_migrations (version, name)
+      VALUES
+        ('003_seed', 'p1_battles_missions_and_cosmetics_seed'),
+        ('004_seed', 'p2_social_missions_and_cosmetics_seed'),
+        ('013_seed', 'retention_hardening_catalog_missions_cosmetics_seed'),
+        ('014_seed', 'deck_duel_v2_missions_and_cosmetics_seed')
+      ON CONFLICT (version) DO NOTHING
+      `,
+    );
   });
 }
 

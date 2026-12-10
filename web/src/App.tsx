@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { AppFooter } from "./components/AppFooter";
 import { AppHeader } from "./components/AppHeader";
 import { AppSidebar } from "./components/AppSidebar";
+import type { LegalDocId } from "./config/legalContent";
 import {
   INITIAL_SUBTABS_BY_MODULE,
   type ModuleId,
@@ -11,9 +13,14 @@ import { BattlesView } from "./components/BattlesView";
 import { CardDetailModal } from "./components/CardDetailModal";
 import { CardItemPage } from "./components/CardItemPage";
 import { CollectionView } from "./components/CollectionView";
+import { CollectorShowcasePage } from "./components/CollectorShowcasePage";
+import { DailyCapsuleBanner } from "./components/DailyCapsuleBanner";
+import { DeckDuelReplayModal } from "./components/DeckDuelReplayModal";
+import { DeckDuelView } from "./components/DeckDuelView";
 import { GachaReelMachine, type ReelPhase } from "./components/GachaReelMachine";
 import { GrailVaultView } from "./components/GrailVaultView";
 import { LeaderboardView } from "./components/LeaderboardView";
+import { LegalDocumentPage } from "./components/LegalDocumentPage";
 import { LiveFeedView } from "./components/LiveFeedView";
 import { PackScoutDrawer, type ScoutAutoSubmitRequest } from "./components/PackScoutDrawer";
 import { PackControlSidebar, PackStrip } from "./components/PackShelf";
@@ -33,6 +40,7 @@ import {
   type BattleDetail,
   type BattleMode,
   type BattleWinRule,
+  type DuelRecordDTO,
   type GiftPackDTO,
   type MachineSummary,
   type PullRecord,
@@ -44,6 +52,17 @@ import { soundEngine } from "./services/sound";
 import { shortAddr } from "./services/wallet";
 import { friendlyError } from "./utils/errors";
 
+
+function resolveLegalDocFromLocation(): LegalDocId | null {
+  if (typeof window === "undefined") return null;
+  const pathname = window.location.pathname.replace(/\/+$/, "").toLowerCase();
+  if (pathname === "/terms") return "terms";
+  if (pathname === "/privacy") return "privacy";
+  const hash = window.location.hash.replace(/\/+$/, "").toLowerCase();
+  if (hash === "#/terms") return "terms";
+  if (hash === "#/privacy") return "privacy";
+  return null;
+}
 
 export function App() {
   const { activeNetwork, networkConfig, isMainnet, refreshRuntimeConfig } = useNetwork();
@@ -78,28 +97,102 @@ export function App() {
     const m = window.location.hash.match(/^#\/items\/([^/?#]+)/);
     return m ? decodeURIComponent(m[1]) : null;
   });
+  const [showcaseWallet, setShowcaseWallet] = useState<string | null>(() => {
+    const m = window.location.hash.match(/^#\/collector\/([^/?#]+)/);
+    return m ? decodeURIComponent(m[1]) : null;
+  });
+  const [legalDoc, setLegalDoc] = useState<LegalDocId | null>(() => resolveLegalDocFromLocation());
   const [leaderboardTick, setLeaderboardTick] = useState(0);
+  const [inspectedDuel, setInspectedDuel] = useState<DuelRecordDTO | null>(null);
 
   useEffect(() => {
-    const syncHash = () => {
-      const m = window.location.hash.match(/^#\/items\/([^/?#]+)/);
-      setItemPageId(m ? decodeURIComponent(m[1]) : null);
+    const syncRoute = () => {
+      const mItem = window.location.hash.match(/^#\/items\/([^/?#]+)/);
+      setItemPageId(mItem ? decodeURIComponent(mItem[1]) : null);
+      const mCol = window.location.hash.match(/^#\/collector\/([^/?#]+)/);
+      setShowcaseWallet(mCol ? decodeURIComponent(mCol[1]) : null);
+      setLegalDoc(resolveLegalDocFromLocation());
     };
-    window.addEventListener("hashchange", syncHash);
-    return () => window.removeEventListener("hashchange", syncHash);
+    window.addEventListener("hashchange", syncRoute);
+    window.addEventListener("popstate", syncRoute);
+    return () => {
+      window.removeEventListener("hashchange", syncRoute);
+      window.removeEventListener("popstate", syncRoute);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (legalDoc === "terms") {
+      document.title = "Terms of Use — SealPack";
+    } else if (legalDoc === "privacy") {
+      document.title = "Privacy Policy — SealPack";
+    } else {
+      document.title = "SealPack — Provably Fair Sealed Gacha on Arc & Walrus";
+    }
+    if (legalDoc) {
+      window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+    }
+  }, [legalDoc]);
+
+  const openLegalPage = useCallback((doc: LegalDocId) => {
+    setBattleCardId(null);
+    setItemPageId(null);
+    setShowcaseWallet(null);
+    const targetPath = doc === "terms" ? "/terms" : "/privacy";
+    window.history.pushState(null, "", `${targetPath}${window.location.search}`);
+    setLegalDoc(doc);
   }, []);
 
   const openFullItemPage = useCallback((id: string) => {
     setBattleCardId(null);
-    window.location.hash = `#/items/${encodeURIComponent(id)}`;
+    setShowcaseWallet(null);
+    setLegalDoc(null);
+    const basePath =
+      window.location.pathname.replace(/\/+$/, "").toLowerCase() === "/terms" ||
+      window.location.pathname.replace(/\/+$/, "").toLowerCase() === "/privacy"
+        ? "/"
+        : window.location.pathname;
+    window.history.pushState(
+      null,
+      "",
+      `${basePath}${window.location.search}#/items/${encodeURIComponent(id)}`,
+    );
     setItemPageId(id);
   }, []);
 
   const closeFullItemPage = useCallback(() => {
-    if (window.location.hash.startsWith("#/items/")) {
-      window.location.hash = "";
+    const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
+    const isLegalPath = path === "/terms" || path === "/privacy";
+    const isSpecialHash =
+      window.location.hash.startsWith("#/items/") ||
+      window.location.hash.startsWith("#/collector/") ||
+      window.location.hash.toLowerCase() === "#/terms" ||
+      window.location.hash.toLowerCase() === "#/privacy";
+
+    if (isLegalPath || isSpecialHash) {
+      window.history.pushState(null, "", `/${window.location.search}`);
     }
     setItemPageId(null);
+    setShowcaseWallet(null);
+    setLegalDoc(null);
+  }, []);
+
+  const openPublicShowcase = useCallback((wallet: string) => {
+    setBattleCardId(null);
+    setItemPageId(null);
+    setLegalDoc(null);
+    const clean = wallet.trim().toLowerCase();
+    const basePath =
+      window.location.pathname.replace(/\/+$/, "").toLowerCase() === "/terms" ||
+      window.location.pathname.replace(/\/+$/, "").toLowerCase() === "/privacy"
+        ? "/"
+        : window.location.pathname;
+    window.history.pushState(
+      null,
+      "",
+      `${basePath}${window.location.search}#/collector/${encodeURIComponent(clean)}`,
+    );
+    setShowcaseWallet(clean);
   }, []);
 
   const {
@@ -961,6 +1054,27 @@ export function App() {
     [closeFullItemPage],
   );
 
+  const openDuelReplayById = useCallback(async (duelId: string) => {
+    try {
+      const res = await api.getDuelDetail(duelId);
+      setInspectedDuel(res.duel);
+    } catch (err) {
+      toast.error(friendlyError(err, "Unable to open duel replay."));
+    }
+  }, []);
+
+  const handleDuelSettled = useCallback(async () => {
+    setLeaderboardTick((n) => n + 1);
+    if (isConnected && walletAddress) {
+      try {
+        const col = await api.getCollection(walletAddress);
+        setCollection(col);
+      } catch {
+        // non-blocking collection sync
+      }
+    }
+  }, [isConnected, walletAddress]);
+
   return (
     <div
       className="app-workspace"
@@ -983,6 +1097,8 @@ export function App() {
         isAdminWallet={isAdminWallet}
         promoRemaining={promoSession?.promoRemaining ?? null}
         onOpenPromoPass={() => setPromoModalOpen(true)}
+        activeLegalDoc={legalDoc}
+        onOpenLegal={openLegalPage}
       />
 
       <div className="app-shell-right">
@@ -1028,11 +1144,32 @@ export function App() {
                 onAskScout={(id, prompt) => openScoutWithPrompt(prompt, id)}
                 isPromoSession={isPromoSession}
               />
+            ) : showcaseWallet ? (
+              <CollectorShowcasePage
+                walletAddress={showcaseWallet}
+                onBack={closeFullItemPage}
+                onInspectCard={(id) => openFullItemPage(id)}
+                onInspectDuel={(duelId) => void openDuelReplayById(duelId)}
+              />
+            ) : legalDoc ? (
+              <LegalDocumentPage
+                activeDoc={legalDoc}
+                onSelectDoc={openLegalPage}
+                onBack={closeFullItemPage}
+              />
             ) : (
               <>
                 {activeModule === "gacha" && activeSubTab === "packs" && (
                   selectedMachine ? (
                   <div className="flex flex-col gap-5">
+                    <DailyCapsuleBanner
+                      walletAddress={activeWallet}
+                      isConnected={isConnected}
+                      isPromoSession={isPromoSession}
+                      onOpenConnect={() => void handleOpenConnect()}
+                      onEnsureSession={ensureWalletSession}
+                      onClaimed={() => void refreshAll()}
+                    />
                     {/* Top Compact Booster Pack Selector Row */}
                     <PackStrip
                       machines={machines}
@@ -1158,11 +1295,13 @@ export function App() {
                     totalOwned={collection.totalOwned}
                     totalFmv={collection.totalPortfolioFmvUsdc}
                     totalBuyback={collection.totalBuybackValueUsdc}
+                    isPromoSession={isPromoSession}
                     onBuyback={handleBuyback}
                     onOpenProof={(id) => setProofPullId(id)}
                     onPortfolioChanged={() => void refreshAll()}
                     onEnsureSession={ensureWalletSession}
                     onOpenConnect={() => void handleOpenConnect()}
+                    onOpenPublicShowcase={openPublicShowcase}
                     activeSubTab={
                       activeSubTab === "slabs"
                         ? "inventory"
@@ -1176,6 +1315,20 @@ export function App() {
                       )
                     }
                     hideInternalTabs
+                  />
+                )}
+
+                {activeModule === "gacha" && activeSubTab === "deck-duel" && (
+                  <DeckDuelView
+                    walletAddress={activeWallet}
+                    isConnected={isConnected}
+                    isPromoSession={isPromoSession}
+                    ownedItems={collection.items}
+                    onOpenConnect={() => void handleOpenConnect()}
+                    onEnsureSession={ensureWalletSession}
+                    onDuelSettled={() => {
+                      void handleDuelSettled();
+                    }}
                   />
                 )}
 
@@ -1235,6 +1388,7 @@ export function App() {
                     onRefreshActivity={() => void refreshActivity(activityCategory)}
                     onOpenProof={(id) => setProofPullId(id)}
                     onSelectCard={(id) => setBattleCardId(id)}
+                    onInspectDuel={(duelId) => void openDuelReplayById(duelId)}
                   />
                 )}
               </>
@@ -1270,6 +1424,10 @@ export function App() {
                   setPackModalOpen(false);
                   void handleRipWithWallet();
                 }}
+                onOpenLegal={(doc) => {
+                  setPackModalOpen(false);
+                  openLegalPage(doc);
+                }}
                 onClose={() => setPackModalOpen(false)}
               />
             )}
@@ -1285,6 +1443,14 @@ export function App() {
                   setProofPullId(null);
                   openScoutWithPrompt(prompt, id);
                 }}
+              />
+            )}
+
+            {inspectedDuel && (
+              <DeckDuelReplayModal
+                duel={inspectedDuel}
+                isFreshSettlement={false}
+                onClose={() => setInspectedDuel(null)}
               />
             )}
 
@@ -1317,6 +1483,8 @@ export function App() {
             />
           </div>
         </main>
+
+        <AppFooter activeLegalDoc={legalDoc} onOpenLegal={openLegalPage} />
       </div>
     </div>
   );

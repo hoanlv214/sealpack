@@ -10,21 +10,56 @@ import {
   P0_COSMETICS_SEED,
   P0_MISSIONS_SEED,
 } from "../services/progression.js";
-import { canonicalJson, sha256Hex, type WalrusSealAnchor } from "../services/poolEngine.js";
+import { computeDuelTier, STARTING_RATING, type ReplayVerificationResult } from "../services/deckDuelEngine.js";
+import { canonicalJson, roundUsdc, sha256Hex, type WalrusSealAnchor } from "../services/poolEngine.js";
 import { resolvePullFundingSource } from "../services/provenance.js";
 import type { PersistedState, PullRecord } from "../services/store.js";
+import type { PlayDeckDuelParams } from "./deckDuelSqlRepo.js";
+import { JsonDeckDuelHelper } from "./jsonDeckDuelHelper.js";
+import {
+  buildDailyPullRecord,
+  computeDailyClaimXp,
+  computeEffectiveCurrentStreak,
+  computeNextStreakMilestone,
+  DailyAlreadyClaimedError,
+  drawDailyCapsuleCard,
+  formatUtcDay,
+  getNextResetUtcIso,
+  normalizeFeaturedCardIds,
+  sanitizeIdempotencyKey,
+  sanitizeShowcaseText,
+  shiftUtcDay,
+  ShowcaseValidationError,
+} from "./retentionSqlRepo.js";
 import type {
+  ActivityCategory,
+  ActivityEventDTO,
   BinderCollectionDTO,
   BinderResponseDTO,
   CardFundingSource,
   CardInstanceDetailDTO,
   CosmeticItemDTO,
+  DailyClaimResultDTO,
+  DailyStatusDTO,
+  DuelDeckDTO,
+  DuelOpponentOfferDTO,
+  DuelRecordDTO,
+  DuelStandingDTO,
+  LeaderboardEntryDTO,
+  LeaderboardResponseDTO,
+  LeaderboardSortBy,
   MissionProgressDTO,
   OutboxJobRecord,
   OwnershipEventDTO,
+  OwnershipState,
   PayoutRecordSummary,
+  PlayDeckDuelResultDTO,
   ProgressionResponseDTO,
+  PublicShowcaseCardDTO,
+  PublicShowcaseDTO,
   ReservedBuybackBatch,
+  RetentionMetricsDTO,
+  ShowcaseSettingsDTO,
   StagedBuybackAnchorPayload,
 } from "./types.js";
 
@@ -60,6 +95,43 @@ export class JsonP0StoreHelper {
   private outboxJobs = new Map<string, OutboxJobRecord>();
   private blobShaOverrides = new Map<string, string>();
   private nonceSeq = new Map<string, number>();
+  private dailyClaims = new Map<
+    string,
+    {
+      claimId: string;
+      wallet: string;
+      claimDayUtc: string;
+      cardInstanceId: string;
+      streakDay: number;
+      xpAwarded: number;
+      idempotencyKey: string | null;
+      pull: PullRecord;
+      createdAt: string;
+      card: ReturnType<typeof drawDailyCapsuleCard>;
+    }
+  >();
+  private dailyStreaks = new Map<
+    string,
+    { currentStreak: number; longestStreak: number; totalClaims: number; lastClaimDayUtc: string | null }
+  >();
+  private collectorProfiles = new Map<string, ShowcaseSettingsDTO>();
+  private nowFn: () => Date = () => new Date();
+  private readonly deckDuel = new JsonDeckDuelHelper({
+    getNow: () => this.nowFn(),
+    getEffectiveOwnershipState: (pull) => this.getEffectiveOwnershipState(pull),
+    isPublicShowcase: (wallet) => {
+      const prof = this.collectorProfiles.get(wallet.trim().toLowerCase());
+      return {
+        isPublic: Boolean(prof?.isPublic),
+        displayName: prof?.displayName || "",
+      };
+    },
+    appendProgressionEvent: (evt) => this.appendProgressionEvent(evt),
+  });
+
+  setClock(nowFn: () => Date) {
+    this.nowFn = nowFn;
+  }
 
   recordPullsRevealed(pulls: PullRecord[], originType: "PACK_PULL" | "VAULT_GRAIL", isCombo: boolean) {
     for (const p of pulls) {
@@ -468,10 +540,10 @@ export class JsonP0StoreHelper {
     return { progressionUpdated: inserted };
   }
 
-  private getEffectiveOwnershipState(pull: PullRecord): "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" {
+  private getEffectiveOwnershipState(pull: PullRecord): OwnershipState {
     if (pull.status === "BOUGHT_BACK") return "BOUGHT_BACK";
     if (this.activeCardPayout.has(pull.pullId)) return "BUYBACK_PENDING";
-    return "OWNED";
+    return pull.ownershipState ?? "OWNED";
   }
 
   getBinderData(state: PersistedState | null, wallet: string): BinderResponseDTO {
@@ -540,6 +612,9 @@ export class JsonP0StoreHelper {
     if (!pull) return null;
     const ownState = this.getEffectiveOwnershipState(pull);
     const colId = pull.poolId.startsWith("vault_") ? "grail_vault" : pull.machineId;
+    const fundingSource = resolveJsonPullFundingSource(pull);
+    const scoreEligible =
+      ownState === "OWNED" && fundingSource !== "FREE_DAILY" && colId !== "daily_capsule";
     const receiptSha = pull.walrusPullProof?.contentSha256 || sha256Hex(canonicalJson(pull));
     const events = this.ownershipEvents.get(pull.pullId) || [
       {
@@ -575,7 +650,7 @@ export class JsonP0StoreHelper {
       currentOwnerWallet: ownState === "BOUGHT_BACK" ? null : pull.ownerWallet.toLowerCase(),
       ownershipState: ownState,
       isDemoSponsored: Boolean(pull.isDemoSponsored ?? pull.arcPayment?.sponsored),
-      fundingSource: resolveJsonPullFundingSource(pull),
+      fundingSource,
       mintStatus: "NONE",
       erc721Contract: null,
       erc721TokenId: null,
@@ -610,52 +685,57 @@ export class JsonP0StoreHelper {
       boughtBackAt: pull.boughtBackAt || null,
       withdrawnAt: null,
       scoreContributionV1: {
-        eligible: ownState === "OWNED",
-        basePoints: ownState === "OWNED" ? computeCardIndividualScoreV1(pull.card.rarity, false) : 0,
-        maxWithDuplicateBonus: ownState === "OWNED" ? computeCardIndividualScoreV1(pull.card.rarity, true) : 0,
+        eligible: scoreEligible,
+        basePoints: scoreEligible ? computeCardIndividualScoreV1(pull.card.rarity, false) : 0,
+        maxWithDuplicateBonus: scoreEligible ? computeCardIndividualScoreV1(pull.card.rarity, true) : 0,
         formulaVersion: "v1",
       },
       evidenceBoundaryNote:
-        "Walrus proves reveal & commitment authenticity only; current ownership is authoritative in Neon Vault Ledger (or Arc ERC-721 once withdrawn).",
+        fundingSource === "FREE_DAILY" || colId === "daily_capsule"
+          ? "Off-chain Promo Distribution (Server CSPRNG). Daily Capsule collectibles are $0 check-in rewards and are not pre-sealed on Walrus or eligible for USDC buyback or ERC-721 withdrawal."
+          : "Walrus proves reveal & commitment authenticity only; current ownership is authoritative in Neon Vault Ledger (or Arc ERC-721 once withdrawn).",
       ownershipTimeline: events,
-      proofs: [
-        ...(pull.walrusPoolSeal
-          ? [
+      proofs:
+        fundingSource === "FREE_DAILY" || colId === "daily_capsule"
+          ? []
+          : [
+              ...(pull.walrusPoolSeal
+                ? [
+                    {
+                      proofId: `proof_pool_${pull.pullId}`,
+                      proofKind: "POOL_SEAL" as const,
+                      proofStatus: (pull.walrusPoolSeal.blobId ? "ANCHORED" : "STAGED") as "ANCHORED" | "STAGED",
+                      receiptContentSha256: pull.walrusPoolSeal.contentSha256,
+                      walrusBlobId: pull.walrusPoolSeal.blobId || null,
+                      walrusBlobSha256: null,
+                      walrusUrl: pull.walrusPoolSeal.walrusUrl || null,
+                      mode: pull.walrusPoolSeal.mode,
+                      entryName: pull.walrusPoolSeal.entryName,
+                      collectionName: pull.walrusPoolSeal.collection,
+                      verifiedAt: null,
+                      createdAt: pull.walrusPoolSeal.sealedAt,
+                    },
+                  ]
+                : []),
               {
-                proofId: `proof_pool_${pull.pullId}`,
-                proofKind: "POOL_SEAL" as const,
-                proofStatus: (pull.walrusPoolSeal.blobId ? "ANCHORED" : "STAGED") as "ANCHORED" | "STAGED",
-                receiptContentSha256: pull.walrusPoolSeal.contentSha256,
-                walrusBlobId: pull.walrusPoolSeal.blobId || null,
-                walrusBlobSha256: null,
-                walrusUrl: pull.walrusPoolSeal.walrusUrl || null,
-                mode: pull.walrusPoolSeal.mode,
-                entryName: pull.walrusPoolSeal.entryName,
-                collectionName: pull.walrusPoolSeal.collection,
+                proofId: `proof_rev_${pull.pullId}`,
+                proofKind: "REVEAL_RECEIPT",
+                proofStatus: this.blobShaOverrides.has(pull.pullId)
+                  ? "VERIFIED"
+                  : pull.walrusPullProof?.blobId
+                    ? "ANCHORED"
+                    : "STAGED",
+                receiptContentSha256: receiptSha,
+                walrusBlobId: pull.walrusPullProof?.blobId || null,
+                walrusBlobSha256: this.blobShaOverrides.get(pull.pullId) || null,
+                walrusUrl: pull.walrusPullProof?.walrusUrl || null,
+                mode: pull.walrusPullProof?.mode || "local_staged",
+                entryName: pull.walrusPullProof?.entryName || pull.pullId,
+                collectionName: pull.walrusPullProof?.collection || this.netCfg.morse.collections.packPulls,
                 verifiedAt: null,
-                createdAt: pull.walrusPoolSeal.sealedAt,
+                createdAt: pull.createdAt,
               },
-            ]
-          : []),
-        {
-          proofId: `proof_rev_${pull.pullId}`,
-          proofKind: "REVEAL_RECEIPT",
-          proofStatus: this.blobShaOverrides.has(pull.pullId)
-            ? "VERIFIED"
-            : pull.walrusPullProof?.blobId
-              ? "ANCHORED"
-              : "STAGED",
-          receiptContentSha256: receiptSha,
-          walrusBlobId: pull.walrusPullProof?.blobId || null,
-          walrusBlobSha256: this.blobShaOverrides.get(pull.pullId) || null,
-          walrusUrl: pull.walrusPullProof?.walrusUrl || null,
-          mode: pull.walrusPullProof?.mode || "local_staged",
-          entryName: pull.walrusPullProof?.entryName || pull.pullId,
-          collectionName: pull.walrusPullProof?.collection || this.netCfg.morse.collections.packPulls,
-          verifiedAt: null,
-          createdAt: pull.createdAt,
-        },
-      ],
+            ],
       legacyPull: pull,
     };
   }
@@ -677,8 +757,10 @@ export class JsonP0StoreHelper {
         ownershipState: "OWNED",
       })),
     );
-    const now = new Date();
+    const now = this.nowFn();
     const wEvents = this.progressionEvents.filter((e) => e.wallet === walletLower);
+    const streakRow = this.dailyStreaks.get(walletLower);
+    const maxDailyStreak = Math.max(streakRow?.longestStreak ?? 0, streakRow?.currentStreak ?? 0);
 
     const missions: MissionProgressDTO[] = P0_MISSIONS_SEED.map((m) => {
       const periodKey = getPeriodKey(m.cadence, now);
@@ -703,6 +785,14 @@ export class JsonP0StoreHelper {
         ).size;
       } else if (m.metricType === "COLLECTION_SCORE") {
         progressValue = score.totalScore;
+      } else if (m.metricType === "DAILY_CLAIMS") {
+        progressValue = new Set(wEvents.filter((e) => e.eventType === "DAILY_FREE_CLAIMED" && inPeriod(e.createdAt)).map((e) => e.entityId)).size;
+      } else if (m.metricType === "DAILY_STREAK") {
+        progressValue = maxDailyStreak;
+      } else if (m.metricType === "DUELS_PLAYED") {
+        progressValue = new Set(wEvents.filter((e) => e.eventType === "DUEL_PLAYED" && inPeriod(e.createdAt)).map((e) => e.entityId)).size;
+      } else if (m.metricType === "DUELS_WON") {
+        progressValue = new Set(wEvents.filter((e) => e.eventType === "DUEL_WON" && inPeriod(e.createdAt)).map((e) => e.entityId)).size;
       }
       const completed = progressValue >= m.targetValue;
       const claimed = this.claimedMissions.has(`${walletLower}:${m.missionId}:${periodKey}`);
@@ -803,5 +893,600 @@ export class JsonP0StoreHelper {
     eq[target.kind] = target.cosmeticId;
     this.equippedCosmetics.set(walletLower, eq);
     return this.getProgressionData(state, walletLower);
+  }
+
+  getDailyStatus(wallet: string, nowOverride?: Date): DailyStatusDTO {
+    const walletLower = wallet.trim().toLowerCase();
+    const now = nowOverride || this.nowFn();
+    const todayUtc = formatUtcDay(now);
+    const nextResetUtcIso = getNextResetUtcIso(todayUtc);
+    const sRow = this.dailyStreaks.get(walletLower) || null;
+    const currentStreak = computeEffectiveCurrentStreak(sRow, todayUtc);
+    const longestStreak = Math.max(currentStreak, sRow?.longestStreak ?? 0);
+    const totalClaims = sRow?.totalClaims ?? 0;
+    const claim = this.dailyClaims.get(`${walletLower}:${todayUtc}`) || null;
+
+    return {
+      wallet: walletLower,
+      todayUtc,
+      nextResetUtcIso,
+      claimedToday: Boolean(claim),
+      currentStreak,
+      longestStreak,
+      totalClaims,
+      nextStreakMilestone: computeNextStreakMilestone(currentStreak),
+      todayClaim: claim
+        ? {
+            claimId: claim.claimId,
+            cardInstanceId: claim.cardInstanceId,
+            streakDay: claim.streakDay,
+            xpAwarded: claim.xpAwarded,
+            claimedAt: claim.createdAt,
+            card: claim.card,
+          }
+        : null,
+    };
+  }
+
+  claimDailyFreePack(
+    state: PersistedState | null,
+    wallet: string,
+    nowOverride?: Date,
+    idempotencyKey?: string | null,
+  ): DailyClaimResultDTO {
+    const walletLower = wallet.trim().toLowerCase();
+    const cleanIdemKey = sanitizeIdempotencyKey(idempotencyKey);
+    const now = nowOverride || this.nowFn();
+    const todayUtc = formatUtcDay(now);
+    const yesterdayUtc = shiftUtcDay(todayUtc, -1);
+    const nowIso = now.toISOString();
+    const nextResetUtcIso = getNextResetUtcIso(todayUtc);
+    const claimKey = `${walletLower}:${todayUtc}`;
+
+    const existing = this.dailyClaims.get(claimKey);
+    if (existing) {
+      const existingStatus = this.getDailyStatus(walletLower, now);
+      if (cleanIdemKey && existing.idempotencyKey === cleanIdemKey) {
+        return {
+          claimId: existing.claimId,
+          claimDayUtc: todayUtc,
+          streakDay: existing.streakDay,
+          longestStreak: existingStatus.longestStreak,
+          totalClaims: existingStatus.totalClaims,
+          xpAwarded: existing.xpAwarded,
+          idempotentReplay: true,
+          pull: existing.pull,
+          status: existingStatus,
+        };
+      }
+      throw new DailyAlreadyClaimedError(todayUtc, nextResetUtcIso, existingStatus);
+    }
+
+    const prev = this.dailyStreaks.get(walletLower);
+    const streakDay = prev && prev.lastClaimDayUtc === yesterdayUtc ? Math.max(1, prev.currentStreak + 1) : 1;
+    const longestStreak = Math.max(streakDay, prev?.longestStreak ?? 0);
+    const totalClaims = (prev?.totalClaims ?? 0) + 1;
+    const xpAwarded = computeDailyClaimXp(streakDay);
+
+    const card = drawDailyCapsuleCard();
+    const compactDay = todayUtc.replace(/-/g, "");
+    const suffix = randomBytes(4).toString("hex");
+    const claimId = `dclaim_${compactDay}_${suffix}`;
+    const pullId = `dpull_${compactDay}_${suffix}`;
+
+    const pull = buildDailyPullRecord({
+      claimId,
+      pullId,
+      walletLower,
+      slotIndex: totalClaims,
+      card,
+      createdAt: nowIso,
+    });
+
+    // Reserve synchronously before any mutation so concurrent promises cannot double-claim
+    this.dailyClaims.set(claimKey, {
+      claimId,
+      wallet: walletLower,
+      claimDayUtc: todayUtc,
+      cardInstanceId: pullId,
+      streakDay,
+      xpAwarded,
+      idempotencyKey: cleanIdemKey,
+      pull,
+      createdAt: nowIso,
+      card,
+    });
+
+    this.dailyStreaks.set(walletLower, {
+      currentStreak: streakDay,
+      longestStreak,
+      totalClaims,
+      lastClaimDayUtc: todayUtc,
+    });
+
+    if (state) {
+      state.pulls.unshift(pull);
+    }
+    this.ownershipEvents.set(pullId, [
+      {
+        eventId: `evt_rev_${pullId}`,
+        cardInstanceId: pullId,
+        eventType: "REVEALED",
+        fromState: null,
+        toState: "OWNED",
+        fromWallet: null,
+        toWallet: walletLower,
+        payoutId: null,
+        arcTxHash: pull.arcPayment.txHash,
+        metadata: { originType: "DAILY_FREE", claimDayUtc: todayUtc, streakDay },
+        createdAt: nowIso,
+      },
+    ]);
+    this.appendProgressionEvent({
+      wallet: walletLower,
+      eventType: "DAILY_FREE_CLAIMED",
+      entityId: todayUtc,
+      xpDelta: xpAwarded,
+      idempotencyKey: `daily_free_claim:${walletLower}:${todayUtc}`,
+      payload: { claimId, streakDay, cardId: card.id, cardInstanceId: pullId },
+      createdAt: nowIso,
+    });
+
+    return {
+      claimId,
+      claimDayUtc: todayUtc,
+      streakDay,
+      longestStreak,
+      totalClaims,
+      xpAwarded,
+      pull,
+      status: this.getDailyStatus(walletLower, now),
+    };
+  }
+
+  getMyShowcaseSettings(wallet: string): ShowcaseSettingsDTO {
+    const walletLower = wallet.trim().toLowerCase();
+    return (
+      this.collectorProfiles.get(walletLower) || {
+        wallet: walletLower,
+        isPublic: false,
+        displayName: "",
+        bio: "",
+        featuredCardIds: [],
+        updatedAt: null,
+      }
+    );
+  }
+
+  updateMyShowcaseSettings(
+    state: PersistedState | null,
+    params: {
+      wallet: string;
+      isPublic: boolean;
+      displayName?: string;
+      bio?: string;
+      featuredCardIds?: string[];
+    },
+  ): ShowcaseSettingsDTO {
+    const walletLower = params.wallet.trim().toLowerCase();
+    if (typeof params.isPublic !== "boolean") {
+      throw new ShowcaseValidationError("isPublic must be a boolean.");
+    }
+    const featuredCardIds = normalizeFeaturedCardIds(params.featuredCardIds);
+    const displayName = sanitizeShowcaseText(params.displayName, 32);
+    const bio = sanitizeShowcaseText(params.bio, 160);
+
+    const pulls = state?.pulls || [];
+    for (const id of featuredCardIds) {
+      const card = pulls.find((p) => p.pullId === id);
+      if (
+        !card ||
+        card.ownerWallet.toLowerCase() !== walletLower ||
+        this.getEffectiveOwnershipState(card) !== "OWNED"
+      ) {
+        throw new ShowcaseValidationError(`Featured slab ${id} is not currently OWNED by wallet ${walletLower}.`);
+      }
+    }
+
+    const updated: ShowcaseSettingsDTO = {
+      wallet: walletLower,
+      isPublic: params.isPublic,
+      displayName,
+      bio,
+      featuredCardIds,
+      updatedAt: this.nowFn().toISOString(),
+    };
+    this.collectorProfiles.set(walletLower, updated);
+    return updated;
+  }
+
+  getPublicShowcase(
+    state: PersistedState | null,
+    params: { targetWallet: string; viewerWallet?: string | null },
+  ): PublicShowcaseDTO | null {
+    const targetLower = params.targetWallet.trim().toLowerCase();
+    const viewerLower = params.viewerWallet ? params.viewerWallet.trim().toLowerCase() : null;
+    const profile = this.collectorProfiles.get(targetLower);
+    const isOwner = viewerLower === targetLower;
+    const isPublic = Boolean(profile?.isPublic);
+    if (!isPublic && !isOwner) {
+      return null;
+    }
+
+    const prog = this.getProgressionData(state, targetLower);
+    const binder = this.getBinderData(state, targetLower);
+    const daily = this.getDailyStatus(targetLower);
+    const pinnedIds = profile?.featuredCardIds || [];
+    const pulls = state?.pulls || [];
+    const featuredCards: PublicShowcaseCardDTO[] = [];
+
+    for (const id of pinnedIds) {
+      const pull = pulls.find((p) => p.pullId === id);
+      if (
+        !pull ||
+        pull.ownerWallet.toLowerCase() !== targetLower ||
+        this.getEffectiveOwnershipState(pull) !== "OWNED"
+      ) {
+        continue;
+      }
+      featuredCards.push({
+        cardInstanceId: pull.pullId,
+        collectionId: pull.poolId.startsWith("vault_") ? "grail_vault" : pull.machineId,
+        card: pull.card,
+        serialNumber: 1,
+        fundingSource: resolveJsonPullFundingSource(pull),
+        revealedAt: pull.createdAt,
+        walrusBlobId: pull.walrusPullProof?.blobId || null,
+      });
+    }
+
+    const milestoneSets = binder.collections.filter((c) => c.countsTowardSetMilestones);
+    const totalMilestoneTarget = milestoneSets.reduce((acc, s) => acc + s.totalCards, 0);
+    const totalMilestoneOwned = milestoneSets.reduce((acc, s) => acc + s.uniqueOwned, 0);
+    const binderCompletionPct =
+      totalMilestoneTarget > 0 ? Math.round((totalMilestoneOwned / totalMilestoneTarget) * 1000) / 10 : 0;
+    const completedBindersCount = milestoneSets.filter((s) => s.uniqueOwned >= s.totalCards && s.totalCards > 0).length;
+
+    return {
+      wallet: targetLower,
+      displayName: profile?.displayName || "",
+      bio: profile?.bio || "",
+      isPublic,
+      isOwnerPreview: !isPublic && isOwner,
+      updatedAt: profile?.updatedAt ?? null,
+      stats: {
+        level: prog.xp.level,
+        totalXp: prog.xp.totalXp,
+        collectionScoreV1: prog.score.totalScore,
+        ownedSlabsCount: prog.score.ownedTotalCount,
+        uniqueCardsOwned: prog.score.ownedUniqueCount,
+        binderCompletionPct,
+        completedBindersCount,
+        currentStreak: daily.currentStreak,
+        longestStreak: daily.longestStreak,
+      },
+      equippedFrame: prog.equippedFrame,
+      equippedBadge: prog.equippedBadge,
+      featuredCards,
+      duelProfile: this.deckDuel.getShowcaseDuelProfile(targetLower),
+    };
+  }
+
+  getMyDuelDeck(state: PersistedState | null, wallet: string): DuelDeckDTO | null {
+    return this.deckDuel.getMyDuelDeck(state, wallet);
+  }
+
+  saveDuelDeck(
+    state: PersistedState | null,
+    params: { wallet: string; deckName?: string; cardInstanceIds: string[] },
+  ): DuelDeckDTO {
+    return this.deckDuel.saveDuelDeck(state, params);
+  }
+
+  setDefenseConsent(
+    state: PersistedState | null,
+    params: { wallet: string; enabled: boolean },
+  ): DuelDeckDTO {
+    return this.deckDuel.setDefenseConsent(state, params);
+  }
+
+  listDuelOpponents(
+    state: PersistedState | null,
+    params: {
+      challengerWallet: string;
+      seasonId?: string;
+      nowOverride?: Date;
+      offerSecretOverride?: string;
+    },
+  ): DuelOpponentOfferDTO[] {
+    return this.deckDuel.listDuelOpponents(state, params);
+  }
+
+  playDeckDuel(state: PersistedState | null, params: PlayDeckDuelParams): PlayDeckDuelResultDTO {
+    return this.deckDuel.playDeckDuel(state, params);
+  }
+
+  getDuelDetail(duelId: string): DuelRecordDTO | null {
+    return this.deckDuel.getDuelDetail(duelId);
+  }
+
+  listDuels(params: { wallet?: string; limit?: number; includePractice?: boolean }): DuelRecordDTO[] {
+    return this.deckDuel.listDuels(params);
+  }
+
+  verifyDuelById(duelId: string): ReplayVerificationResult | null {
+    return this.deckDuel.verifyDuelById(duelId);
+  }
+
+  getDuelStandings(params?: { seasonId?: string; limit?: number }): DuelStandingDTO[] {
+    return this.deckDuel.getDuelStandings(params);
+  }
+
+  getLeaderboard(
+    state: PersistedState | null,
+    params: { sortBy?: LeaderboardSortBy; limit?: number; viewerWallet?: string },
+  ): LeaderboardResponseDTO {
+    const sortBy: LeaderboardSortBy = params.sortBy || "score";
+    const limit = Math.min(100, Math.max(1, params.limit || 50));
+    const viewerLower = params.viewerWallet ? params.viewerWallet.trim().toLowerCase() : null;
+    const botLower = "0x000000000000000000000000000000000000b075";
+
+    const cardsByWallet = new Map<
+      string,
+      {
+        cards: Array<{ collectionId: string; cardDefinitionId: string; rarity: RarityTier; ownershipState: OwnershipState }>;
+        fmv: number;
+      }
+    >();
+    for (const p of state?.pulls || []) {
+      const w = p.ownerWallet.toLowerCase();
+      if (!w || w === botLower) continue;
+      if (this.getEffectiveOwnershipState(p) !== "OWNED") continue;
+      let bucket = cardsByWallet.get(w);
+      if (!bucket) {
+        bucket = { cards: [], fmv: 0 };
+        cardsByWallet.set(w, bucket);
+      }
+      const colId = p.poolId.startsWith("vault_") ? "grail_vault" : p.machineId;
+      if (resolveJsonPullFundingSource(p) !== "FREE_DAILY" && colId !== "daily_capsule") {
+        bucket.cards.push({
+          collectionId: colId,
+          cardDefinitionId: p.card.id,
+          rarity: p.card.rarity as RarityTier,
+          ownershipState: "OWNED",
+        });
+      }
+      bucket.fmv += p.card.fmvUsdc;
+    }
+
+    const xpTotals = new Map<string, number>();
+    for (const evt of this.progressionEvents) {
+      if (evt.wallet === botLower) continue;
+      xpTotals.set(evt.wallet, (xpTotals.get(evt.wallet) ?? 0) + evt.xpDelta);
+    }
+
+    const duelStandings = this.deckDuel.getAllSeasonStandingWallets();
+    const allWallets = new Set<string>([
+      ...cardsByWallet.keys(),
+      ...xpTotals.keys(),
+      ...duelStandings.keys(),
+    ]);
+    if (viewerLower && /^0x[0-9a-f]{40}$/.test(viewerLower) && viewerLower !== botLower) {
+      allWallets.add(viewerLower);
+    }
+
+    const entriesUnsorted: Omit<LeaderboardEntryDTO, "rank">[] = [];
+    for (const w of allWallets) {
+      const owned = cardsByWallet.get(w);
+      const scoreBreak = computeCollectionScoreV1(owned?.cards || []);
+      const totalXp = xpTotals.get(w) ?? 0;
+      const lvl = computeLevelV1(totalXp).level;
+      const st = duelStandings.get(w);
+      const rating = st?.rating ?? STARTING_RATING;
+      const duelsWon = st?.wins ?? 0;
+      const duelsPlayed = st ? st.wins + st.losses + st.draws : 0;
+      entriesUnsorted.push({
+        wallet: w,
+        isHouseBot: false,
+        collectionScoreV1: scoreBreak.totalScore,
+        totalXp,
+        level: lvl,
+        ownedSlabs: scoreBreak.ownedTotalCount,
+        ownedUnique: scoreBreak.ownedUniqueCount,
+        totalPortfolioFmvUsdc: roundUsdc(owned?.fmv ?? 0, 4),
+        battlesPlayed: 0,
+        battlesWon: 0,
+        duelRating: rating,
+        duelsPlayed,
+        duelsWon,
+        duelTier: computeDuelTier(rating),
+        equippedBadgeName: null,
+        equippedFrameClass: null,
+      });
+    }
+
+    entriesUnsorted.sort((a, b) => {
+      if (sortBy === "xp") {
+        return b.totalXp - a.totalXp || b.collectionScoreV1 - a.collectionScoreV1;
+      }
+      if (sortBy === "duels") {
+        const aActive = a.duelsPlayed > 0 ? 1 : 0;
+        const bActive = b.duelsPlayed > 0 ? 1 : 0;
+        if (bActive !== aActive) return bActive - aActive;
+        return (
+          b.duelRating - a.duelRating ||
+          b.duelsWon - a.duelsWon ||
+          b.duelsPlayed - a.duelsPlayed ||
+          b.collectionScoreV1 - a.collectionScoreV1
+        );
+      }
+      if (sortBy === "fmv") {
+        return b.totalPortfolioFmvUsdc - a.totalPortfolioFmvUsdc || b.collectionScoreV1 - a.collectionScoreV1;
+      }
+      return b.collectionScoreV1 - a.collectionScoreV1 || b.totalXp - a.totalXp || b.totalPortfolioFmvUsdc - a.totalPortfolioFmvUsdc;
+    });
+
+    const ranked: LeaderboardEntryDTO[] = entriesUnsorted.map((e, idx) => ({
+      ...e,
+      rank: idx + 1,
+    }));
+    const viewerEntry = viewerLower ? ranked.find((r) => r.wallet === viewerLower) || null : null;
+
+    return {
+      sortBy,
+      totalCollectors: ranked.length,
+      entries: ranked.slice(0, limit),
+      viewerEntry,
+    };
+  }
+
+  getActivityFeed(
+    state: PersistedState | null,
+    params: { category?: ActivityCategory; limit?: number },
+  ): ActivityEventDTO[] {
+    const category = params.category || "all";
+    const safeLimit = Math.min(Math.max(1, Number(params.limit) || 40), 100);
+    const events: ActivityEventDTO[] = [];
+
+    if (category === "all" || category === "pulls") {
+      for (const p of state?.pulls || []) {
+        if (p.machineId === "daily_capsule" || resolveJsonPullFundingSource(p) === "FREE_DAILY") {
+          continue;
+        }
+        const isVault = p.poolId.startsWith("vault_");
+        events.push({
+          activityId: `act_pull_${p.pullId}`,
+          kind: isVault ? "VAULT_GRAIL" : "PACK_PULL",
+          category: "pulls",
+          actorWallet: p.ownerWallet.toLowerCase(),
+          counterpartyWallet: null,
+          title: p.card.name,
+          subtitle: `${p.machineId.toUpperCase()} · ${p.card.rarity.toUpperCase()} · Slot #${p.slotIndex + 1}`,
+          amountUsdc: p.card.fmvUsdc,
+          primaryCardInstanceId: p.pullId,
+          referenceId: p.pullId,
+          walrusBlobId: p.walrusPullProof?.blobId || null,
+          createdAt: p.createdAt,
+        });
+      }
+    }
+
+    if (category === "all" || category === "duels") {
+      events.push(...this.deckDuel.getRankedDuelActivityEvents(safeLimit));
+    }
+
+    events.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return events.slice(0, safeLimit);
+  }
+
+  getRetentionMetrics(state: PersistedState | null): RetentionMetricsDTO {
+    const nowDate = this.nowFn();
+    const nowMs = nowDate.getTime();
+    const todayUtc = formatUtcDay(nowDate);
+    const todayMs = Date.parse(`${todayUtc}T00:00:00.000Z`);
+    const dayMap = new Map<string, Set<string>>();
+    const paidWallets = new Set<string>();
+    const pulls = state?.pulls || [];
+    const addDay = (wallet: string, day: string) => {
+      const clean = wallet.toLowerCase();
+      if (!dayMap.has(clean)) dayMap.set(clean, new Set());
+      dayMap.get(clean)!.add(day);
+    };
+
+    for (const p of pulls) {
+      addDay(p.ownerWallet, p.createdAt.slice(0, 10));
+      if (resolveJsonPullFundingSource(p) === "REAL_USDC") {
+        paidWallets.add(p.payerWallet.toLowerCase());
+      }
+    }
+    for (const c of this.dailyClaims.values()) {
+      addDay(c.wallet, c.claimDayUtc);
+    }
+    for (const e of this.progressionEvents) {
+      addDay(e.wallet, e.createdAt.slice(0, 10));
+    }
+
+    let d1Elig = 0;
+    let d1Ret = 0;
+    let d7Elig = 0;
+    let d7Ret = 0;
+    let returningAnyDay = 0;
+    let returningNoSpend = 0;
+    for (const [w, days] of dayMap.entries()) {
+      const sorted = Array.from(days).sort();
+      const firstDay = sorted[0];
+      const firstMs = Date.parse(`${firstDay}T00:00:00.000Z`);
+      const lastMs = Date.parse(`${sorted[sorted.length - 1]}T00:00:00.000Z`);
+      const ageDays = Math.floor((todayMs - firstMs) / 86400000);
+      if (ageDays >= 1) {
+        d1Elig += 1;
+        if (days.has(shiftUtcDay(firstDay, 1))) d1Ret += 1;
+        if (lastMs > firstMs) returningAnyDay += 1;
+      }
+      if (ageDays >= 7) {
+        d7Elig += 1;
+        if (days.has(shiftUtcDay(firstDay, 7))) d7Ret += 1;
+      }
+      if (days.size >= 2 && !paidWallets.has(w)) returningNoSpend += 1;
+    }
+
+    const custodiedStates = new Set<OwnershipState>(["OWNED", "TRADE_PENDING", "WITHDRAW_PENDING", "WITHDRAWN"]);
+    const liquidatedStates = new Set<OwnershipState>(["BOUGHT_BACK", "BUYBACK_PENDING"]);
+    const paidCards = pulls.filter((p) => resolveJsonPullFundingSource(p) === "REAL_USDC");
+    const paidHeld = paidCards.filter((p) => custodiedStates.has(this.getEffectiveOwnershipState(p))).length;
+    const paidWithdrawn = paidCards.filter((p) => this.getEffectiveOwnershipState(p) === "WITHDRAWN").length;
+    const paidBb = paidCards.filter((p) => liquidatedStates.has(this.getEffectiveOwnershipState(p))).length;
+    const packPaid = paidCards.filter((p) => !p.poolId.startsWith("vault_") && p.machineId !== "daily_capsule");
+    const packHeld = packPaid.filter((p) => custodiedStates.has(this.getEffectiveOwnershipState(p))).length;
+    const packBb = packPaid.filter((p) => liquidatedStates.has(this.getEffectiveOwnershipState(p))).length;
+    const maturedPaid = paidCards.filter((p) => Date.parse(p.buybackExpiresAt) < nowMs);
+    const maturedHeld = maturedPaid.filter((p) => custodiedStates.has(this.getEffectiveOwnershipState(p))).length;
+    const maturedBb = maturedPaid.filter((p) => liquidatedStates.has(this.getEffectiveOwnershipState(p))).length;
+    const maturedTotal = maturedHeld + maturedBb;
+
+    const pct = (num: number, den: number) => (den > 0 ? Math.round((num / den) * 1000) / 10 : 0);
+    const dailyWallets = new Set(Array.from(this.dailyClaims.values()).map((c) => c.wallet)).size;
+
+    const milestoneCols = new Map(
+      P0_COLLECTIONS.filter((c) => c.countsTowardSetMilestones).map((c) => [c.collectionId as string, c.totalCards]),
+    );
+    const walletColDefs = new Map<string, Set<string>>();
+    for (const p of pulls) {
+      if (this.getEffectiveOwnershipState(p) !== "OWNED") continue;
+      const colId = p.poolId.startsWith("vault_") ? "grail_vault" : p.machineId;
+      if (!milestoneCols.has(colId)) continue;
+      const key = `${p.ownerWallet.toLowerCase()}:${colId}`;
+      if (!walletColDefs.has(key)) walletColDefs.set(key, new Set());
+      walletColDefs.get(key)!.add(p.card.id);
+    }
+    let completedBindersCount = 0;
+    for (const [key, defs] of walletColDefs.entries()) {
+      const colId = key.split(":")[1];
+      const total = milestoneCols.get(colId) || 0;
+      if (total > 0 && defs.size >= total) completedBindersCount += 1;
+    }
+
+    return {
+      generatedAt: nowDate.toISOString(),
+      activeWalletsTotal: dayMap.size,
+      dailyClaimWalletsTotal: dailyWallets,
+      totalDailyClaims: this.dailyClaims.size,
+      d1EligibleWallets: d1Elig,
+      d1RetentionPct: pct(d1Ret, d1Elig),
+      d7EligibleWallets: d7Elig,
+      d7RetentionPct: pct(d7Ret, d7Elig),
+      returningAnyDayPct: pct(returningAnyDay, d1Elig),
+      returningNoSpendWallets: returningNoSpend,
+      paidCardsHeldCount: paidHeld,
+      paidCardsWithdrawnCount: paidWithdrawn,
+      paidCardsBoughtBackCount: paidBb,
+      holdRatioPct: pct(paidHeld, paidHeld + paidBb),
+      packPullHoldRatioPct: pct(packHeld, packHeld + packBb),
+      maturedPaidCardsCount: maturedTotal,
+      maturedHoldRatioPct: pct(maturedHeld, maturedTotal),
+      completedBindersCount,
+      acceptedP2pTradesCount: 0,
+      p2pSwapsPerActiveUser: 0,
+    };
   }
 }

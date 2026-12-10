@@ -3,12 +3,15 @@ import { resolve } from "node:path";
 import {
   MACHINE_MAP,
   MACHINES,
+  type CardMachineId,
   type CardTemplate,
   type MachineConfig,
   type MachineId,
   type RarityTier,
 } from "../catalog/cards.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
+import type { PlayDeckDuelParams } from "../db/deckDuelSqlRepo.js";
+import type { ReplayVerificationResult } from "./deckDuelEngine.js";
 import type {
   ActivityCategory,
   ActivityEventDTO,
@@ -17,11 +20,21 @@ import type {
   BattleMode,
   BattleWinRule,
   CardFundingSource,
+  DailyClaimResultDTO,
+  DailyStatusDTO,
+  DuelDeckDTO,
+  DuelOpponentOfferDTO,
+  DuelRecordDTO,
+  DuelStandingDTO,
   GiftPackDTO,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
   OnChainVerificationDTO,
   OwnershipState,
+  PlayDeckDuelResultDTO,
+  PublicShowcaseDTO,
+  RetentionMetricsDTO,
+  ShowcaseSettingsDTO,
   SlabContractInfoDTO,
   TradeOfferDTO,
   TradeStatus,
@@ -70,7 +83,7 @@ import {
 
 export interface PullRecord {
   pullId: string;
-  machineId: MachineId;
+  machineId: CardMachineId;
   poolId: string;
   batchNumber: number;
   slotIndex: number;
@@ -1284,7 +1297,10 @@ export class SealPackStore {
     return res.pulls[0];
   }
 
-  async getCollection(wallet: string): Promise<{
+  async getCollection(
+    wallet: string,
+    opts?: { includeHistorical?: boolean },
+  ): Promise<{
     wallet: string;
     totalOwned: number;
     totalPortfolioFmvUsdc: number;
@@ -1298,6 +1314,7 @@ export class SealPackStore {
       ? await this.repo.getWalletCollection(target)
       : this.state!.pulls.filter((p) => p.ownerWallet.toLowerCase() === target);
     const owned = items.filter((p) => p.status === "OWNED");
+    const visibleItems = opts?.includeHistorical === false ? owned : items;
     return {
       wallet,
       totalOwned: owned.length,
@@ -1309,17 +1326,21 @@ export class SealPackStore {
         }, 0),
         4,
       ),
-      items,
+      items: visibleItems,
     };
   }
 
   async getFeed(limit = 40): Promise<PullRecord[]> {
     await this.ensureInitialized();
-    return this.state!.pulls.slice(0, Math.min(100, Math.max(1, limit)));
+    const safeLimit = Math.min(100, Math.max(1, limit));
+    return this.state!.pulls
+      .filter((p) => resolvePullFundingSource(p) !== "FREE_DAILY" && p.machineId !== "daily_capsule")
+      .slice(0, safeLimit);
   }
 
   async verifyPull(pullId: string, viewerWallet?: string): Promise<{
     verified: boolean;
+    offchainPromo?: boolean;
     pullId: string;
     commitmentMatch: boolean;
     sealedBeforePayment: boolean;
@@ -1357,6 +1378,51 @@ export class SealPackStore {
       : null;
     const pull = cardDetail?.legacyPull || this.state!.pulls.find((p) => p.pullId === pullId);
     if (!pull) throw new Error(`Pull ${pullId} not found.`);
+
+    if (resolvePullFundingSource(pull) === "FREE_DAILY" || pull.machineId === "daily_capsule") {
+      return {
+        verified: false,
+        offchainPromo: true,
+        pullId: pull.pullId,
+        commitmentMatch: false,
+        sealedBeforePayment: false,
+        walrusVerification: {
+          verified: false,
+          source: "offchain_promo_csprng",
+          bytesLength: 0,
+          actualSha256: null,
+          expectedSha256: "",
+          sha256Match: false,
+          encrypted: false,
+          payload: null,
+        },
+        pull,
+        evidenceBoundary: {
+          evidenceDisclaimer:
+            "Off-chain Promo Distribution (Server CSPRNG) — Daily Capsule collectibles are not pre-sealed on Walrus.",
+          revealEvidence: {
+            receiptContentSha256: cardDetail?.receiptContentSha256 || "",
+            walrusBlobId: null,
+            walrusBlobSha256: null,
+          },
+          currentOwnership: {
+            source: this.repo.kind === "postgres" ? "neon_vault_ledger" : "json_ledger",
+            ownershipState: cardDetail?.ownershipState || pull.status,
+            ownerWallet: cardDetail
+              ? cardDetail.currentOwnerWallet
+              : pull.status === "OWNED"
+                ? pull.ownerWallet.toLowerCase()
+                : null,
+          },
+          onChainNftOwnership: {
+            mintStatus: "NONE",
+            erc721Contract: null,
+            erc721TokenId: null,
+          },
+        },
+        progressionUpdated: false,
+      };
+    }
 
     const canonicalCommitmentMatch = verifySlotCommitment(
       pull.poolId,
@@ -1812,7 +1878,7 @@ export class SealPackStore {
     if (!this.repo.getLeaderboard) {
       throw new Error("Leaderboard repository not available.");
     }
-    const validSorts: LeaderboardSortBy[] = ["score", "xp", "battles", "fmv"];
+    const validSorts: LeaderboardSortBy[] = ["score", "xp", "battles", "fmv", "duels"];
     const sortBy = params.sortBy && validSorts.includes(params.sortBy) ? params.sortBy : "score";
     const limit = Math.min(Math.max(1, Number(params.limit) || 50), 100);
     const viewerWallet =
@@ -2180,7 +2246,7 @@ export class SealPackStore {
   }): Promise<ActivityEventDTO[]> {
     await this.ensureInitialized();
     if (!this.repo.getActivityFeed) return [];
-    const validCategories: ActivityCategory[] = ["all", "pulls", "battles", "gifts", "trades"];
+    const validCategories: ActivityCategory[] = ["all", "pulls", "battles", "gifts", "trades", "duels"];
     const category =
       params?.category && validCategories.includes(params.category) ? params.category : "all";
     const limit = Math.min(Math.max(1, Number(params?.limit) || 50), 100);
@@ -2691,5 +2757,215 @@ export class SealPackStore {
     } finally {
       this.inflightVaultOps.delete("__reset__");
     }
+  }
+
+  // ============================================================================
+  // Retention Foundation: Daily Free Pull, Opt-in Public Showcase & Telemetry
+  // ============================================================================
+
+  setClockForTests(nowFn: () => Date): void {
+    const r = this.repo as unknown as { setClockForTests?: (fn: () => Date) => void };
+    r.setClockForTests?.(nowFn);
+  }
+
+  async getDailyStatus(wallet: string, nowOverride?: Date): Promise<DailyStatusDTO> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(wallet, "wallet");
+    if (!this.repo.getDailyStatus) {
+      throw new Error("Daily Capsule storage is unavailable on this repository.");
+    }
+    return this.repo.getDailyStatus(cleanWallet, nowOverride);
+  }
+
+  async claimDailyFreePack(
+    wallet: string,
+    nowOverride?: Date,
+    idempotencyKey?: string | null,
+  ): Promise<DailyClaimResultDTO> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(wallet, "wallet");
+    if (!this.repo.claimDailyFreePack) {
+      throw new Error("Daily Capsule claim is unavailable on this repository.");
+    }
+    const res = await this.repo.claimDailyFreePack({
+      wallet: cleanWallet,
+      stateSnapshot: this.state ?? undefined,
+      nowOverride,
+      idempotencyKey,
+    });
+    if (this.repo.kind !== "postgres") {
+      this.syncPullsIntoMemory([res.pull]);
+    }
+    return res;
+  }
+
+  async getMyShowcaseSettings(wallet: string): Promise<ShowcaseSettingsDTO> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(wallet, "wallet");
+    if (!this.repo.getMyShowcaseSettings) {
+      throw new Error("Collector Showcase is unavailable on this repository.");
+    }
+    return this.repo.getMyShowcaseSettings(cleanWallet);
+  }
+
+  async updateMyShowcaseSettings(params: {
+    wallet: string;
+    isPublic: boolean;
+    displayName?: string;
+    bio?: string;
+    featuredCardIds?: string[];
+  }): Promise<ShowcaseSettingsDTO> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(params.wallet, "wallet");
+    if (!this.repo.updateMyShowcaseSettings) {
+      throw new Error("Collector Showcase is unavailable on this repository.");
+    }
+    return this.repo.updateMyShowcaseSettings({
+      wallet: cleanWallet,
+      isPublic: params.isPublic,
+      displayName: params.displayName,
+      bio: params.bio,
+      featuredCardIds: params.featuredCardIds,
+      stateSnapshot: this.state ?? undefined,
+    });
+  }
+
+  async getPublicShowcase(targetWallet: string, viewerWallet?: string | null): Promise<PublicShowcaseDTO | null> {
+    await this.ensureInitialized();
+    const cleanTarget = normalizeEvmAddress(targetWallet, "targetWallet");
+    const cleanViewer =
+      viewerWallet && isValidEvmAddress(viewerWallet) ? normalizeEvmAddress(viewerWallet, "viewerWallet") : null;
+    if (!this.repo.getPublicShowcase) {
+      throw new Error("Collector Showcase is unavailable on this repository.");
+    }
+    return this.repo.getPublicShowcase({
+      targetWallet: cleanTarget,
+      viewerWallet: cleanViewer,
+      stateSnapshot: this.state ?? undefined,
+    });
+  }
+
+  async getRetentionMetrics(): Promise<RetentionMetricsDTO> {
+    await this.ensureInitialized();
+    if (!this.repo.getRetentionMetrics) {
+      throw new Error("Retention Telemetry is unavailable on this repository.");
+    }
+    return this.repo.getRetentionMetrics(this.state ?? undefined);
+  }
+
+  // ============================================================================
+  // Phase 3C: 3-Slab Deck Duel (Async Collection Game)
+  // ============================================================================
+
+  async getMyDuelDeck(wallet: string): Promise<DuelDeckDTO | null> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(wallet, "wallet");
+    if (!this.repo.getMyDuelDeck) {
+      throw new Error("3-Slab Deck Duel is unavailable on this repository.");
+    }
+    return this.repo.getMyDuelDeck(cleanWallet);
+  }
+
+  async saveDuelDeck(params: {
+    wallet: string;
+    deckName?: string;
+    cardInstanceIds: string[];
+  }): Promise<DuelDeckDTO> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(params.wallet, "wallet");
+    if (!this.repo.saveDuelDeck) {
+      throw new Error("3-Slab Deck Duel is unavailable on this repository.");
+    }
+    return this.repo.saveDuelDeck({
+      wallet: cleanWallet,
+      deckName: params.deckName,
+      cardInstanceIds: params.cardInstanceIds,
+    });
+  }
+
+  async setDefenseConsent(params: { wallet: string; enabled: boolean }): Promise<DuelDeckDTO> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(params.wallet, "wallet");
+    if (!this.repo.setDefenseConsent) {
+      throw new Error("3-Slab Deck Duel is unavailable on this repository.");
+    }
+    return this.repo.setDefenseConsent({
+      wallet: cleanWallet,
+      enabled: params.enabled,
+    });
+  }
+
+  async listDuelOpponents(params: {
+    challengerWallet: string;
+    seasonId?: string;
+    nowOverride?: Date;
+    offerSecretOverride?: string;
+  }): Promise<DuelOpponentOfferDTO[]> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(params.challengerWallet, "challengerWallet");
+    if (!this.repo.listDuelOpponents) {
+      throw new Error("3-Slab Deck Duel is unavailable on this repository.");
+    }
+    return this.repo.listDuelOpponents({
+      challengerWallet: cleanWallet,
+      seasonId: params.seasonId,
+      nowOverride: params.nowOverride,
+      offerSecretOverride: params.offerSecretOverride,
+    });
+  }
+
+  async playDeckDuel(params: PlayDeckDuelParams): Promise<PlayDeckDuelResultDTO> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(params.challengerWallet, "challengerWallet");
+    if (!this.repo.playDeckDuel) {
+      throw new Error("3-Slab Deck Duel is unavailable on this repository.");
+    }
+    return this.repo.playDeckDuel({
+      ...params,
+      challengerWallet: cleanWallet,
+    });
+  }
+
+  async getDuelDetail(duelId: string): Promise<DuelRecordDTO | null> {
+    await this.ensureInitialized();
+    if (!this.repo.getDuelDetail) {
+      throw new Error("3-Slab Deck Duel is unavailable on this repository.");
+    }
+    return this.repo.getDuelDetail(duelId);
+  }
+
+  async listDuels(params: {
+    wallet?: string;
+    limit?: number;
+    includePractice?: boolean;
+  }): Promise<DuelRecordDTO[]> {
+    await this.ensureInitialized();
+    if (!this.repo.listDuels) return [];
+    const wallet =
+      params.wallet && params.wallet.trim()
+        ? normalizeEvmAddress(params.wallet, "wallet")
+        : undefined;
+    const limit = Math.min(Math.max(1, Number(params.limit) || 20), 50);
+    return this.repo.listDuels({
+      wallet,
+      limit,
+      includePractice: params.includePractice,
+    });
+  }
+
+  async verifyDuelById(duelId: string): Promise<ReplayVerificationResult | null> {
+    await this.ensureInitialized();
+    if (!this.repo.verifyDuelById) {
+      throw new Error("3-Slab Deck Duel is unavailable on this repository.");
+    }
+    return this.repo.verifyDuelById(duelId);
+  }
+
+  async getDuelStandings(params?: { seasonId?: string; limit?: number }): Promise<DuelStandingDTO[]> {
+    await this.ensureInitialized();
+    if (!this.repo.getDuelStandings) return [];
+    const seasonId = params?.seasonId ? params.seasonId.trim() : undefined;
+    const limit = Math.min(Math.max(1, Number(params?.limit) || 50), 100);
+    return this.repo.getDuelStandings({ seasonId, limit });
   }
 }

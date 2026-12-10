@@ -15,7 +15,7 @@ export interface RarityRow {
 
 export interface CardTemplate {
   id: string;
-  machineId: "spark" | "nova" | "sovereign";
+  machineId: "spark" | "nova" | "sovereign" | "daily_capsule";
   name: string;
   set: string;
   rarity: "common" | "uncommon" | "rare" | "epic" | "mythic";
@@ -74,7 +74,7 @@ export interface MachineSummary {
 }
 
 export type BattleFundingMode = "REAL_USDC" | "SPONSORED_DEMO" | "UNKNOWN_LEGACY";
-export type CardFundingSource = "REAL_USDC" | "SPONSORED_DEMO" | "HOUSE_BOT" | "UNKNOWN_LEGACY";
+export type CardFundingSource = "REAL_USDC" | "SPONSORED_DEMO" | "HOUSE_BOT" | "UNKNOWN_LEGACY" | "FREE_DAILY";
 
 export function isCardBuybackEligible(item: {
   fundingSource?: CardFundingSource;
@@ -99,7 +99,7 @@ export type OwnershipState =
 
 export interface PullRecord {
   pullId: string;
-  machineId: "spark" | "nova" | "sovereign";
+  machineId: "spark" | "nova" | "sovereign" | "daily_capsule";
   poolId: string;
   batchNumber: number;
   slotIndex: number;
@@ -277,11 +277,13 @@ export function clearStoredAuthSession(): void {
 export class ApiRequestError extends Error {
   readonly status: number;
   readonly code?: string;
-  constructor(message: string, status: number, code?: string) {
+  readonly data?: Record<string, unknown>;
+  constructor(message: string, status: number, code?: string, data?: Record<string, unknown>) {
     super(message);
     this.name = "ApiRequestError";
     this.status = status;
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -304,7 +306,12 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
     if (res.status === 401) {
       clearStoredAuthSession();
     }
-    throw new ApiRequestError(data.error || `Request failed (${res.status})`, res.status, data.code);
+    throw new ApiRequestError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      data.code,
+      data as unknown as Record<string, unknown>,
+    );
   }
   return data;
 }
@@ -450,6 +457,7 @@ export const api = {
     reqJson<{
       ok: boolean;
       verified: boolean;
+      offchainPromo?: boolean;
       pullId: string;
       commitmentMatch: boolean;
       sealedBeforePayment: boolean;
@@ -638,6 +646,87 @@ export const api = {
     }),
   verifyCardOnChain: (cardInstanceId: string) =>
     reqJson<{ ok: boolean; verification: OnChainVerificationResult }>(`/api/cards/${encodeURIComponent(cardInstanceId)}/onchain`),
+  getDailyStatus: (wallet: string) =>
+    reqJson<{ ok: boolean; daily: DailyStatusDTO }>(`/api/daily/status?wallet=${encodeURIComponent(wallet)}`),
+  claimDailyPack: (wallet: string, idempotencyKey?: string) =>
+    reqJson<{ ok: boolean; claim: DailyClaimResultDTO }>("/api/daily/claim", {
+      method: "POST",
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+      body: JSON.stringify({ wallet }),
+    }),
+  getMyShowcase: (wallet: string) =>
+    reqJson<{ ok: boolean; settings: ShowcaseSettingsDTO }>(`/api/showcase/me?wallet=${encodeURIComponent(wallet)}`),
+  updateMyShowcase: (body: {
+    wallet: string;
+    isPublic: boolean;
+    displayName: string;
+    bio: string;
+    featuredCardIds: string[];
+  }) =>
+    reqJson<{ ok: boolean; settings: ShowcaseSettingsDTO }>("/api/showcase/me", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  getPublicShowcase: (wallet: string) =>
+    reqJson<{ ok: boolean; showcase: PublicShowcaseDTO }>(`/api/showcase/${encodeURIComponent(wallet)}`),
+  getRetentionMetrics: () =>
+    reqJson<{ ok: boolean; metrics: RetentionMetricsDTO }>("/api/analytics/retention"),
+  getMyDuelDeck: (wallet: string) =>
+    reqJson<{ ok: boolean; deck: DuelDeckDTO | null }>(`/api/duels/deck?wallet=${encodeURIComponent(wallet)}`),
+  saveDuelDeck: (body: { wallet: string; deckName?: string; cardInstanceIds: string[] }) =>
+    reqJson<{ ok: boolean; deck: DuelDeckDTO }>("/api/duels/deck", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  setDefenseConsent: (body: { wallet: string; enabled: boolean }) =>
+    reqJson<{ ok: boolean; deck: DuelDeckDTO }>("/api/duels/defense-consent", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  listDuelOpponents: (params: { wallet: string; seasonId?: string }) => {
+    const q = new URLSearchParams();
+    q.set("wallet", params.wallet);
+    if (params.seasonId) q.set("seasonId", params.seasonId);
+    return reqJson<{ ok: boolean; opponents: DuelOpponentOfferDTO[] }>(`/api/duels/opponents?${q.toString()}`);
+  },
+  playDeckDuel: (
+    body: {
+      wallet: string;
+      mode: "RANKED" | "PRACTICE";
+      matchOfferToken?: string;
+      defenderWallet?: string;
+      usesLoaner?: boolean;
+      seasonId?: string;
+    },
+    idempotencyKey: string,
+  ) =>
+    reqJson<{ ok: boolean } & PlayDeckDuelResultDTO>("/api/duels/play", {
+      method: "POST",
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+      body: JSON.stringify(body),
+    }),
+  getDuelDetail: (duelId: string) =>
+    reqJson<{ ok: boolean; duel: DuelRecordDTO }>(`/api/duels/${encodeURIComponent(duelId)}`),
+  listDuels: (params?: { wallet?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.wallet) q.set("wallet", params.wallet);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return reqJson<{ ok: boolean; duels: DuelRecordDTO[] }>(`/api/duels${qs ? `?${qs}` : ""}`);
+  },
+  verifyDuelById: (duelId: string) =>
+    reqJson<{ ok: boolean; duelId: string; verification: ReplayVerificationResult }>(
+      `/api/duels/${encodeURIComponent(duelId)}/verify`,
+    ),
+  getDuelStandings: (params?: { seasonId?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.seasonId) q.set("seasonId", params.seasonId);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return reqJson<{ ok: boolean; seasonId: string; standings: DuelStandingDTO[]; cached?: boolean }>(
+      `/api/duels/standings${qs ? `?${qs}` : ""}`,
+    );
+  },
 };
 
 export interface SetScoreBreakdown {
@@ -706,7 +795,7 @@ export interface BinderResponse {
 export interface CardInstanceDetail {
   cardInstanceId: string;
   legacyPullId: string;
-  originType: "PACK_PULL" | "VAULT_GRAIL" | "GIFT_PULL";
+  originType: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL" | "DAILY_FREE";
   collectionId: string;
   cardDefinitionId: string;
   machineId: string;
@@ -891,7 +980,7 @@ export interface BattleDetail {
   rounds: BattleRoundPull[];
 }
 
-export type LeaderboardSortBy = "score" | "xp" | "battles" | "fmv";
+export type LeaderboardSortBy = "score" | "xp" | "battles" | "duels" | "fmv";
 
 export interface LeaderboardEntry {
   rank: number;
@@ -905,6 +994,10 @@ export interface LeaderboardEntry {
   totalPortfolioFmvUsdc: number;
   battlesPlayed: number;
   battlesWon: number;
+  duelRating: number;
+  duelsPlayed: number;
+  duelsWon: number;
+  duelTier: DuelTier;
   equippedBadgeName: string | null;
   equippedFrameClass: string | null;
 }
@@ -979,11 +1072,18 @@ export interface TradeOfferDTO {
   requestedItems: TradeItemDTO[];
 }
 
-export type ActivityCategory = "all" | "pulls" | "battles" | "gifts" | "trades";
+export type ActivityCategory = "all" | "pulls" | "battles" | "duels" | "gifts" | "trades";
 
 export interface ActivityEventDTO {
   activityId: string;
-  kind: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_SETTLED" | "GIFT_SENT" | "GIFT_OPENED" | "TRADE_SETTLED";
+  kind:
+    | "PACK_PULL"
+    | "VAULT_GRAIL"
+    | "BATTLE_SETTLED"
+    | "GIFT_SENT"
+    | "GIFT_OPENED"
+    | "TRADE_SETTLED"
+    | "DUEL_SETTLED";
   category: Exclude<ActivityCategory, "all">;
   actorWallet: string;
   counterpartyWallet: string | null;
@@ -1018,4 +1118,337 @@ export interface OnChainVerificationResult {
   walrusSealSha256: string | null;
   contractExplorerUrl: string;
   tokenExplorerUrl: string;
+}
+
+export interface DailyStatusDTO {
+  wallet: string;
+  todayUtc: string;
+  nextResetUtcIso: string;
+  claimedToday: boolean;
+  currentStreak: number;
+  longestStreak: number;
+  totalClaims: number;
+  nextStreakMilestone: { days: number; rewardLabel: string } | null;
+  todayClaim: {
+    claimId: string;
+    cardInstanceId: string;
+    streakDay: number;
+    xpAwarded: number;
+    claimedAt: string;
+    card: CardTemplate;
+  } | null;
+}
+
+export interface DailyClaimResultDTO {
+  claimId: string;
+  claimDayUtc: string;
+  streakDay: number;
+  longestStreak: number;
+  totalClaims: number;
+  xpAwarded: number;
+  idempotentReplay?: boolean;
+  pull: PullRecord;
+  status: DailyStatusDTO;
+}
+
+export interface ShowcaseSettingsDTO {
+  wallet: string;
+  isPublic: boolean;
+  displayName: string;
+  bio: string;
+  featuredCardIds: string[];
+  updatedAt: string | null;
+}
+
+export interface PublicShowcaseCardDTO {
+  cardInstanceId: string;
+  collectionId: string;
+  card: CardTemplate;
+  serialNumber: number;
+  fundingSource: CardFundingSource;
+  revealedAt: string;
+  walrusBlobId: string | null;
+}
+
+export interface PublicShowcaseDuelSummaryDTO {
+  duelId: string;
+  mode: "RANKED_PVP" | "RANKED_BOT";
+  outcome: "CHALLENGER_WIN" | "DEFENDER_WIN" | "DRAW";
+  role: "CHALLENGER" | "DEFENDER";
+  opponentWallet: string;
+  opponentIsBot: boolean;
+  ratingDelta: number;
+  challengerLaneWins: number;
+  defenderLaneWins: number;
+  createdAt: string;
+}
+
+export interface PublicShowcaseDuelProfileDTO {
+  seasonId: string;
+  rating: number;
+  peakRating: number;
+  tier: DuelTier;
+  wins: number;
+  losses: number;
+  draws: number;
+  defensesWon: number;
+  winStreak: number;
+  bestWinStreak: number;
+  recentDuels: PublicShowcaseDuelSummaryDTO[];
+}
+
+export interface PublicShowcaseDTO {
+  wallet: string;
+  displayName: string;
+  bio: string;
+  isPublic: boolean;
+  isOwnerPreview: boolean;
+  updatedAt: string | null;
+  stats: {
+    level: number;
+    totalXp: number;
+    collectionScoreV1: number;
+    ownedSlabsCount: number;
+    uniqueCardsOwned: number;
+    binderCompletionPct: number;
+    completedBindersCount: number;
+    currentStreak: number;
+    longestStreak: number;
+  };
+  equippedFrame: CosmeticItem | null;
+  equippedBadge: CosmeticItem | null;
+  featuredCards: PublicShowcaseCardDTO[];
+  duelProfile?: PublicShowcaseDuelProfileDTO | null;
+}
+
+export type CombatFaction = "spark" | "nova" | "sovereign";
+export type DuelMode = "RANKED_PVP" | "RANKED_BOT" | "PRACTICE";
+export type DuelOutcome = "CHALLENGER_WIN" | "DEFENDER_WIN" | "DRAW";
+export type DuelTieBreaker = "LANE_WINS" | "TOTAL_POWER" | "HIGHEST_LANE" | "EXACT_DRAW";
+export type DuelTier = "BRONZE" | "SILVER" | "GOLD" | "OBSIDIAN" | "SOVEREIGN";
+export type LaneRole = "VANGUARD" | "TACTICIAN" | "ANCHOR";
+export type DeckSynergyKind = "TRI_FACTION" | "MONO_FACTION" | "MIXED";
+
+export interface DuelDeckSlotDTO {
+  slotIndex: 0 | 1 | 2;
+  cardInstanceId: string;
+  cardDefinitionId: string;
+  collectionId: string;
+  name: string;
+  combatFaction: CombatFaction;
+  rarity: CardTemplate["rarity"];
+  stars: number;
+  grade: string;
+  basePower: number;
+  gradeBonus: number;
+  binderMasteryBonus: number;
+  fundingSource: CardFundingSource;
+  ownershipState: OwnershipState;
+  mintStatus: "NONE" | "MINT_PENDING" | "MINTED_ONCHAIN";
+  eligible: boolean;
+  invalidReason: string | null;
+}
+
+export interface DuelDeckDTO {
+  wallet: string;
+  deckName: string;
+  deckHash: string;
+  isDefenseEligible: boolean;
+  isDeckValid: boolean;
+  validationErrors: string[];
+  totalStars: number;
+  synergyKind: DeckSynergyKind | null;
+  synergyBonusPerLane: number;
+  slots: DuelDeckSlotDTO[];
+  updatedAt: string;
+}
+
+export interface DuelStandingDTO {
+  seasonId: string;
+  wallet: string;
+  rating: number;
+  peakRating: number;
+  tier: DuelTier;
+  wins: number;
+  losses: number;
+  draws: number;
+  defensesWon: number;
+  winStreak: number;
+  bestWinStreak: number;
+  lastDuelAt: string | null;
+}
+
+export interface DuelOpponentOfferDTO {
+  offerId: string;
+  seasonId: string;
+  mode: "RANKED_PVP" | "RANKED_BOT";
+  defenderWallet: string;
+  defenderDisplayLabel: string;
+  defenderIsBot: boolean;
+  defenderRating: number;
+  defenderTier: DuelTier;
+  partialIntel: {
+    factionCounts: Record<CombatFaction, number>;
+    totalStars: number;
+    revealedVanguard: {
+      cardDefinitionId: string;
+      name: string;
+      combatFaction: CombatFaction;
+      rarity: CardTemplate["rarity"];
+      stars: number;
+      grade: string;
+    };
+  };
+  matchOfferToken: string;
+  expiresAt: string;
+}
+
+export interface DuelDeckCardSnapshot {
+  cardInstanceId: string;
+  cardDefinitionId: string;
+  collectionId: string;
+  name: string;
+  combatFaction: CombatFaction;
+  rarity: CardTemplate["rarity"];
+  stars: number;
+  grade: string;
+  basePower: number;
+  gradeBonus: number;
+  binderMasteryBonus: number;
+  fundingSource: string;
+  isLoaner: boolean;
+}
+
+export interface DuelSideSnapshot {
+  wallet: string;
+  isBot: boolean;
+  cards: [DuelDeckCardSnapshot, DuelDeckCardSnapshot, DuelDeckCardSnapshot];
+}
+
+export interface DuelInputSnapshot {
+  rulesVersion: string;
+  seasonId: string;
+  mode: DuelMode;
+  challenger: DuelSideSnapshot;
+  defender: DuelSideSnapshot;
+}
+
+export interface LaneCombatBreakdown {
+  laneIndex: 0 | 1 | 2;
+  laneRole: LaneRole;
+  challengerCardDefinitionId: string;
+  defenderCardDefinitionId: string;
+  challengerFaction: CombatFaction;
+  defenderFaction: CombatFaction;
+  factionRelation: "ADVANTAGE" | "DISADVANTAGE" | "NEUTRAL";
+  challengerMultiplierPct: number;
+  defenderMultiplierPct: number;
+  challengerScaledBase: number;
+  defenderScaledBase: number;
+  challengerGradeBonus: number;
+  defenderGradeBonus: number;
+  challengerMasteryBonus: number;
+  defenderMasteryBonus: number;
+  challengerSynergyBonus: number;
+  defenderSynergyBonus: number;
+  challengerVanguardBonus: number;
+  defenderVanguardBonus: number;
+  challengerUnderdogBonus: number;
+  defenderUnderdogBonus: number;
+  challengerFinalPower: number;
+  defenderFinalPower: number;
+  laneWinner: "CHALLENGER" | "DEFENDER" | "TIE";
+}
+
+export interface DuelCombatLog {
+  challengerTotalStars: number;
+  defenderTotalStars: number;
+  challengerSynergyKind: DeckSynergyKind;
+  defenderSynergyKind: DeckSynergyKind;
+  challengerSynergyBonus: number;
+  defenderSynergyBonus: number;
+  lanes: [LaneCombatBreakdown, LaneCombatBreakdown, LaneCombatBreakdown];
+  challengerLaneWins: number;
+  defenderLaneWins: number;
+  challengerTotalPower: number;
+  defenderTotalPower: number;
+  challengerHighestLanePower: number;
+  defenderHighestLanePower: number;
+}
+
+export interface DuelRecordDTO {
+  duelId: string;
+  seasonId: string;
+  mode: DuelMode;
+  rulesVersion: string;
+  playDayUtc: string;
+  challengerWallet: string;
+  defenderWallet: string;
+  defenderIsBot: boolean;
+  usesLoaner: boolean;
+  challengerDeckHash: string;
+  defenderDeckHash: string;
+  offerId: string | null;
+  outcome: DuelOutcome;
+  tieBreakerUsed: DuelTieBreaker;
+  challengerLaneWins: number;
+  defenderLaneWins: number;
+  challengerTotalPower: number;
+  defenderTotalPower: number;
+  ratingBefore: number;
+  ratingAfter: number;
+  rawRatingDelta: number;
+  ratingDelta: number;
+  ratingApplied: boolean;
+  ratingCapped: boolean;
+  ratingCapReason: string | null;
+  xpAwarded: number;
+  inputSnapshot: DuelInputSnapshot;
+  combatLog: DuelCombatLog;
+  resultSha256: string;
+  createdAt: string;
+}
+
+export interface PlayDeckDuelResultDTO {
+  duel: DuelRecordDTO;
+  idempotentReplay: boolean;
+  standing: DuelStandingDTO;
+  dailyXpDuelsRemaining: number;
+  dailyRatingDuelsRemaining: number;
+  deckAdvisorHint: string;
+}
+
+export interface ReplayVerificationResult {
+  consistent: boolean;
+  reason: string | null;
+  verificationLabel: string;
+  disclaimer: string;
+  rulesVersion: string;
+  canonicalVersion: string;
+  hashAlgorithm: string;
+  storedSha256: string;
+  recomputedSha256: string | null;
+}
+
+export interface RetentionMetricsDTO {
+  generatedAt: string;
+  activeWalletsTotal: number;
+  dailyClaimWalletsTotal: number;
+  totalDailyClaims: number;
+  d1EligibleWallets: number;
+  d1RetentionPct: number;
+  d7EligibleWallets: number;
+  d7RetentionPct: number;
+  returningAnyDayPct: number;
+  returningNoSpendWallets: number;
+  paidCardsHeldCount: number;
+  paidCardsWithdrawnCount: number;
+  paidCardsBoughtBackCount: number;
+  holdRatioPct: number;
+  packPullHoldRatioPct: number;
+  maturedPaidCardsCount: number;
+  maturedHoldRatioPct: number;
+  completedBindersCount: number;
+  acceptedP2pTradesCount: number;
+  p2pSwapsPerActiveUser: number;
 }

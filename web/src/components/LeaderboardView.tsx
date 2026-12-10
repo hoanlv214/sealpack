@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { Award, Bot, Crown, RefreshCw, Sparkles, Swords, Trophy } from "lucide-react";
+import { Award, Bot, Crown, RefreshCw, Shield, Sparkles, Swords, Trophy } from "lucide-react";
 import { api, type LeaderboardResponse, type LeaderboardSortBy } from "../services/api";
 import { shortAddr } from "../services/wallet";
+import { TIER_META } from "../utils/deckDuelHelpers";
 import { cn } from "../utils/cn";
 import { LeaderboardRowsSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
@@ -15,6 +16,7 @@ const SORT_TABS: Array<{ id: LeaderboardSortBy; label: string }> = [
   { id: "score", label: "Score v1" },
   { id: "xp", label: "Collector XP" },
   { id: "battles", label: "Battle wins" },
+  { id: "duels", label: "Deck Duel" },
   { id: "fmv", label: "Portfolio FMV" },
 ];
 
@@ -61,7 +63,7 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
           <h1 className="ax-title">Collector Leaderboard</h1>
           <p className="ax-sub">
             Ranked from authoritative <code>OWNED</code> slabs in Neon (bought-back cards excluded), deterministic
-            Collection Score v1, progression XP and Pack Battle wins.
+            Collection Score v1, progression XP, Pack Battle wins, and 3-Slab Deck Duel Rating.
           </p>
         </div>
         <div className="ax-kpis">
@@ -116,6 +118,12 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
               </strong>
             </div>
             <div>
+              <small>Duel Rating</small>
+              <strong style={{ color: TIER_META[viewer.duelTier].color }}>
+                {viewer.duelRating}
+              </strong>
+            </div>
+            <div>
               <small>Portfolio</small>
               <strong>${viewer.totalPortfolioFmvUsdc.toFixed(2)}</strong>
             </div>
@@ -153,6 +161,7 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
               <th>SCORE V1</th>
               <th className="col-slabs">SLABS</th>
               <th>BATTLES W/P</th>
+              <th>DECK DUEL</th>
               <th className="is-right">OWNED FMV</th>
             </tr>
           </thead>
@@ -200,6 +209,15 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
                       {entry.battlesWon}/{entry.battlesPlayed}
                     </span>
                   </td>
+                  <td data-label="Deck Duel">
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Shield size={12} style={{ color: TIER_META[entry.duelTier].color, flex: "none" }} />
+                      <strong className="mono">{entry.duelRating}</strong>
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--t3)" }}>
+                        {entry.duelsPlayed > 0 ? `${entry.duelsWon}/${entry.duelsPlayed} W` : "Unranked"}
+                      </span>
+                    </span>
+                  </td>
                   <td className="is-right" data-label="Owned FMV">
                     <strong>${entry.totalPortfolioFmvUsdc.toFixed(2)}</strong>
                   </td>
@@ -208,7 +226,7 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
             })}
             {!loading && (!data || data.entries.length === 0) && (
               <tr>
-                <td colSpan={7} style={{ textAlign: "center", color: "var(--t3)" }}>
+                <td colSpan={8} style={{ textAlign: "center", color: "var(--t3)" }}>
                   No collector rankings available yet.
                 </td>
               </tr>

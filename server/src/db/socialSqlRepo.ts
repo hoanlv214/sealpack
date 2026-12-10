@@ -17,6 +17,7 @@ import { buildCardTemplateFromRow, consumeArcTxHashTx, iso } from "./sqlHelpers.
 import type {
   ActivityCategory,
   ActivityEventDTO,
+  CardFundingSource,
   GiftPackDTO,
   GiftStatus,
   OwnershipState,
@@ -829,9 +830,11 @@ export async function createTradeOfferSql(
     ownership_state: OwnershipState;
     mint_status: string;
     current_owner_wallet: string | null;
+    funding_source: CardFundingSource;
+    collection_id: string;
   }>(
     `
-    SELECT card_instance_id, ownership_state, mint_status, current_owner_wallet
+    SELECT card_instance_id, ownership_state, mint_status, current_owner_wallet, funding_source, collection_id
     FROM sealpack_card_instances
     WHERE card_instance_id = ANY($1::text[])
     ORDER BY card_instance_id ASC
@@ -844,6 +847,9 @@ export async function createTradeOfferSql(
   for (const id of offered) {
     const c = byId.get(id);
     if (!c) throw new Error(`Offered card ${id} not found.`);
+    if (c.funding_source === "FREE_DAILY" || c.collection_id === "daily_capsule") {
+      throw new Error(`Daily Capsule collectible ${id} is soulbound and cannot be traded P2P.`);
+    }
     if (c.ownership_state !== "OWNED" || c.mint_status !== "NONE") {
       throw new Error(`Offered card ${id} is not available (state: ${c.ownership_state}/${c.mint_status}).`);
     }
@@ -855,6 +861,9 @@ export async function createTradeOfferSql(
   for (const id of requested) {
     const c = byId.get(id);
     if (!c) throw new Error(`Requested card ${id} not found.`);
+    if (c.funding_source === "FREE_DAILY" || c.collection_id === "daily_capsule") {
+      throw new Error(`Daily Capsule collectible ${id} is soulbound and cannot be traded P2P.`);
+    }
     if (c.ownership_state !== "OWNED" || c.mint_status !== "NONE") {
       throw new Error(`Requested card ${id} is not eligible for trade (state: ${c.ownership_state}/${c.mint_status}).`);
     }
@@ -1466,6 +1475,31 @@ export async function getUnifiedActivityFeedSql(
         COALESCE(t.settled_at, t.created_at) AS created_at
       FROM sealpack_trades t
       WHERE t.status = 'ACCEPTED'
+
+      UNION ALL
+
+      SELECT
+        'act_duel_' || d.duel_id AS activity_id,
+        'DUEL_SETTLED' AS kind,
+        'duels' AS category,
+        d.challenger_wallet AS actor_wallet,
+        d.defender_wallet AS counterparty_wallet,
+        CASE
+          WHEN d.outcome = 'CHALLENGER_WIN' THEN 'Won 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
+          WHEN d.outcome = 'DEFENDER_WIN' THEN 'Lost 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
+          ELSE 'Drew 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
+        END AS title,
+        CASE WHEN d.defender_is_bot THEN 'Ranked vs House Bot' ELSE 'Ranked PvP' END
+          || ' • Rating '
+          || CASE WHEN d.rating_delta > 0 THEN '+' || d.rating_delta::text ELSE d.rating_delta::text END
+          || ' • ' || d.rules_version AS subtitle,
+        NULL::text AS amount_usdc,
+        NULL::text AS primary_card_instance_id,
+        d.duel_id AS reference_id,
+        NULL::text AS walrus_blob_id,
+        d.created_at AS created_at
+      FROM sealpack_duels d
+      WHERE d.mode IN ('RANKED_PVP', 'RANKED_BOT')
     ) feed
     WHERE ($1 = 'all' OR category = $1)
     ORDER BY created_at DESC

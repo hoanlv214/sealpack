@@ -12,7 +12,7 @@ export type OwnershipState =
   | "TRADE_PENDING";
 
 export type BattleFundingMode = "REAL_USDC" | "SPONSORED_DEMO" | "UNKNOWN_LEGACY";
-export type CardFundingSource = "REAL_USDC" | "SPONSORED_DEMO" | "HOUSE_BOT" | "UNKNOWN_LEGACY";
+export type CardFundingSource = "REAL_USDC" | "SPONSORED_DEMO" | "HOUSE_BOT" | "UNKNOWN_LEGACY" | "FREE_DAILY";
 
 export type MintStatus = "NONE" | "MINT_PENDING" | "MINTED_ONCHAIN";
 
@@ -110,7 +110,7 @@ export interface CardProofDTO {
 export interface CardInstanceDetailDTO {
   cardInstanceId: string;
   legacyPullId: string;
-  originType: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL";
+  originType: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL" | "DAILY_FREE";
   collectionId: string;
   cardDefinitionId: string;
   machineId: string;
@@ -313,7 +313,7 @@ export interface BattleDetailDTO {
   rounds: BattleRoundPullDTO[];
 }
 
-export type LeaderboardSortBy = "score" | "xp" | "battles" | "fmv";
+export type LeaderboardSortBy = "score" | "xp" | "battles" | "fmv" | "duels";
 
 export interface LeaderboardEntryDTO {
   rank: number;
@@ -327,6 +327,10 @@ export interface LeaderboardEntryDTO {
   totalPortfolioFmvUsdc: number;
   battlesPlayed: number;
   battlesWon: number;
+  duelRating: number;
+  duelsPlayed: number;
+  duelsWon: number;
+  duelTier: "BRONZE" | "SILVER" | "GOLD" | "OBSIDIAN" | "SOVEREIGN";
   equippedBadgeName: string | null;
   equippedFrameClass: string | null;
 }
@@ -402,11 +406,18 @@ export interface TradeOfferDTO {
   requestedItems: TradeItemDTO[];
 }
 
-export type ActivityCategory = "all" | "pulls" | "battles" | "gifts" | "trades";
+export type ActivityCategory = "all" | "pulls" | "battles" | "gifts" | "trades" | "duels";
 
 export interface ActivityEventDTO {
   activityId: string;
-  kind: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_SETTLED" | "GIFT_SENT" | "GIFT_OPENED" | "TRADE_SETTLED";
+  kind:
+    | "PACK_PULL"
+    | "VAULT_GRAIL"
+    | "BATTLE_SETTLED"
+    | "GIFT_SENT"
+    | "GIFT_OPENED"
+    | "TRADE_SETTLED"
+    | "DUEL_SETTLED";
   category: Exclude<ActivityCategory, "all">;
   actorWallet: string;
   counterpartyWallet: string | null;
@@ -441,4 +452,244 @@ export interface OnChainVerificationDTO {
   walrusSealSha256: string | null;
   contractExplorerUrl: string;
   tokenExplorerUrl: string;
+}
+
+export interface DailyStatusDTO {
+  wallet: string;
+  todayUtc: string;
+  nextResetUtcIso: string;
+  claimedToday: boolean;
+  currentStreak: number;
+  longestStreak: number;
+  totalClaims: number;
+  nextStreakMilestone: { days: number; rewardLabel: string } | null;
+  todayClaim: {
+    claimId: string;
+    cardInstanceId: string;
+    streakDay: number;
+    xpAwarded: number;
+    claimedAt: string;
+    card: CardTemplate;
+  } | null;
+}
+
+export interface DailyClaimResultDTO {
+  claimId: string;
+  claimDayUtc: string;
+  streakDay: number;
+  longestStreak: number;
+  totalClaims: number;
+  xpAwarded: number;
+  idempotentReplay?: boolean;
+  pull: PullRecord;
+  status: DailyStatusDTO;
+}
+
+export interface ShowcaseSettingsDTO {
+  wallet: string;
+  isPublic: boolean;
+  displayName: string;
+  bio: string;
+  featuredCardIds: string[];
+  updatedAt: string | null;
+}
+
+export interface PublicShowcaseCardDTO {
+  cardInstanceId: string;
+  collectionId: string;
+  card: CardTemplate;
+  serialNumber: number;
+  fundingSource: CardFundingSource;
+  revealedAt: string;
+  walrusBlobId: string | null;
+}
+
+export interface PublicShowcaseDuelSummaryDTO {
+  duelId: string;
+  mode: "RANKED_PVP" | "RANKED_BOT";
+  outcome: "CHALLENGER_WIN" | "DEFENDER_WIN" | "DRAW";
+  role: "CHALLENGER" | "DEFENDER";
+  opponentWallet: string;
+  opponentIsBot: boolean;
+  ratingDelta: number;
+  challengerLaneWins: number;
+  defenderLaneWins: number;
+  createdAt: string;
+}
+
+export interface PublicShowcaseDuelProfileDTO {
+  seasonId: string;
+  rating: number;
+  peakRating: number;
+  tier: "BRONZE" | "SILVER" | "GOLD" | "OBSIDIAN" | "SOVEREIGN";
+  wins: number;
+  losses: number;
+  draws: number;
+  defensesWon: number;
+  winStreak: number;
+  bestWinStreak: number;
+  recentDuels: PublicShowcaseDuelSummaryDTO[];
+}
+
+export interface PublicShowcaseDTO {
+  wallet: string;
+  displayName: string;
+  bio: string;
+  isPublic: boolean;
+  isOwnerPreview: boolean;
+  updatedAt: string | null;
+  stats: {
+    level: number;
+    totalXp: number;
+    collectionScoreV1: number;
+    ownedSlabsCount: number;
+    uniqueCardsOwned: number;
+    binderCompletionPct: number;
+    completedBindersCount: number;
+    currentStreak: number;
+    longestStreak: number;
+  };
+  equippedFrame: CosmeticItemDTO | null;
+  equippedBadge: CosmeticItemDTO | null;
+  featuredCards: PublicShowcaseCardDTO[];
+  duelProfile: PublicShowcaseDuelProfileDTO | null;
+}
+
+export interface RetentionMetricsDTO {
+  generatedAt: string;
+  activeWalletsTotal: number;
+  dailyClaimWalletsTotal: number;
+  totalDailyClaims: number;
+  d1EligibleWallets: number;
+  d1RetentionPct: number;
+  d7EligibleWallets: number;
+  d7RetentionPct: number;
+  returningAnyDayPct: number;
+  returningNoSpendWallets: number;
+  paidCardsHeldCount: number;
+  paidCardsWithdrawnCount: number;
+  paidCardsBoughtBackCount: number;
+  holdRatioPct: number;
+  packPullHoldRatioPct: number;
+  maturedPaidCardsCount: number;
+  maturedHoldRatioPct: number;
+  completedBindersCount: number;
+  acceptedP2pTradesCount: number;
+  p2pSwapsPerActiveUser: number;
+}
+
+export interface DuelDeckSlotDTO {
+  slotIndex: 0 | 1 | 2;
+  cardInstanceId: string;
+  cardDefinitionId: string;
+  collectionId: string;
+  name: string;
+  combatFaction: "spark" | "nova" | "sovereign";
+  rarity: RarityTier;
+  stars: number;
+  grade: string;
+  basePower: number;
+  gradeBonus: number;
+  binderMasteryBonus: number;
+  fundingSource: CardFundingSource;
+  ownershipState: OwnershipState;
+  mintStatus: MintStatus;
+  eligible: boolean;
+  invalidReason: string | null;
+}
+
+export interface DuelDeckDTO {
+  wallet: string;
+  deckName: string;
+  deckHash: string;
+  isDefenseEligible: boolean;
+  isDeckValid: boolean;
+  validationErrors: string[];
+  totalStars: number;
+  synergyKind: "TRI_FACTION" | "MONO_FACTION" | "MIXED" | null;
+  synergyBonusPerLane: number;
+  slots: DuelDeckSlotDTO[];
+  updatedAt: string;
+}
+
+export interface DuelStandingDTO {
+  seasonId: string;
+  wallet: string;
+  rating: number;
+  peakRating: number;
+  tier: "BRONZE" | "SILVER" | "GOLD" | "OBSIDIAN" | "SOVEREIGN";
+  wins: number;
+  losses: number;
+  draws: number;
+  defensesWon: number;
+  winStreak: number;
+  bestWinStreak: number;
+  lastDuelAt: string | null;
+}
+
+export interface DuelOpponentOfferDTO {
+  offerId: string;
+  seasonId: string;
+  mode: "RANKED_PVP" | "RANKED_BOT";
+  defenderWallet: string;
+  defenderDisplayLabel: string;
+  defenderIsBot: boolean;
+  defenderRating: number;
+  defenderTier: "BRONZE" | "SILVER" | "GOLD" | "OBSIDIAN" | "SOVEREIGN";
+  partialIntel: {
+    factionCounts: Record<"spark" | "nova" | "sovereign", number>;
+    totalStars: number;
+    revealedVanguard: {
+      cardDefinitionId: string;
+      name: string;
+      combatFaction: "spark" | "nova" | "sovereign";
+      rarity: RarityTier;
+      stars: number;
+      grade: string;
+    };
+  };
+  matchOfferToken: string;
+  expiresAt: string;
+}
+
+export interface DuelRecordDTO {
+  duelId: string;
+  seasonId: string;
+  mode: "RANKED_PVP" | "RANKED_BOT" | "PRACTICE";
+  rulesVersion: string;
+  playDayUtc: string;
+  challengerWallet: string;
+  defenderWallet: string;
+  defenderIsBot: boolean;
+  usesLoaner: boolean;
+  challengerDeckHash: string;
+  defenderDeckHash: string;
+  offerId: string | null;
+  outcome: "CHALLENGER_WIN" | "DEFENDER_WIN" | "DRAW";
+  tieBreakerUsed: "LANE_WINS" | "TOTAL_POWER" | "HIGHEST_LANE" | "EXACT_DRAW";
+  challengerLaneWins: number;
+  defenderLaneWins: number;
+  challengerTotalPower: number;
+  defenderTotalPower: number;
+  ratingBefore: number;
+  ratingAfter: number;
+  rawRatingDelta: number;
+  ratingDelta: number;
+  ratingApplied: boolean;
+  ratingCapped: boolean;
+  ratingCapReason: string | null;
+  xpAwarded: number;
+  inputSnapshot: Record<string, unknown>;
+  combatLog: Record<string, unknown>;
+  resultSha256: string;
+  createdAt: string;
+}
+
+export interface PlayDeckDuelResultDTO {
+  duel: DuelRecordDTO;
+  idempotentReplay: boolean;
+  standing: DuelStandingDTO;
+  dailyXpDuelsRemaining: number;
+  dailyRatingDuelsRemaining: number;
+  deckAdvisorHint: string;
 }
