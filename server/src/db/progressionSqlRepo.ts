@@ -32,7 +32,10 @@ export async function recordProgressionEventTx(
       | "GIFT_CLAIMED"
       | "TRADE_COMPLETED"
       | "VAULT_CONTRIBUTED"
-      | "VAULT_WON";
+      | "VAULT_WON"
+      | "DAILY_FREE_CLAIMED"
+      | "DUEL_PLAYED"
+      | "DUEL_WON";
     entityType: string;
     entityId: string;
     xpDelta: number;
@@ -157,61 +160,61 @@ export async function syncAutoUnlockedCosmeticsTx(client: PoolClient, wallet: st
 
 export async function getProgressionDataSql(
   pool: Pool,
-  withTx: <T>(fn: (c: PoolClient) => Promise<T>) => Promise<T>,
+  _withTx: <T>(fn: (c: PoolClient) => Promise<T>) => Promise<T>,
   wallet: string,
 ): Promise<ProgressionResponseDTO> {
   const walletLower = wallet.trim().toLowerCase();
 
-  const runReadQueries = () =>
-    Promise.all([
-      pool.query<{ total_xp: number }>(`SELECT total_xp FROM sealpack_player_xp WHERE wallet = $1`, [walletLower]),
-      pool.query<{
-        collection_id: string;
-        card_definition_id: string;
-        rarity: RarityTier;
-        ownership_state: OwnershipState;
-      }>(
-        `SELECT collection_id, card_definition_id, rarity, ownership_state FROM sealpack_card_instances WHERE current_owner_wallet = $1`,
-        [walletLower],
-      ),
-      pool.query<{
-        mission_id: string;
-        code: string;
-        title: string;
-        description: string;
-        cadence: "DAILY" | "WEEKLY" | "MILESTONE";
-        metric_type: string;
-        target_value: number;
-        target_collection_id: string | null;
-        xp_reward: number;
-        cosmetic_reward_id: string | null;
-      }>(`SELECT * FROM sealpack_missions WHERE active = TRUE ORDER BY sort_order ASC`),
-      pool.query<{ mission_id: string; period_key: string }>(
-        `SELECT mission_id, period_key FROM sealpack_player_missions WHERE wallet = $1`,
-        [walletLower],
-      ),
-      pool.query<{
-        event_type: string;
-        entity_id: string;
-        payload: Record<string, unknown>;
-        created_at: Date | string;
-      }>(
-        `SELECT event_type, entity_id, payload, created_at FROM sealpack_progression_events WHERE wallet = $1`,
-        [walletLower],
-      ),
-      pool.query<{
-        cosmetic_id: string;
-        kind: "FRAME" | "BADGE";
-        name: string;
-        description: string;
-        css_class: string;
-        unlock_rule_type: string;
-        unlock_threshold: number;
-        unlock_ref: string | null;
-        unlocked: boolean;
-        equipped: boolean;
-      }>(
-        `
+  // Pure read-only path: never issue DB writes on GET; auto-unlocked defaults are computed in memory below.
+  const [xpRes, ownedRes, missionsRes, claimsRes, eventsRes, cosmeticsRes, streakRes] = await Promise.all([
+    pool.query<{ total_xp: number }>(`SELECT total_xp FROM sealpack_player_xp WHERE wallet = $1`, [walletLower]),
+    pool.query<{
+      collection_id: string;
+      card_definition_id: string;
+      rarity: RarityTier;
+      ownership_state: OwnershipState;
+    }>(
+      `SELECT collection_id, card_definition_id, rarity, ownership_state FROM sealpack_card_instances WHERE current_owner_wallet = $1`,
+      [walletLower],
+    ),
+    pool.query<{
+      mission_id: string;
+      code: string;
+      title: string;
+      description: string;
+      cadence: "DAILY" | "WEEKLY" | "MILESTONE";
+      metric_type: string;
+      target_value: number;
+      target_collection_id: string | null;
+      xp_reward: number;
+      cosmetic_reward_id: string | null;
+    }>(`SELECT * FROM sealpack_missions WHERE active = TRUE ORDER BY sort_order ASC`),
+    pool.query<{ mission_id: string; period_key: string }>(
+      `SELECT mission_id, period_key FROM sealpack_player_missions WHERE wallet = $1`,
+      [walletLower],
+    ),
+    pool.query<{
+      event_type: string;
+      entity_id: string;
+      payload: Record<string, unknown>;
+      created_at: Date | string;
+    }>(
+      `SELECT event_type, entity_id, payload, created_at FROM sealpack_progression_events WHERE wallet = $1`,
+      [walletLower],
+    ),
+    pool.query<{
+      cosmetic_id: string;
+      kind: "FRAME" | "BADGE";
+      name: string;
+      description: string;
+      css_class: string;
+      unlock_rule_type: string;
+      unlock_threshold: number;
+      unlock_ref: string | null;
+      unlocked: boolean;
+      equipped: boolean;
+    }>(
+      `
         SELECT
           c.cosmetic_id, c.kind, c.name, c.description, c.css_class,
           c.unlock_rule_type, c.unlock_threshold, c.unlock_ref,
@@ -222,39 +225,18 @@ export async function getProgressionDataSql(
           ON pc.cosmetic_id = c.cosmetic_id AND pc.wallet = $1
         ORDER BY c.sort_order ASC
         `,
-        [walletLower],
-      ),
-    ]);
+      [walletLower],
+    ),
+    pool.query<{ current_streak: number; longest_streak: number }>(
+      `SELECT current_streak, longest_streak FROM sealpack_daily_streaks WHERE wallet_address = $1`,
+      [walletLower],
+    ).catch(() => ({ rows: [] as Array<{ current_streak: number; longest_streak: number }> })),
+  ]);
 
-  let [xpRes, ownedRes, missionsRes, claimsRes, eventsRes, cosmeticsRes] = await runReadQueries();
-  const totalXpCheck = xpRes.rows[0]?.total_xp ?? 0;
-  const lvlCheck = computeLevelV1(totalXpCheck).level;
-  const scoreCheck = computeCollectionScoreV1(
-    ownedRes.rows
-      .filter((r) => r.ownership_state === "OWNED")
-      .map((r) => ({
-        collectionId: r.collection_id,
-        cardDefinitionId: r.card_definition_id,
-        rarity: r.rarity,
-        ownershipState: r.ownership_state,
-      })),
-  ).totalScore;
-
-  const needsCosmeticSync =
-    !cosmeticsRes.rows.some((c) => c.kind === "FRAME" && c.equipped) ||
-    !cosmeticsRes.rows.some((c) => c.kind === "BADGE" && c.equipped) ||
-    cosmeticsRes.rows.some(
-      (c) =>
-        !c.unlocked &&
-        (c.unlock_rule_type === "DEFAULT" ||
-          (c.unlock_rule_type === "LEVEL" && lvlCheck >= c.unlock_threshold) ||
-          (c.unlock_rule_type === "COLLECTION_SCORE" && scoreCheck >= c.unlock_threshold)),
-    );
-
-  if (needsCosmeticSync) {
-    await withTx((client) => syncAutoUnlockedCosmeticsTx(client, walletLower));
-    [xpRes, ownedRes, missionsRes, claimsRes, eventsRes, cosmeticsRes] = await runReadQueries();
-  }
+  const maxDailyStreak = Math.max(
+    Number(streakRes.rows[0]?.current_streak ?? 0),
+    Number(streakRes.rows[0]?.longest_streak ?? 0),
+  );
 
   const totalXp = xpRes.rows[0]?.total_xp ?? 0;
   const xp = computeLevelV1(totalXp);
@@ -322,6 +304,20 @@ export async function getProgressionDataSql(
       progressValue = new Set(
         eventsRes.rows.filter((e) => e.event_type === "TRADE_COMPLETED" && inPeriod(e.created_at)).map((e) => e.entity_id),
       ).size;
+    } else if (m.metric_type === "DAILY_CLAIMS") {
+      progressValue = new Set(
+        eventsRes.rows.filter((e) => e.event_type === "DAILY_FREE_CLAIMED" && inPeriod(e.created_at)).map((e) => e.entity_id),
+      ).size;
+    } else if (m.metric_type === "DAILY_STREAK") {
+      progressValue = maxDailyStreak;
+    } else if (m.metric_type === "DUELS_PLAYED") {
+      progressValue = new Set(
+        eventsRes.rows.filter((e) => e.event_type === "DUEL_PLAYED" && inPeriod(e.created_at)).map((e) => e.entity_id),
+      ).size;
+    } else if (m.metric_type === "DUELS_WON") {
+      progressValue = new Set(
+        eventsRes.rows.filter((e) => e.event_type === "DUEL_WON" && inPeriod(e.created_at)).map((e) => e.entity_id),
+      ).size;
     }
 
     const completed = progressValue >= m.target_value;
@@ -344,6 +340,9 @@ export async function getProgressionDataSql(
     };
   });
 
+  const hasEquippedFrame = cosmeticsRes.rows.some((c) => c.kind === "FRAME" && c.equipped);
+  const hasEquippedBadge = cosmeticsRes.rows.some((c) => c.kind === "BADGE" && c.equipped);
+
   const cosmetics: CosmeticItemDTO[] = cosmeticsRes.rows.map((c) => ({
     cosmeticId: c.cosmetic_id,
     kind: c.kind,
@@ -353,8 +352,15 @@ export async function getProgressionDataSql(
     unlockRuleType: c.unlock_rule_type,
     unlockThreshold: c.unlock_threshold,
     unlockRef: c.unlock_ref,
-    unlocked: c.unlocked,
-    equipped: c.equipped,
+    unlocked:
+      c.unlocked ||
+      c.unlock_rule_type === "DEFAULT" ||
+      (c.unlock_rule_type === "LEVEL" && xp.level >= c.unlock_threshold) ||
+      (c.unlock_rule_type === "COLLECTION_SCORE" && score.totalScore >= c.unlock_threshold),
+    equipped:
+      c.equipped ||
+      (!hasEquippedFrame && c.cosmetic_id === "frame_default") ||
+      (!hasEquippedBadge && c.cosmetic_id === "badge_genesis_collector"),
   }));
 
   return {

@@ -1,6 +1,7 @@
 import { Award, CheckCircle2, History, Lock } from "lucide-react";
 import type { BinderResponse, CardTemplate } from "../services/api";
 import { CardSlab } from "./CardArtwork";
+import { RulesGuideBox } from "./RulesGuideBox";
 import { SetBinderSkeleton } from "./SkeletonScreens";
 
 interface SetBinderViewProps {
@@ -30,6 +31,33 @@ export function SetBinderView({
 
   return (
     <div style={{ display: "grid", gap: 18 }} data-testid="set-binder-view">
+      <RulesGuideBox
+        testId="binder-rules-guide"
+        title="How Set Binder & Collection Score v1 Work"
+        summary="Hold unique slabs across Spark, Nova & Sovereign to earn rarity points and 25%–100% set completion bonuses."
+        rules={[
+          {
+            label: "Only Held Slabs Count",
+            detail:
+              "Bought-back, trade-locked, or withdrawn slabs stay tracked in your history ('Discovered') as dimmed silhouettes, but only currently HELD slabs earn points.",
+          },
+          {
+            label: "Rarity Points + Duplicate Cap",
+            detail:
+              "First held copy awards 10 (Common), 25 (Uncommon), 60 (Rare), 150 (Epic), or 350 (Mythic) pts. Up to 3 extra copies add +20% each.",
+          },
+          {
+            label: "Set Completion Milestones",
+            detail:
+              "Reaching 25%, 50%, 75%, or 100% unique cards in Spark, Nova, or Sovereign grants +50 / +125 / +250 / +500 bonus points automatically.",
+          },
+          {
+            label: "Bonus Vault Sets",
+            detail:
+              "Grail Vault 1/1s and Daily Capsule free check-in slabs are tracked cleanly in their own Binders without diluting core set milestone percentages.",
+          },
+        ]}
+      />
       {binder.collections.map((col) => (
         <div key={col.collectionId} className="panel" style={{ display: "grid", gap: 14 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>

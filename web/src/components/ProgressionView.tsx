@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Award, CheckCircle2, Flame, Gift, Layers, Sparkles, Trophy } from "lucide-react";
 import { toast } from "sonner";
 import type { ProgressionResponse } from "../services/api";
+import { RulesGuideBox } from "./RulesGuideBox";
 import { ProgressionSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
@@ -62,6 +63,33 @@ export function ProgressionView({
 
   return (
     <div style={{ display: "grid", gap: 18 }} data-testid="progression-view">
+      <RulesGuideBox
+        testId="missions-rules-guide"
+        title="How Daily Streaks, Missions & Cosmetics Work"
+        summary="Check in daily for free XP & collectible slabs, claim missions to level up, and unlock frames/crests for your Showcase."
+        rules={[
+          {
+            label: "Daily Free Capsule & Streaks",
+            detail:
+              "Claim 1 free Daily Capsule per UTC calendar day (resets 00:00 UTC) for +20 to +50 XP and a collectible-only slab. Missing a UTC day resets your current streak to 1.",
+          },
+          {
+            label: "Daily, Weekly & Milestone Missions",
+            detail:
+              "Daily tasks reset at 00:00 UTC and Weekly tasks reset Monday 00:00 UTC. Click Claim when a bar hits 100% to bank Collector XP.",
+          },
+          {
+            label: "Unlock & Equip Cosmetics",
+            detail:
+              "Hit 3-day / 7-day Daily Streaks, verify proofs, win Pack Battles, or reach Collection Score milestones to unlock custom slab frames and crests.",
+          },
+          {
+            label: "Opt-In Public Showcase",
+            detail:
+              "Publish your profile in My Slabs → Share Showcase to show off your Level, Streaks, Equipped Crest/Frame, and top 3 held slabs.",
+          },
+        ]}
+      />
       {/* Top Row: Collector Level & XP + Collection Score v1 Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="panel" style={{ display: "grid", gap: 10 }}>

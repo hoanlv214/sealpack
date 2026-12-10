@@ -18,6 +18,7 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
   const [error, setError] = useState("");
   const [data, setData] = useState<{
     verified: boolean;
+    offchainPromo?: boolean;
     commitmentMatch: boolean;
     sealedBeforePayment: boolean;
     walrusVerification: {
@@ -100,6 +101,23 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
             <button type="button" className="btn btn-sm" onClick={() => void runVerify()}>
               Retry Verification
             </button>
+          </div>
+        ) : data?.offchainPromo ? (
+          <div style={{ display: "grid", gap: 12 }}>
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 12,
+                border: "1px solid var(--bdr)",
+                background: "rgba(148, 163, 184, 0.08)",
+              }}
+            >
+              <strong style={{ fontSize: 13.5 }}>OFF-CHAIN PROMO DISTRIBUTION (SERVER CSPRNG)</strong>
+              <p style={{ margin: "6px 0 0", fontSize: 12.5, color: "var(--t2)" }}>
+                Daily Capsule collectibles are $0 check-in rewards distributed via server CSPRNG. They are not
+                pre-sealed on Walrus and are not eligible for USDC buyback or ERC-721 withdrawal.
+              </p>
+            </div>
           </div>
         ) : data ? (
           <div style={{ display: "grid", gap: 12 }}>

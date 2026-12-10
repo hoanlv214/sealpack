@@ -313,10 +313,20 @@ export function CardDetailModal({
               <p style={{ margin: "0 0 8px 0", fontSize: 12, color: "var(--t2)" }}>{detail.evidenceBoundaryNote}</p>
               <div className="mono" style={{ display: "grid", gap: 4, fontSize: 11, color: "var(--t3)", wordBreak: "break-all" }}>
                 <div>• Current Owner (Vault Ledger): {detail.currentOwnerWallet || "Returned to Treasury (Bought Back)"}</div>
-                <div>• Reveal Receipt SHA-256: {detail.receiptContentSha256}</div>
-                <div>• Walrus Proof Blob: {detail.walrusBlobId || "Anchoring to Walrus..."}</div>
-                <div>• Walrus Verified Hash: {detail.walrusBlobSha256 || (revealProof?.walrusBlobSha256 || "Click Verify Proof above to confirm")}</div>
-                <div>• Pre-Seal Commitment: {detail.slotCommitment}</div>
+                {detail.fundingSource === "FREE_DAILY" ? (
+                  <>
+                    <div>• Distribution Mode: Off-chain Promo (Server CSPRNG · Not Walrus Pre-Sealed)</div>
+                    <div>• Claim Receipt SHA-256: {detail.receiptContentSha256}</div>
+                    <div>• Distribution Ref: {detail.slotCommitment}</div>
+                  </>
+                ) : (
+                  <>
+                    <div>• Reveal Receipt SHA-256: {detail.receiptContentSha256}</div>
+                    <div>• Walrus Proof Blob: {detail.walrusBlobId || "Anchoring to Walrus..."}</div>
+                    <div>• Walrus Verified Hash: {detail.walrusBlobSha256 || (revealProof?.walrusBlobSha256 || "Click Verify Proof above to confirm")}</div>
+                    <div>• Pre-Seal Commitment: {detail.slotCommitment}</div>
+                  </>
+                )}
               </div>
             </div>
 

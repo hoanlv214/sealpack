@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { privateKeyToAccount } from "viem/accounts";
 import { VAULT_GRAIL_CARDS, computeVaultTargetUsdc } from "../dist/catalog/cards.js";
-import { CONFIG } from "../dist/config.js";
+import { CONFIG, getNetworkConfig } from "../dist/config.js";
 import { assertDevBranchSafety, runSchemaAndSeedMigrations } from "../dist/db/migrations/index.js";
 import { PostgresRepository } from "../dist/db/repository.js";
 import { createApp } from "../dist/index.js";
@@ -242,6 +242,25 @@ describe("SealPack Grail Vault & Security Hardening Suite (dev-p3-onchain-nft)",
   const mockArc = makeMockArc({ txAmounts });
   const mockMorse = makeMockMorse();
 
+  const baseCfg = getNetworkConfig("testnet");
+  const testNetCfg = {
+    ...baseCfg,
+    arc: { ...baseCfg.arc, slabContractAddress: "" },
+    storage: { ...baseCfg.storage, databaseUrl: CONFIG.databaseUrl },
+  };
+  const disabledSlabNft = {
+    getContractInfo() {
+      return {
+        enabled: false,
+        contractAddress: null,
+        explorerUrl: null,
+        chainId: CONFIG.arcChainId,
+        network: "Arc Testnet",
+        standard: "ERC-721",
+      };
+    },
+  };
+
   before(async () => {
     const { branch } = assertDevBranchSafety();
     assert.ok(branch !== "production");
@@ -249,11 +268,13 @@ describe("SealPack Grail Vault & Security Hardening Suite (dev-p3-onchain-nft)",
     dbPool = new Pool({ connectionString: CONFIG.databaseUrl });
     await runSchemaAndSeedMigrations(dbPool);
 
-    repo = new PostgresRepository(CONFIG.databaseUrl);
+    repo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
     await repo.init();
     store = new SealPackStore({
       arc: mockArc,
       morse: mockMorse,
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
       repo,
       disableOutboxTimer: true,
     });
@@ -298,10 +319,34 @@ describe("SealPack Grail Vault & Security Hardening Suite (dev-p3-onchain-nft)",
       assert.ok(c.fmvUsdc * 0.9 < target, `${c.id} buyback must be strictly below target`);
     }
 
-    // Ensure current vault starts cleanly SEALED; if it has partial contributions from older schema, reveal & rotate first
+    // Ensure current vault starts cleanly SEALED; if it is REVEALED or an inherited pre-006 crate, settle & rotate first
     let res = await fetch(`${baseUrl}/api/vaults`).then((r) => r.json());
     assert.equal(res.ok, true);
     let active = res.activeVault;
+    if (active.status === "SEALED" && active.targetUsdc <= active.maskedPrize.estimatedFmvUsdc) {
+      let curLegacy = active;
+      while (curLegacy.status === "SEALED") {
+        if (curLegacy.hasSponsoredContributions) {
+          curLegacy = await store.contributeVault({
+            vaultId: curLegacy.vaultId,
+            contributorWallet: acctA.address,
+            amountUsdc: 0.5,
+            demoSponsored: true,
+          });
+        } else {
+          const txFinish = randHex(32);
+          txAmounts.set(txFinish.toLowerCase(), 2.0);
+          curLegacy = await store.contributeVault({
+            vaultId: curLegacy.vaultId,
+            contributorWallet: acctA.address,
+            txHash: txFinish,
+            amountUsdc: 2.0,
+          });
+        }
+      }
+      await store.flushPendingAnchors();
+      active = curLegacy;
+    }
     if (active.status === "REVEALED") {
       await store.resetVault({ isAdmin: true });
       res = await fetch(`${baseUrl}/api/vaults`).then((r) => r.json());
@@ -368,8 +413,11 @@ describe("SealPack Grail Vault & Security Hardening Suite (dev-p3-onchain-nft)",
     assert.equal(cur.status, "REVEALED");
     assert.equal(cur.winnerWallet.toLowerCase(), acctA.address.toLowerCase());
 
-    // Process ANCHOR_WALRUS_VAULT_REVEAL outbox job
-    await store.processOutboxOnce();
+    // Process ANCHOR_WALRUS_VAULT_REVEAL outbox job (await kicked anchor + drain any queued jobs)
+    await store.flushPendingAnchors();
+    while ((await store.processOutboxOnce()) > 0) {
+      // drain outbox
+    }
 
     // Find the won VAULT_GRAIL card
     const col = await store.getCollection(acctA.address);
@@ -416,8 +464,15 @@ describe("SealPack Grail Vault & Security Hardening Suite (dev-p3-onchain-nft)",
 
   it("T4: Rejects Arc txHash hijacking when payment.payer !== claiming wallet", async () => {
     const hijackArc = makeMockArc({ forcedPayer: acctA.address });
-    const repoH = new PostgresRepository(CONFIG.databaseUrl);
-    const storeH = new SealPackStore({ arc: hijackArc, morse: mockMorse, repo: repoH, disableOutboxTimer: true });
+    const repoH = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    const storeH = new SealPackStore({
+      arc: hijackArc,
+      morse: mockMorse,
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
+      repo: repoH,
+      disableOutboxTimer: true,
+    });
     await storeH.ensureInitialized();
     let active = (await storeH.getVaults()).activeVault;
     if (active.hasSponsoredContributions && active.status === "SEALED") {
@@ -511,11 +566,28 @@ describe("SealPack Grail Vault & Security Hardening Suite (dev-p3-onchain-nft)",
   });
 
   it("T6: Cross-instance Postgres FOR UPDATE prevents lost vault contributions, outbox anchors reveal, and blocks DB-rollback reveal leaks", async () => {
-    const repo1 = new PostgresRepository(CONFIG.databaseUrl);
-    const repo2 = new PostgresRepository(CONFIG.databaseUrl);
-    const store1 = new SealPackStore({ arc: mockArc, morse: mockMorse, repo: repo1, disableOutboxTimer: true });
-    const store2 = new SealPackStore({ arc: mockArc, morse: mockMorse, repo: repo2, disableOutboxTimer: true });
+    const repo1 = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    const repo2 = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    const store1 = new SealPackStore({
+      arc: mockArc,
+      morse: mockMorse,
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
+      repo: repo1,
+      disableOutboxTimer: true,
+    });
+    const store2 = new SealPackStore({
+      arc: mockArc,
+      morse: mockMorse,
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
+      repo: repo2,
+      disableOutboxTimer: true,
+    });
     await Promise.all([store1.ensureInitialized(), store2.ensureInitialized()]);
+    while ((await store1.processOutboxOnce()) > 0) {
+      // Drain any pre-existing outbox jobs from prior tests so reveal count is exact
+    }
 
     let active = (await store1.getVaults()).activeVault;
     if (active.hasSponsoredContributions && active.status === "SEALED") {
@@ -576,8 +648,11 @@ describe("SealPack Grail Vault & Security Hardening Suite (dev-p3-onchain-nft)",
     // Reveal happens ONLY when OutboxWorker runs (strictly AFTER DB commit, zero leak on DB rollback!)
     assert.equal(mockMorse.calls.reveal, revealCallsBefore, "Walrus reveal must NOT run inline before outbox");
 
-    // Process ANCHOR_WALRUS_VAULT_REVEAL job
-    await store1.processOutboxOnce();
+    // Process ANCHOR_WALRUS_VAULT_REVEAL job (await kicked anchor + drain any remaining outbox jobs)
+    await store1.flushPendingAnchors();
+    while ((await store1.processOutboxOnce()) > 0) {
+      // drain outbox
+    }
     assert.equal(mockMorse.calls.reveal, revealCallsBefore + 1);
 
     // Confirm sealpack_vaults & sealpack_card_proofs updated to ANCHORED

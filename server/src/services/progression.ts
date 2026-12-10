@@ -51,6 +51,10 @@ export interface CollectionScoreBreakdown {
   sets: SetScoreBreakdown[];
 }
 
+export const SCORE_ELIGIBLE_COLLECTION_IDS = new Set<string>(
+  P0_COLLECTIONS.filter((c) => c.countsTowardCollectionScore).map((c) => c.collectionId),
+);
+
 export function computeCardIndividualScoreV1(rarity: RarityTier, isExtraDuplicate = false): number {
   const base = RARITY_SCORE_POINTS[rarity] || 0;
   return isExtraDuplicate ? Math.round(base * DUPLICATE_BONUS_RATIO) : base;
@@ -58,7 +62,7 @@ export function computeCardIndividualScoreV1(rarity: RarityTier, isExtraDuplicat
 
 /**
  * Deterministic Collection Score v1:
- * - Only currently OWNED cards contribute (BOUGHT_BACK, BUYBACK_PENDING, TRADE_PENDING, WITHDRAW_PENDING, WITHDRAWN are excluded).
+ * - Only currently OWNED cards from score-eligible collections (excludes FREE_DAILY / daily_capsule) contribute.
  * - First owned copy of each unique card_definition_id awards full rarity points (10/25/60/150/350).
  * - Up to 3 extra owned copies of the same card_definition_id award 20% rarity points each (4th+ duplicate adds 0).
  * - Standard collections (countsTowardSetMilestones = true) award +50/+125/+250/+500 at 25%/50%/75%/100% unique set completion.
@@ -86,12 +90,14 @@ export function computeCollectionScoreV1(instances: OwnedCardForScore[]): Collec
   const copiesByCollection = new Map<string, number>();
 
   for (const [cardDefId, info] of countsByCardDef.entries()) {
-    const basePts = RARITY_SCORE_POINTS[info.rarity] || 0;
-    uniqueCardPoints += basePts;
+    if (SCORE_ELIGIBLE_COLLECTION_IDS.has(info.collectionId)) {
+      const basePts = RARITY_SCORE_POINTS[info.rarity] || 0;
+      uniqueCardPoints += basePts;
 
-    const scoredDupes = Math.min(MAX_SCORED_DUPLICATES_PER_CARD, Math.max(0, info.count - 1));
-    if (scoredDupes > 0) {
-      duplicateBonusPoints += scoredDupes * Math.round(basePts * DUPLICATE_BONUS_RATIO);
+      const scoredDupes = Math.min(MAX_SCORED_DUPLICATES_PER_CARD, Math.max(0, info.count - 1));
+      if (scoredDupes > 0) {
+        duplicateBonusPoints += scoredDupes * Math.round(basePts * DUPLICATE_BONUS_RATIO);
+      }
     }
 
     if (!uniqueByCollection.has(info.collectionId)) {
@@ -223,7 +229,11 @@ export interface MissionSeedRow {
     | "BATTLES_PLAYED"
     | "BATTLES_WON"
     | "GIFTS_SENT"
-    | "TRADES_COMPLETED";
+    | "TRADES_COMPLETED"
+    | "DAILY_CLAIMS"
+    | "DAILY_STREAK"
+    | "DUELS_PLAYED"
+    | "DUELS_WON";
   targetValue: number;
   targetCollectionId: string | null;
   xpReward: number;
@@ -388,6 +398,97 @@ export const P0_MISSIONS_SEED: MissionSeedRow[] = [
     cosmeticRewardId: "frame_emerald_exchange",
     sortOrder: 12,
   },
+  {
+    missionId: "daily_claim_free_capsule",
+    code: "DAILY_CLAIM_FREE_CAPSULE",
+    title: "Daily Collector Check-In",
+    description: "Claim your free Daily Capsule check-in pack today (collectible-only).",
+    cadence: "DAILY",
+    metricType: "DAILY_CLAIMS",
+    targetValue: 1,
+    targetCollectionId: null,
+    xpReward: 25,
+    cosmeticRewardId: null,
+    sortOrder: 0,
+  },
+  {
+    missionId: "milestone_streak_3_days",
+    code: "MILESTONE_STREAK_3_DAYS",
+    title: "3-Day Spark Streak",
+    description: "Build a 3-day consecutive Daily Capsule streak to unlock the Streak Igniter crest.",
+    cadence: "MILESTONE",
+    metricType: "DAILY_STREAK",
+    targetValue: 3,
+    targetCollectionId: null,
+    xpReward: 100,
+    cosmeticRewardId: "badge_streak_spark",
+    sortOrder: 13,
+  },
+  {
+    missionId: "milestone_streak_7_days",
+    code: "MILESTONE_STREAK_7_DAYS",
+    title: "7-Day Solstice Streak",
+    description: "Maintain a 7-day Daily Capsule streak to unlock the Daily Aurora Frame.",
+    cadence: "MILESTONE",
+    metricType: "DAILY_STREAK",
+    targetValue: 7,
+    targetCollectionId: null,
+    xpReward: 250,
+    cosmeticRewardId: "frame_daily_aurora",
+    sortOrder: 14,
+  },
+  {
+    missionId: "daily_play_1_duel",
+    code: "DAILY_PLAY_1_DUEL",
+    title: "Daily Arena Tactical Check-In",
+    description: "Complete 1 Ranked 3-Slab Deck Duel today using owned Slabs.",
+    cadence: "DAILY",
+    metricType: "DUELS_PLAYED",
+    targetValue: 1,
+    targetCollectionId: null,
+    xpReward: 15,
+    cosmeticRewardId: null,
+    sortOrder: 15,
+  },
+  {
+    missionId: "daily_win_1_duel",
+    code: "DAILY_WIN_1_DUEL",
+    title: "Daily Tactician Victory",
+    description: "Win 1 Ranked 3-Slab Deck Duel today to claim bonus Collector XP.",
+    cadence: "DAILY",
+    metricType: "DUELS_WON",
+    targetValue: 1,
+    targetCollectionId: null,
+    xpReward: 20,
+    cosmeticRewardId: null,
+    sortOrder: 16,
+  },
+  {
+    missionId: "milestone_win_5_duels",
+    code: "MILESTONE_WIN_5_DUELS",
+    title: "Deck Tactician",
+    description: "Win 5 Ranked 3-Slab Deck Duels to unlock the Deck Tactician crest.",
+    cadence: "MILESTONE",
+    metricType: "DUELS_WON",
+    targetValue: 5,
+    targetCollectionId: null,
+    xpReward: 150,
+    cosmeticRewardId: "badge_duel_tactician",
+    sortOrder: 17,
+  },
+  {
+    missionId: "milestone_win_15_duels",
+    code: "MILESTONE_WIN_15_DUELS",
+    title: "Tactician Grandmaster",
+    description: "Win 15 Ranked 3-Slab Deck Duels to unlock the Tactician Prism Frame.",
+    cadence: "MILESTONE",
+    metricType: "DUELS_WON",
+    targetValue: 15,
+    targetCollectionId: null,
+    xpReward: 300,
+    cosmeticRewardId: "frame_tactician_prism",
+    sortOrder: 18,
+  },
 ];
 
 export interface CosmeticSeedRow {
@@ -470,6 +571,28 @@ export const P0_COSMETICS_SEED: CosmeticSeedRow[] = [
     sortOrder: 6,
   },
   {
+    cosmeticId: "frame_daily_aurora",
+    kind: "FRAME",
+    name: "Daily Aurora Frame",
+    description: "Iridescent dawn-aurora slab casing unlocked via a 7-day Daily Capsule streak.",
+    cssClass: "frame-daily-aurora",
+    unlockRuleType: "MISSION",
+    unlockThreshold: 7,
+    unlockRef: "milestone_streak_7_days",
+    sortOrder: 7,
+  },
+  {
+    cosmeticId: "frame_tactician_prism",
+    kind: "FRAME",
+    name: "Tactician Prism Frame",
+    description: "Harmonic tri-faction border unlocked after winning 15 Ranked 3-Slab Deck Duels.",
+    cssClass: "frame-tactician-prism",
+    unlockRuleType: "MISSION",
+    unlockThreshold: 15,
+    unlockRef: "milestone_win_15_duels",
+    sortOrder: 8,
+  },
+  {
     cosmeticId: "badge_genesis_collector",
     kind: "BADGE",
     name: "Genesis Collector",
@@ -545,6 +668,28 @@ export const P0_COSMETICS_SEED: CosmeticSeedRow[] = [
     unlockThreshold: 1,
     unlockRef: "milestone_gift_1_pack",
     sortOrder: 16,
+  },
+  {
+    cosmeticId: "badge_streak_spark",
+    kind: "BADGE",
+    name: "Streak Igniter",
+    description: "Awarded for reaching a 3-day consecutive Daily Capsule check-in streak.",
+    cssClass: "badge-streak-spark",
+    unlockRuleType: "MISSION",
+    unlockThreshold: 3,
+    unlockRef: "milestone_streak_3_days",
+    sortOrder: 17,
+  },
+  {
+    cosmeticId: "badge_duel_tactician",
+    kind: "BADGE",
+    name: "Deck Tactician",
+    description: "Awarded for winning 5 Ranked 3-Slab Deck Duels.",
+    cssClass: "badge-duel-tactician",
+    unlockRuleType: "MISSION",
+    unlockThreshold: 5,
+    unlockRef: "milestone_win_5_duels",
+    sortOrder: 18,
   },
 ];
 

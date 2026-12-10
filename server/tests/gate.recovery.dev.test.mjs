@@ -1,8 +1,8 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { CONFIG } from "../dist/config.js";
-import { assertDevBranchSafety } from "../dist/db/migrations/index.js";
+import { CONFIG, getNetworkConfig } from "../dist/config.js";
+import { assertDevBranchSafety, runSchemaAndSeedMigrations } from "../dist/db/migrations/index.js";
 import { PostgresRepository } from "../dist/db/repository.js";
 import { OutboxWorker } from "../dist/services/outboxWorker.js";
 import { canonicalJson, sha256Hex } from "../dist/services/poolEngine.js";
@@ -248,12 +248,33 @@ describe("SealPack Final Production Promotion Gate — Concurrency & Recovery Su
   const stores = [];
   const repos = [];
 
+  const baseCfg = getNetworkConfig("testnet");
+  const testNetCfg = {
+    ...baseCfg,
+    arc: { ...baseCfg.arc, slabContractAddress: "" },
+    storage: { ...baseCfg.storage, databaseUrl: CONFIG.databaseUrl },
+  };
+  const disabledSlabNft = {
+    getContractInfo() {
+      return {
+        enabled: false,
+        contractAddress: null,
+        explorerUrl: null,
+        chainId: CONFIG.arcChainId,
+        network: "Arc Testnet",
+        standard: "ERC-721",
+      };
+    },
+  };
+
   function makeStore(arcOverride, morseOverride) {
-    const repo = new PostgresRepository(CONFIG.databaseUrl);
+    const repo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
     repos.push(repo);
     const store = new SealPackStore({
       arc: arcOverride || makeGateArc(),
       morse: morseOverride || makeMockMorse(),
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
       repo,
       disableOutboxTimer: true,
     });
@@ -263,9 +284,10 @@ describe("SealPack Final Production Promotion Gate — Concurrency & Recovery Su
 
   before(async () => {
     const { branch } = assertDevBranchSafety();
-    assert.equal(branch, "dev-p0-migration");
+    assert.notEqual(branch, "production", "Safety block against production");
     assert.ok(CONFIG.databaseUrl, "DATABASE_URL required");
-    rootRepo = new PostgresRepository(CONFIG.databaseUrl);
+    rootRepo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    await runSchemaAndSeedMigrations(rootRepo.getRawPool());
     await rootRepo.init();
   });
 
@@ -319,7 +341,7 @@ describe("SealPack Final Production Promotion Gate — Concurrency & Recovery Su
     sharedArc.confirmationBehavior = "UNKNOWN";
     sharedArc.reconcileBehavior = "CONFIRMED";
     const { store, repo: repo1, pool } = makeStore(sharedArc);
-    const repo2 = new PostgresRepository(CONFIG.databaseUrl);
+    const repo2 = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
     repos.push(repo2);
     await repo2.init();
     await store.ensureInitialized();
@@ -415,8 +437,8 @@ describe("SealPack Final Production Promotion Gate — Concurrency & Recovery Su
   it("G4: crashed outbox worker stale lease is reclaimed cleanly and late retry cannot un-complete job", async () => {
     let publishCount = 0;
     const morse = makeMockMorse({ onPublish: () => { publishCount += 1; } });
-    const repoA = new PostgresRepository(CONFIG.databaseUrl);
-    const repoB = new PostgresRepository(CONFIG.databaseUrl);
+    const repoA = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    const repoB = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
     repos.push(repoA, repoB);
     await repoA.init();
     await repoB.init();
@@ -425,6 +447,8 @@ describe("SealPack Final Production Promotion Gate — Concurrency & Recovery Su
     const manualStore = new SealPackStore({
       arc: makeGateArc(),
       morse,
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
       repo: {
         kind: repoA.kind,
         init: () => repoA.init(),

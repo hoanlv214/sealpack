@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import type { CardTemplate, MachineId, RarityTier } from "../catalog/cards.js";
+import type { CardMachineId, CardTemplate, RarityTier } from "../catalog/cards.js";
 
 /** Normalize Postgres Date or ISO string values to string | null. */
 export function iso(d: Date | string | null | undefined): string | null {
@@ -21,8 +21,10 @@ export function buildCardTemplateFromRow(row: {
   artwork_id: string;
   pool_copies: number;
 }): CardTemplate {
-  const machineId: MachineId =
-    row.machine_id === "nova" || row.machine_id === "sovereign" ? row.machine_id : "spark";
+  const machineId: CardMachineId =
+    row.machine_id === "nova" || row.machine_id === "sovereign" || row.machine_id === "daily_capsule"
+      ? row.machine_id
+      : "spark";
   return {
     id: row.card_definition_id,
     machineId,

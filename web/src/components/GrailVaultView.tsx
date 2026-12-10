@@ -4,6 +4,7 @@ import { useNetwork } from "../context/NetworkContext";
 import type { TreasuryStatus, VaultState } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
+import { RulesGuideBox } from "./RulesGuideBox";
 import { GrailVaultSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
@@ -77,6 +78,34 @@ export function GrailVaultView({
 
   return (
     <div style={{ display: "grid", gap: 20 }}>
+      <RulesGuideBox
+        testId="vault-rules-guide"
+        title="How Grail Vault (Crowd Crate) Works"
+        summary="Co-fund a sealed 1/1 Mythic slab from $0.05 USDC. Higher share = higher win odds when the crate hits 100%."
+        rules={[
+          {
+            label: "Pre-Sealed 1/1 Mythic Crate",
+            detail:
+              "Each crate hides a 1-of-1 Mythic slab whose grade and commitment are anchored on Walrus (rev 0) before the first USDC deposit.",
+          },
+          {
+            label: "Weighted Win Probability",
+            detail:
+              "Your chance to win equals (Your Contributed USDC) / (Total Crate Target). Contribute $0.05+ USDC or add multiple entries to raise your share.",
+          },
+          {
+            label: "100% Auto-Unseal & Random Draw",
+            detail:
+              "The contribution that reaches 100% triggers Walrus rev 1 decryption. A winner is drawn verifiably from the closing block hash + hidden vault salt.",
+          },
+          {
+            label: "Strict Real USDC Isolation",
+            detail:
+              "Crates funded strictly with Real USDC qualify for Instant Buyback (90% FMV). If sponsored demo contributions are mixed in, the prize becomes Collectible-Only.",
+          },
+        ]}
+        tip="After a crate is won, anyone can rotate to a fresh Crate once the short winner cooldown finishes."
+      />
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
         <section className="panel">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

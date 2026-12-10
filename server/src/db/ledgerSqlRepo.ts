@@ -284,7 +284,7 @@ export async function reserveBuybackBatchSql(
   // Lock target cards in deterministic ID order to eliminate deadlocks
   const cardRes = await client.query<{
     card_instance_id: string;
-    origin_type: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL";
+    origin_type: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL" | "DAILY_FREE";
     is_demo_sponsored: boolean;
     funding_source: CardFundingSource;
     current_owner_wallet: string | null;
@@ -1074,7 +1074,7 @@ export async function getCardDetailSql(
   const res = await pool.query<{
     card_instance_id: string;
     legacy_pull_id: string;
-    origin_type: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL";
+    origin_type: "PACK_PULL" | "VAULT_GRAIL" | "BATTLE_PULL" | "GIFT_PULL" | "DAILY_FREE";
     collection_id: string;
     card_definition_id: string;
     machine_id: string;
@@ -1176,8 +1176,12 @@ export async function getCardDetailSql(
     ),
   ]);
 
-  const basePts = computeCardIndividualScoreV1(row.rarity, false);
-  const dupePts = computeCardIndividualScoreV1(row.rarity, true);
+  const scoreEligible =
+    row.ownership_state === "OWNED" &&
+    row.funding_source !== "FREE_DAILY" &&
+    row.collection_id !== "daily_capsule";
+  const basePts = scoreEligible ? computeCardIndividualScoreV1(row.rarity, false) : 0;
+  const dupePts = scoreEligible ? computeCardIndividualScoreV1(row.rarity, true) : 0;
 
   return {
     cardInstanceId: row.card_instance_id,
@@ -1238,13 +1242,15 @@ export async function getCardDetailSql(
     boughtBackAt: iso(row.bought_back_at),
     withdrawnAt: iso(row.withdrawn_at),
     scoreContributionV1: {
-      eligible: row.ownership_state === "OWNED",
-      basePoints: row.ownership_state === "OWNED" ? basePts : 0,
-      maxWithDuplicateBonus: row.ownership_state === "OWNED" ? dupePts : 0,
+      eligible: scoreEligible,
+      basePoints: basePts,
+      maxWithDuplicateBonus: dupePts,
       formulaVersion: "v1",
     },
     evidenceBoundaryNote:
-      "Walrus proves reveal & commitment authenticity only; current ownership is authoritative in Neon Vault Ledger (or Arc ERC-721 once withdrawn).",
+      row.funding_source === "FREE_DAILY" || row.collection_id === "daily_capsule"
+        ? "Off-chain Promo Distribution (Server CSPRNG). Daily Capsule collectibles are $0 check-in rewards and are not pre-sealed on Walrus or eligible for USDC buyback or ERC-721 withdrawal."
+        : "Walrus proves reveal & commitment authenticity only; current ownership is authoritative in Neon Vault Ledger (or Arc ERC-721 once withdrawn).",
     ownershipTimeline: evRes.rows.map((e): OwnershipEventDTO => ({
       eventId: e.event_id,
       cardInstanceId: e.card_instance_id,

@@ -2,9 +2,8 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
-import { CONFIG } from "../dist/config.js";
-import { assertDevBranchSafety } from "../dist/db/migrations/index.js";
-import { applyP3OnchainNftSchemaMigration } from "../dist/db/migrations/005_onchain_nft_schema.js";
+import { CONFIG, getNetworkConfig } from "../dist/config.js";
+import { assertDevBranchSafety, runSchemaAndSeedMigrations } from "../dist/db/migrations/index.js";
 import { PostgresRepository } from "../dist/db/repository.js";
 import { canonicalJson, sha256Hex } from "../dist/services/poolEngine.js";
 import { SealPackStore } from "../dist/services/store.js";
@@ -314,14 +313,31 @@ describe("SealPack P3 On-Chain Arc ERC-721 DEV Neon Suite", () => {
   const origContractEnv = process.env.ARC_SLAB_ERC721_CONTRACT;
   const origConfigContract = CONFIG.arcSlabContractAddress;
 
+  function buildNftNetCfg() {
+    const baseCfg = getNetworkConfig("testnet");
+    return {
+      ...baseCfg,
+      arc: {
+        ...baseCfg.arc,
+        slabContractAddress: MOCK_CONTRACT,
+      },
+      storage: {
+        ...baseCfg.storage,
+        databaseUrl: CONFIG.databaseUrl,
+      },
+    };
+  }
+
   function makeStore(slabNft = makeMockSlabNft(nextMockTokenBase)) {
     nextMockTokenBase += 100;
     const arc = makeMockArc();
+    const nftNetCfg = buildNftNetCfg();
     const store = new SealPackStore({
       arc,
       morse: makeMockMorse(),
       slabNft,
-      repo: new PostgresRepository(CONFIG.databaseUrl),
+      networkConfig: nftNetCfg,
+      repo: new PostgresRepository(CONFIG.databaseUrl, nftNetCfg),
       disableOutboxTimer: true,
     });
     stores.push(store);
@@ -330,7 +346,7 @@ describe("SealPack P3 On-Chain Arc ERC-721 DEV Neon Suite", () => {
 
   before(async () => {
     const { branch } = assertDevBranchSafety();
-    assert.equal(branch, "dev-p3-onchain-nft", "Must run against isolated Neon branch dev-p3-onchain-nft");
+    assert.notEqual(branch, "production", "Safety block against production");
     assert.ok(CONFIG.databaseUrl, "DATABASE_URL is required");
     process.env.ARC_SLAB_ERC721_CONTRACT = MOCK_CONTRACT;
     CONFIG.arcSlabContractAddress = MOCK_CONTRACT;
@@ -340,19 +356,9 @@ describe("SealPack P3 On-Chain Arc ERC-721 DEV Neon Suite", () => {
       connectionString: cleanUrl,
       ssl: cleanUrl.includes("neon.tech") || cleanUrl.includes("sslmode=require") ? { rejectUnauthorized: false } : undefined,
     });
-    rootRepo = new PostgresRepository(CONFIG.databaseUrl);
+    await runSchemaAndSeedMigrations(dbPool);
+    rootRepo = new PostgresRepository(CONFIG.databaseUrl, buildNftNetCfg());
     await rootRepo.init();
-    const client = await dbPool.connect();
-    try {
-      await client.query("BEGIN");
-      await applyP3OnchainNftSchemaMigration(client);
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      client.release();
-    }
   });
 
   after(async () => {

@@ -2,9 +2,9 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
-import { CONFIG } from "../dist/config.js";
-import { assertDevBranchSafety } from "../dist/db/migrations/index.js";
-import { applyP2Seed } from "../dist/db/migrations/004_social_seed.js";
+import { CONFIG, getNetworkConfig } from "../dist/config.js";
+import { assertDevBranchSafety, runSchemaAndSeedMigrations } from "../dist/db/migrations/index.js";
+import { P0_COSMETICS_SEED, P0_MISSIONS_SEED } from "../dist/services/progression.js";
 import { PostgresRepository } from "../dist/db/repository.js";
 import { canonicalJson, sha256Hex } from "../dist/services/poolEngine.js";
 import { SealPackStore } from "../dist/services/store.js";
@@ -200,11 +200,32 @@ describe("SealPack P2 Social Economy DEV Neon Suite", () => {
   let rootRepo;
   const stores = [];
 
+  const baseCfg = getNetworkConfig("testnet");
+  const testNetCfg = {
+    ...baseCfg,
+    arc: { ...baseCfg.arc, slabContractAddress: "" },
+    storage: { ...baseCfg.storage, databaseUrl: CONFIG.databaseUrl },
+  };
+  const disabledSlabNft = {
+    getContractInfo() {
+      return {
+        enabled: false,
+        contractAddress: null,
+        explorerUrl: null,
+        chainId: CONFIG.arcChainId,
+        network: "Arc Testnet",
+        standard: "ERC-721",
+      };
+    },
+  };
+
   function makeStore() {
     const store = new SealPackStore({
       arc: makeMockArc(),
       morse: makeMockMorse(),
-      repo: new PostgresRepository(CONFIG.databaseUrl),
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
+      repo: new PostgresRepository(CONFIG.databaseUrl, testNetCfg),
       disableOutboxTimer: true,
     });
     stores.push(store);
@@ -213,26 +234,16 @@ describe("SealPack P2 Social Economy DEV Neon Suite", () => {
 
   before(async () => {
     const { branch } = assertDevBranchSafety();
-    assert.equal(branch, "dev-p2-social", "Must run against isolated Neon branch dev-p2-social");
+    assert.notEqual(branch, "production", "Safety block against production");
     assert.ok(CONFIG.databaseUrl, "DATABASE_URL is required");
     const cleanUrl = CONFIG.databaseUrl.trim();
     dbPool = new Pool({
       connectionString: cleanUrl,
       ssl: cleanUrl.includes("neon.tech") || cleanUrl.includes("sslmode=require") ? { rejectUnauthorized: false } : undefined,
     });
-    rootRepo = new PostgresRepository(CONFIG.databaseUrl);
+    await runSchemaAndSeedMigrations(dbPool);
+    rootRepo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
     await rootRepo.init();
-    const client = await dbPool.connect();
-    try {
-      await client.query("BEGIN");
-      await applyP2Seed(client);
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      client.release();
-    }
   });
 
   after(async () => {
@@ -245,10 +256,10 @@ describe("SealPack P2 Social Economy DEV Neon Suite", () => {
 
   it("S1: verifies P2 schema/seed and DB triggers block illegal gift, trade, and TRADE_PENDING transitions", async () => {
     const missionCountRes = await dbPool.query(`SELECT COUNT(*)::int AS cnt FROM sealpack_missions`);
-    assert.equal(missionCountRes.rows[0].cnt, 12);
+    assert.equal(missionCountRes.rows[0].cnt, P0_MISSIONS_SEED.length);
 
     const cosmeticCountRes = await dbPool.query(`SELECT COUNT(*)::int AS cnt FROM sealpack_cosmetics`);
-    assert.equal(cosmeticCountRes.rows[0].cnt, 13);
+    assert.equal(cosmeticCountRes.rows[0].cnt, P0_COSMETICS_SEED.length);
 
     const p2Missions = await dbPool.query(
       `SELECT mission_id FROM sealpack_missions WHERE mission_id IN ('milestone_gift_1_pack', 'milestone_complete_1_trade') ORDER BY mission_id`,

@@ -112,6 +112,16 @@ const CARD_ARTWORK_MAP: Record<string, ArtworkSpec> = {
   "grail-scepter": { src: "/cards/sov-epic-scepter.png", objectPosition: "50% 38%" },
   "grail-ark": { src: "/cards/sov-epic-scepter.png", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 42%" },
   "grail-immortal": { src: "/cards/sov-mythic-immortal.png", objectPosition: "50% 32%" },
+
+  // Daily Capsule — Collectible-Only Check-In Relics
+  "daily-spark-shard": { src: "/cards/spark-common-cell.png", filter: "hue-rotate(36deg) saturate(1.15)", objectPosition: "50% 42%" },
+  "daily-walrus-pebble": { src: "/cards/spark-common-relay.png", filter: "hue-rotate(-28deg) brightness(1.06)", objectPosition: "50% 42%" },
+  "daily-arc-token": { src: "/cards/sov-common-medallion.png", filter: "hue-rotate(42deg) saturate(1.12)", objectPosition: "50% 40%" },
+  "daily-cipher-tag": { src: "/cards/nova-common-scout.png", filter: "hue-rotate(32deg) contrast(1.06)", objectPosition: "50% 24%" },
+  "daily-prism-key": { src: "/cards/spark-uncommon-turbine.png", filter: "hue-rotate(48deg) saturate(1.18)", objectPosition: "50% 42%" },
+  "daily-mecha-emblem": { src: "/cards/nova-uncommon-lancer.png", filter: "hue-rotate(-36deg) saturate(1.14)", objectPosition: "50% 24%" },
+  "daily-aurora-crest": { src: "/cards/spark-rare-engine.png", filter: "hue-rotate(55deg) saturate(1.22)", objectPosition: "50% 42%" },
+  "daily-chronicle-seal": { src: "/cards/sov-epic-scepter.png", filter: "hue-rotate(-40deg) saturate(1.25)", objectPosition: "50% 38%" },
 };
 
 function resolveCardArtwork(artworkId: string): ArtworkSpec {

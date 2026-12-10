@@ -2,11 +2,8 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
-import { CONFIG } from "../dist/config.js";
-import {
-  applyP01EconomicIsolationMigration,
-  backfillEconomicProvenanceSql,
-} from "../dist/db/migrations/007_economic_isolation.js";
+import { CONFIG, getNetworkConfig } from "../dist/config.js";
+import { backfillEconomicProvenanceSql } from "../dist/db/migrations/007_economic_isolation.js";
 import { assertDevBranchSafety, runSchemaAndSeedMigrations } from "../dist/db/migrations/index.js";
 import { HOUSE_BOT_WALLET } from "../dist/db/battlesSqlRepo.js";
 import { PostgresRepository } from "../dist/db/repository.js";
@@ -267,11 +264,18 @@ describe("SealPack P0.1 Economic Isolation & Per-Card Provenance (Neon Dev)", { 
     dbPool = new Pool({ connectionString: CONFIG.databaseUrl });
     await runSchemaAndSeedMigrations(dbPool);
 
-    sharedRepo = new PostgresRepository(CONFIG.databaseUrl);
+    const baseCfg = getNetworkConfig("testnet");
+    const testNetCfg = {
+      ...baseCfg,
+      arc: { ...baseCfg.arc, slabContractAddress: "" },
+      storage: { ...baseCfg.storage, databaseUrl: CONFIG.databaseUrl },
+    };
+    sharedRepo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
     sharedArc = makeCountingMockArc();
     store = new SealPackStore({
       arc: sharedArc,
       morse: makeMockMorse(),
+      networkConfig: testNetCfg,
       slabNft: {
         getContractInfo() {
           return {
@@ -514,11 +518,9 @@ describe("SealPack P0.1 Economic Isolation & Per-Card Provenance (Neon Dev)", { 
     };
 
     try {
-      // Idempotency: re-running full migration twice must succeed cleanly
-      await client.query("BEGIN");
-      await applyP01EconomicIsolationMigration(client);
-      await applyP01EconomicIsolationMigration(client);
-      await client.query("COMMIT");
+      // Idempotency: re-running canonical migrations twice must succeed cleanly
+      await runSchemaAndSeedMigrations(dbPool);
+      await runSchemaAndSeedMigrations(dbPool);
 
       // Create 1 genuine post-007 REAL_USDC settled battle first so we prove re-running 007 preserves non-NULL rows
       const post007Tx = randHex(32);
@@ -847,11 +849,16 @@ describe("SealPack P0.1 Economic Isolation & Per-Card Provenance (Neon Dev)", { 
         [[pMixedReal, pMixedSpon, pRealHuman, pRealBot, pPureSpon1, pPureSpon2, pVaultMixed]],
       );
 
-      // Run backfill + constraints twice (idempotency check)
+      // Run backfill + restore NOT NULL constraints inside TX, then re-run canonical migrations
       await client.query("BEGIN");
-      await applyP01EconomicIsolationMigration(client);
       await backfillEconomicProvenanceSql(client);
+      await client.query(`
+        ALTER TABLE sealpack_battles ALTER COLUMN funding_mode SET NOT NULL;
+        ALTER TABLE sealpack_battle_participants ALTER COLUMN funding_source SET NOT NULL, ALTER COLUMN is_sponsored SET NOT NULL;
+        ALTER TABLE sealpack_card_instances ALTER COLUMN funding_source SET NOT NULL;
+      `);
       await client.query("COMMIT");
+      await runSchemaAndSeedMigrations(dbPool);
 
       const bRes = await client.query(
         `SELECT battle_id, funding_mode FROM sealpack_battles WHERE battle_id = ANY($1::text[])`,
@@ -1189,10 +1196,17 @@ describe("SealPack P0.1 Economic Isolation & Per-Card Provenance (Neon Dev)", { 
       },
     };
 
-    const isolatedRepo = new PostgresRepository(CONFIG.databaseUrl);
+    const baseCfg5 = getNetworkConfig("testnet");
+    const testNetCfg5 = {
+      ...baseCfg5,
+      arc: { ...baseCfg5.arc, slabContractAddress: "" },
+      storage: { ...baseCfg5.storage, databaseUrl: CONFIG.databaseUrl },
+    };
+    const isolatedRepo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg5);
     const mismatchStore = new SealPackStore({
       arc: mismatchingArc,
       morse: makeMockMorse(),
+      networkConfig: testNetCfg5,
       slabNft: {
         getContractInfo() {
           return {

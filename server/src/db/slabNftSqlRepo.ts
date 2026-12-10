@@ -201,6 +201,7 @@ export async function reserveSlabMintSql(
   const cardRes = await client.query<{
     card_instance_id: string;
     ownership_state: OwnershipState;
+    funding_source: string;
     mint_status: MintStatus;
     erc721_contract: string | null;
     erc721_token_id: string | null;
@@ -210,7 +211,7 @@ export async function reserveSlabMintSql(
     receipt_content_sha256: string;
   }>(
     `
-    SELECT card_instance_id, ownership_state, mint_status,
+    SELECT card_instance_id, ownership_state, funding_source, mint_status,
            erc721_contract, erc721_token_id, mint_tx_hash,
            vault_id, grading_id, receipt_content_sha256
     FROM sealpack_card_instances
@@ -222,6 +223,9 @@ export async function reserveSlabMintSql(
   const row = cardRes.rows[0];
   if (!row) {
     throw new Error(`Card instance ${params.cardInstanceId} not found.`);
+  }
+  if (row.funding_source === "FREE_DAILY") {
+    throw new Error("Daily Free Collectible cards are off-chain collectibles and cannot be minted as ERC-721 slabs.");
   }
 
   if (row.mint_status === "MINTED_ONCHAIN" && row.erc721_contract && row.erc721_token_id && row.mint_tx_hash) {
@@ -416,12 +420,13 @@ export async function requestSlabWithdrawSql(
     card_instance_id: string;
     current_owner_wallet: string | null;
     ownership_state: OwnershipState;
+    funding_source: string;
     mint_status: MintStatus;
     erc721_contract: string | null;
     erc721_token_id: string | null;
   }>(
     `
-    SELECT card_instance_id, current_owner_wallet, ownership_state, mint_status, erc721_contract, erc721_token_id
+    SELECT card_instance_id, current_owner_wallet, ownership_state, funding_source, mint_status, erc721_contract, erc721_token_id
     FROM sealpack_card_instances
     WHERE card_instance_id = $1
     FOR UPDATE
@@ -430,6 +435,9 @@ export async function requestSlabWithdrawSql(
   );
   const row = cardRes.rows[0];
   if (!row) throw new Error(`Card instance ${params.cardInstanceId} not found.`);
+  if (row.funding_source === "FREE_DAILY") {
+    throw new Error("Daily Free Collectible cards are off-chain collectibles and cannot be withdrawn on-chain.");
+  }
   if (row.ownership_state !== "OWNED") {
     throw new Error(`Card ${row.card_instance_id} cannot be withdrawn while ownership_state=${row.ownership_state}.`);
   }

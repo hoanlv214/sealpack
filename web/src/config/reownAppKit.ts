@@ -74,6 +74,11 @@ export function initReownAppKit(
     ssr: false,
   });
 
+  const appOrigin =
+    typeof window !== "undefined"
+      ? window.location.origin
+      : "https://sealpack.vercel.app";
+
   appKitInstance = createAppKit({
     adapters: [wagmiAdapterInstance],
     networks: orderedNetworks,
@@ -93,6 +98,8 @@ export function initReownAppKit(
       ],
     },
     projectId,
+    termsConditionsUrl: `${appOrigin}/terms`,
+    privacyPolicyUrl: `${appOrigin}/privacy`,
     features: {
       analytics: false,
       email: false,

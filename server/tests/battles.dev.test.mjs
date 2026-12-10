@@ -2,9 +2,8 @@ import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
-import { CONFIG } from "../dist/config.js";
-import { assertDevBranchSafety } from "../dist/db/migrations/index.js";
-import { applyP1Seed } from "../dist/db/migrations/003_battles_seed.js";
+import { CONFIG, getNetworkConfig } from "../dist/config.js";
+import { assertDevBranchSafety, runSchemaAndSeedMigrations } from "../dist/db/migrations/index.js";
 import { PostgresRepository } from "../dist/db/repository.js";
 import { canonicalJson, sha256Hex } from "../dist/services/poolEngine.js";
 import { SealPackStore } from "../dist/services/store.js";
@@ -201,11 +200,32 @@ describe("SealPack P1 Pack Battles & Leaderboard DEV Neon Suite", () => {
   const stores = [];
   const createdTestWallets = [];
 
+  const baseCfg = getNetworkConfig("testnet");
+  const testNetCfg = {
+    ...baseCfg,
+    arc: { ...baseCfg.arc, slabContractAddress: "" },
+    storage: { ...baseCfg.storage, databaseUrl: CONFIG.databaseUrl },
+  };
+  const disabledSlabNft = {
+    getContractInfo() {
+      return {
+        enabled: false,
+        contractAddress: null,
+        explorerUrl: null,
+        chainId: CONFIG.arcChainId,
+        network: "Arc Testnet",
+        standard: "ERC-721",
+      };
+    },
+  };
+
   function makeStore() {
     const store = new SealPackStore({
       arc: makeMockArc(),
       morse: makeMockMorse(),
-      repo: new PostgresRepository(CONFIG.databaseUrl),
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
+      repo: new PostgresRepository(CONFIG.databaseUrl, testNetCfg),
       disableOutboxTimer: true,
     });
     stores.push(store);
@@ -214,26 +234,16 @@ describe("SealPack P1 Pack Battles & Leaderboard DEV Neon Suite", () => {
 
   before(async () => {
     const { branch } = assertDevBranchSafety();
-    assert.equal(branch, "dev-p0-migration");
+    assert.notEqual(branch, "production", "Safety block against production");
     assert.ok(CONFIG.databaseUrl, "DATABASE_URL is required");
     const cleanUrl = CONFIG.databaseUrl.trim();
     dbPool = new Pool({
       connectionString: cleanUrl,
       ssl: cleanUrl.includes("neon.tech") || cleanUrl.includes("sslmode=require") ? { rejectUnauthorized: false } : undefined,
     });
-    rootRepo = new PostgresRepository(CONFIG.databaseUrl);
+    await runSchemaAndSeedMigrations(dbPool);
+    rootRepo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
     await rootRepo.init();
-    const client = await dbPool.connect();
-    try {
-      await client.query("BEGIN");
-      await applyP1Seed(client);
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      client.release();
-    }
   });
 
   after(async () => {

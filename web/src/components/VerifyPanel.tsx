@@ -84,6 +84,27 @@ export function VerifyPanel({ detail, viewerWallet, xpClaimed, onVerified }: Ver
         ? "Verify Proof (+15 XP once)"
         : "Verify Proof";
 
+  const isOffchainPromo = detail.fundingSource === "FREE_DAILY" || detail.collectionId === "daily_capsule";
+  if (isOffchainPromo) {
+    return (
+      <div
+        data-testid="verify-offchain-promo-note"
+        style={{
+          padding: "8px 12px",
+          borderRadius: 10,
+          border: "1px solid var(--bdr)",
+          background: "rgba(148, 163, 184, 0.08)",
+          fontSize: 11.5,
+          color: "var(--t2)",
+          textAlign: "center",
+          width: "100%",
+        }}
+      >
+        Off-chain Promo Distribution · Server CSPRNG (Not Walrus Pre-Sealed)
+      </div>
+    );
+  }
+
   const w = result?.walrusVerification;
 
   return (

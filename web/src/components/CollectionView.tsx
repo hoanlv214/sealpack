@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import { Award, BookOpen, Coins, ExternalLink, FileCheck2, Flame, Grid, ShieldCheck, Trophy, Wallet } from "lucide-react";
+import { Award, BookOpen, Coins, ExternalLink, FileCheck2, Flame, Grid, Share2, ShieldCheck, Trophy, Wallet } from "lucide-react";
 import { api, isCardBuybackEligible, type BinderResponse, type ProgressionResponse, type PullRecord } from "../services/api";
 import { CardSlab } from "./CardArtwork";
 import { CardDetailModal } from "./CardDetailModal";
 import { ProgressionView } from "./ProgressionView";
 import { SetBinderView } from "./SetBinderView";
+import { ShowcaseSettingsCard } from "./ShowcaseSettingsCard";
 import { CollectionGridSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
@@ -15,11 +16,13 @@ interface CollectionViewProps {
   totalOwned: number;
   totalFmv: number;
   totalBuyback: number;
+  isPromoSession?: boolean;
   onBuyback: (pullId: string) => Promise<void>;
   onOpenProof: (pullId: string) => void;
   onPortfolioChanged?: () => void;
   onEnsureSession?: () => Promise<string | void>;
   onOpenConnect?: () => void;
+  onOpenPublicShowcase?: (wallet: string) => void;
   activeSubTab?: "inventory" | "binder" | "missions";
   onSubTabChange?: (next: "inventory" | "binder" | "missions") => void;
   hideInternalTabs?: boolean;
@@ -32,11 +35,13 @@ export function CollectionView({
   totalOwned,
   totalFmv,
   totalBuyback,
+  isPromoSession = false,
   onBuyback,
   onOpenProof,
   onPortfolioChanged,
   onEnsureSession,
   onOpenConnect,
+  onOpenPublicShowcase,
   activeSubTab,
   onSubTabChange,
   hideInternalTabs = false,
@@ -48,11 +53,12 @@ export function CollectionView({
     setInternalSubTab(next);
   };
   const [filter, setFilter] = useState<"ALL" | "OWNED" | "BOUGHT_BACK">("ALL");
-  const [setFilterId, setSetFilterId] = useState<"all" | "spark" | "nova" | "sovereign">("all");
+  const [setFilterId, setSetFilterId] = useState<"all" | "spark" | "nova" | "sovereign" | "daily_capsule">("all");
   const [rarityFilter, setRarityFilter] = useState<"all" | PullRecord["card"]["rarity"]>("all");
   const [sortBy, setSortBy] = useState<"newest" | "fmv-desc" | "fmv-asc">("newest");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [err, setErr] = useState("");
+  const [showcaseOpen, setShowcaseOpen] = useState(false);
 
   const [binder, setBinder] = useState<BinderResponse | null>(null);
   const [progression, setProgression] = useState<ProgressionResponse | null>(null);
@@ -93,6 +99,7 @@ export function CollectionView({
     { id: "spark", label: "Spark · Cyber Relics" },
     { id: "nova", label: "Nova · Mecha Guardians" },
     { id: "sovereign", label: "Sovereign · Grails" },
+    { id: "daily_capsule", label: "Daily Capsule" },
   ] as const;
   const RARITY_TABS = ["all", "common", "uncommon", "rare", "epic", "mythic"] as const;
 
@@ -243,8 +250,29 @@ export function CollectionView({
             <div style={{ fontSize: 11, color: "var(--t3)" }}>Instant Buyback Liquid</div>
             <strong className="mono" style={{ fontSize: 17, color: "var(--gold)" }}>${totalBuyback.toFixed(4)}</strong>
           </div>
+          <div style={{ display: "flex", alignItems: "center" }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${showcaseOpen ? "btn-primary" : ""}`}
+              data-testid="toggle-showcase-settings-btn"
+              onClick={() => setShowcaseOpen((v) => !v)}
+            >
+              <Share2 size={13} />
+              <span>Share Showcase</span>
+            </button>
+          </div>
         </div>
       </div>
+
+      {showcaseOpen && (
+        <ShowcaseSettingsCard
+          walletAddress={walletAddress}
+          ownedItems={items}
+          isPromoSession={isPromoSession}
+          onEnsureSession={onEnsureSession}
+          onOpenPublicShowcase={onOpenPublicShowcase}
+        />
+      )}
 
       {/* P0 Sub-Navigation Tabs (hidden when hosted under 2-level Header) */}
       {!hideInternalTabs && (

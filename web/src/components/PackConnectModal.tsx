@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, type MouseEvent } from "react";
 import { Lock, Sparkles, Wallet, X } from "lucide-react";
+import type { LegalDocId } from "../config/legalContent";
 import { useNetwork } from "../context/NetworkContext";
 import type { MachineSummary } from "../services/api";
 import { shortAddr } from "../services/wallet";
@@ -15,6 +16,7 @@ interface PackConnectModalProps {
   busy: boolean;
   onOpenConnect: () => void;
   onConfirmBuy: () => void;
+  onOpenLegal?: (doc: LegalDocId) => void;
   onClose: () => void;
 }
 
@@ -27,6 +29,7 @@ export function PackConnectModal({
   busy,
   onOpenConnect,
   onConfirmBuy,
+  onOpenLegal,
   onClose,
 }: PackConnectModalProps) {
   const { networkConfig } = useNetwork();
@@ -182,6 +185,34 @@ export function PackConnectModal({
             </button>
           </div>
         )}
+
+        <p className="mt-3 mb-0 text-[11px] text-slate-400 text-center leading-relaxed">
+          By connecting or opening packs, you agree to our{" "}
+          <a
+            href="/terms"
+            onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+              if (!onOpenLegal || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              onOpenLegal("terms");
+            }}
+            className="text-slate-200 underline hover:text-[#C7F284]"
+          >
+            Terms of Use
+          </a>{" "}
+          and{" "}
+          <a
+            href="/privacy"
+            onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+              if (!onOpenLegal || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              onOpenLegal("privacy");
+            }}
+            className="text-slate-200 underline hover:text-[#C7F284]"
+          >
+            Privacy Policy
+          </a>
+          .
+        </p>
       </div>
     </div>
   );

@@ -11,6 +11,7 @@ import { shortAddr } from "../services/wallet";
 import { cn } from "../utils/cn";
 import { friendlyError } from "../utils/errors";
 import { CardSlab } from "./CardArtwork";
+import { RulesGuideBox } from "./RulesGuideBox";
 import { BattlesSkeleton } from "./SkeletonScreens";
 
 interface BattlesViewProps {
@@ -39,6 +40,46 @@ const MODE_PLAYERS: Record<BattleMode, number> = { "1V1": 2, "3P": 3, "4P": 4 };
 
 function statusChipClass(status: BattleDetail["status"]) {
   return status === "SETTLED" ? "is-ok" : "is-warn";
+}
+
+type TieBreakInfo =
+  | { kind: "NONE" }
+  | { kind: "SINGLE_CARD"; tiedFmv: number; winnerBestCardFmv: number; tiedCount: number }
+  | { kind: "SEED_HASH"; tiedFmv: number; tiedCount: number };
+
+function detectBattleTieBreak(battle: BattleDetail | null): TieBreakInfo {
+  if (!battle || battle.status !== "SETTLED" || battle.winnerSeat === null || battle.participants.length < 2) {
+    return { kind: "NONE" };
+  }
+  const winner = battle.participants.find((p) => p.seatIndex === battle.winnerSeat);
+  if (!winner) return { kind: "NONE" };
+
+  const tiedOnTotal = battle.participants.filter(
+    (p) => Math.abs(p.totalFmvUsdc - winner.totalFmvUsdc) < 1e-6,
+  );
+  if (tiedOnTotal.length <= 1) return { kind: "NONE" };
+
+  const seatBest = (seatIdx: number): number => {
+    const cards = battle.rounds.filter((r) => r.seatIndex === seatIdx).map((r) => r.cardFmvUsdc);
+    if (cards.length === 0) return 0;
+    return battle.winRule === "HIGHEST_FMV" ? Math.max(...cards) : Math.min(...cards);
+  };
+
+  const winnerBest = seatBest(winner.seatIndex);
+  const stillTied = tiedOnTotal.filter((p) => Math.abs(seatBest(p.seatIndex) - winnerBest) < 1e-6);
+  if (stillTied.length === 1) {
+    return {
+      kind: "SINGLE_CARD",
+      tiedFmv: winner.totalFmvUsdc,
+      winnerBestCardFmv: winnerBest,
+      tiedCount: tiedOnTotal.length,
+    };
+  }
+  return {
+    kind: "SEED_HASH",
+    tiedFmv: winner.totalFmvUsdc,
+    tiedCount: stillTied.length,
+  };
 }
 
 export function BattlesView({
@@ -80,6 +121,8 @@ export function BattlesView({
     }
     return battles[0] || null;
   }, [battles, selectedBattleId]);
+
+  const tieBreakInfo = useMemo(() => detectBattleTieBreak(activeBattle), [activeBattle]);
 
   useEffect(() => {
     if (!selectedBattleId && battles.length > 0) {
@@ -153,6 +196,35 @@ export function BattlesView({
           </div>
         </div>
       </header>
+
+      <RulesGuideBox
+        testId="battles-rules-guide"
+        title="Pack Battles Rules & Tie-Breaker"
+        summary="Winner takes all pulled cards. Ties break by best single card, then deterministic SHA-256(battleSeed:tie)."
+        rules={[
+          {
+            label: "Mode, Packs & Isolation",
+            detail:
+              "Choose 1V1 (2 seats), 3P, or 4P and 1–3 packs per seat. Every seat pays the same entry; Real USDC and Sponsored Demo lobbies never mix.",
+          },
+          {
+            label: "Highest FMV vs Lowest FMV",
+            detail:
+              "Highest FMV awards the win to the seat with the highest total pulled card value. Lowest FMV flips it: the lowest total FMV wins.",
+          },
+          {
+            label: "Winner Takes All",
+            detail:
+              "All cards drawn across every seat transfer to the winner's Collection Vault. Only cards funded by paid Real USDC human seats remain eligible for Instant Buyback.",
+          },
+          {
+            label: "3-Step Deterministic Tie-Breaker",
+            detail:
+              "1) Total FMV → 2) Best single card FMV (or lowest single card in Lowest FMV) → 3) BigInt(0x + SHA-256(battleSeed + ':tie')) % tiedSeats picks cleanly with zero bias.",
+          },
+        ]}
+        tip="Every battleSeed and pulled slot is anchored on Walrus so anyone can independently verify how ties are broken."
+      />
 
       {/* Create Battle */}
       <div className="ax-panel" data-testid="battle-create-panel">
@@ -336,7 +408,14 @@ export function BattlesView({
                   <div className="ax-winner" data-testid="battle-winner-banner">
                     <Crown size={18} />
                     <div>
-                      <small>WINNER TAKES ALL · {activeBattle.rounds.length} CARDS</small>
+                      <small>
+                        WINNER TAKES ALL · {activeBattle.rounds.length} CARDS
+                        {tieBreakInfo.kind === "SEED_HASH"
+                          ? " · TIE-BREAK: SHA-256(battleSeed:tie)"
+                          : tieBreakInfo.kind === "SINGLE_CARD"
+                            ? " · TIE-BREAK: BEST SINGLE CARD"
+                            : ""}
+                      </small>
                       <strong>
                         Seat #{(activeBattle.winnerSeat ?? 0) + 1} · {shortAddr(activeBattle.winnerWallet)} · Pot $
                         {activeBattle.totalPotFmvUsdc.toFixed(2)}
@@ -457,6 +536,16 @@ export function BattlesView({
                     <span>VERIFIABLE BATTLE RECEIPT · TAP ANY CARD FOR PROVENANCE</span>
                   </div>
                   <p>• Battle seed: {activeBattle.battleSeed}</p>
+                  {tieBreakInfo.kind === "SEED_HASH" && (
+                    <p data-testid="battle-tiebreak-note">
+                      • Tie-break applied: {tieBreakInfo.tiedCount} seats tied at ${tieBreakInfo.tiedFmv.toFixed(2)} FMV (identical best card) → resolved deterministically via SHA-256(battleSeed:tie) % {tieBreakInfo.tiedCount} → Seat #{(activeBattle.winnerSeat ?? 0) + 1} won.
+                    </p>
+                  )}
+                  {tieBreakInfo.kind === "SINGLE_CARD" && (
+                    <p data-testid="battle-tiebreak-note">
+                      • Tie-break applied: {tieBreakInfo.tiedCount} seats tied at ${tieBreakInfo.tiedFmv.toFixed(2)} total FMV → Seat #{(activeBattle.winnerSeat ?? 0) + 1} won via best single card (${tieBreakInfo.winnerBestCardFmv.toFixed(2)}).
+                    </p>
+                  )}
                   <p>• Receipt SHA-256: {activeBattle.receiptContentSha256}</p>
                   <p>• Walrus blob: {activeBattle.walrusBlobId || "Staged in outbox (anchoring to Walrus)"}</p>
                 </div>

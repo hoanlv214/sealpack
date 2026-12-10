@@ -1,10 +1,12 @@
 export type MachineId = "spark" | "nova" | "sovereign";
 
+export type CardMachineId = MachineId | "daily_capsule";
+
 export type RarityTier = "common" | "uncommon" | "rare" | "epic" | "mythic";
 
 export interface CardTemplate {
   id: string;
-  machineId: MachineId;
+  machineId: CardMachineId;
   name: string;
   set: string;
   rarity: RarityTier;
@@ -700,13 +702,125 @@ export const MACHINE_MAP: Record<MachineId, MachineConfig> = {
 };
 
 export interface CollectionMeta {
-  collectionId: "spark" | "nova" | "sovereign" | "grail_vault";
+  collectionId: "spark" | "nova" | "sovereign" | "grail_vault" | "daily_capsule";
   name: string;
   subtitle: string;
   countsTowardSetMilestones: boolean;
+  countsTowardCollectionScore: boolean;
   totalCards: number;
   sortOrder: number;
 }
+
+export const DAILY_CAPSULE_CARDS: CardTemplate[] = [
+  // Common (weight 82%)
+  {
+    id: "daily-c1",
+    machineId: "daily_capsule",
+    name: "Dawn Spark Shard",
+    set: "Daily Capsule · Check-In",
+    rarity: "common",
+    grade: "SPG 9 MINT",
+    fmvUsdc: 0,
+    edition: "DAILY POOL · 0 USDC",
+    tagline: "Collectible check-in shard forged each UTC daybreak.",
+    artworkId: "daily-spark-shard",
+    poolCopies: 22,
+  },
+  {
+    id: "daily-c2",
+    machineId: "daily_capsule",
+    name: "Walrus Tidal Pebble",
+    set: "Daily Capsule · Check-In",
+    rarity: "common",
+    grade: "SPG 9 MINT",
+    fmvUsdc: 0,
+    edition: "DAILY POOL · 0 USDC",
+    tagline: "Smooth drift-stone etched with a daily availability sigil.",
+    artworkId: "daily-walrus-pebble",
+    poolCopies: 22,
+  },
+  {
+    id: "daily-c3",
+    machineId: "daily_capsule",
+    name: "Arc Conduit Token",
+    set: "Daily Capsule · Check-In",
+    rarity: "common",
+    grade: "SPG 9.5",
+    fmvUsdc: 0,
+    edition: "DAILY POOL · 0 USDC",
+    tagline: "Non-redeemable collector token celebrating daily check-ins.",
+    artworkId: "daily-arc-token",
+    poolCopies: 20,
+  },
+  {
+    id: "daily-c4",
+    machineId: "daily_capsule",
+    name: "Nightwatch Cipher Tag",
+    set: "Daily Capsule · Check-In",
+    rarity: "common",
+    grade: "SPG 9.5",
+    fmvUsdc: 0,
+    edition: "DAILY POOL · 0 USDC",
+    tagline: "Numbered dog-tag worn by habitual vault visitors.",
+    artworkId: "daily-cipher-tag",
+    poolCopies: 18,
+  },
+  // Uncommon (weight 14%)
+  {
+    id: "daily-u1",
+    machineId: "daily_capsule",
+    name: "Sunburst Prism Key",
+    set: "Daily Capsule · Check-In",
+    rarity: "uncommon",
+    grade: "SPG 10 GEM",
+    fmvUsdc: 0,
+    edition: "DAILY POOL · 0 USDC",
+    tagline: "Prismatic passkey reserved for dedicated daily streak holders.",
+    artworkId: "daily-prism-key",
+    poolCopies: 8,
+  },
+  {
+    id: "daily-u2",
+    machineId: "daily_capsule",
+    name: "Scout Mecha Emblem",
+    set: "Daily Capsule · Check-In",
+    rarity: "uncommon",
+    grade: "SPG 10 GEM",
+    fmvUsdc: 0,
+    edition: "DAILY POOL · 0 USDC",
+    tagline: "Reconnaissance badge worn by frontline collector squads.",
+    artworkId: "daily-mecha-emblem",
+    poolCopies: 6,
+  },
+  // Rare (weight 3%)
+  {
+    id: "daily-r1",
+    machineId: "daily_capsule",
+    name: "Solstice Aurora Crest",
+    set: "Daily Capsule · Check-In",
+    rarity: "rare",
+    grade: "SPG 10 GEM",
+    fmvUsdc: 0,
+    edition: "DAILY RARE · 0 USDC",
+    tagline: "Iridescent aurora crest pulled exclusively from Daily Capsules.",
+    artworkId: "daily-aurora-crest",
+    poolCopies: 3,
+  },
+  // Epic (weight 1%) — strictly zero Mythic and zero USDC buyback value
+  {
+    id: "daily-e1",
+    machineId: "daily_capsule",
+    name: "Eternal Streak Chronicle",
+    set: "Daily Capsule · Check-In",
+    rarity: "epic",
+    grade: "SPG 10 PRISTINE",
+    fmvUsdc: 0,
+    edition: "DAILY CHASE · 0 USDC",
+    tagline: "Rare heirloom of unbroken devotion; prized in public showcases.",
+    artworkId: "daily-chronicle-seal",
+    poolCopies: 1,
+  },
+];
 
 export const VAULT_GRAIL_CARDS: Array<Omit<CardTemplate, "machineId" | "poolCopies">> = [
   {
@@ -791,6 +905,7 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     name: "Spark · Cyber Relics",
     subtitle: "Entry Collector · 15 Relics",
     countsTowardSetMilestones: true,
+    countsTowardCollectionScore: true,
     totalCards: MACHINES[0].cards.length,
     sortOrder: 1,
   },
@@ -799,6 +914,7 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     name: "Nova · Mecha Guardians",
     subtitle: "Balanced Chase · 14 Mechas",
     countsTowardSetMilestones: true,
+    countsTowardCollectionScore: true,
     totalCards: MACHINES[1].cards.length,
     sortOrder: 2,
   },
@@ -807,6 +923,7 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     name: "Sovereign · Grails",
     subtitle: "High Volatility · 14 Grails",
     countsTowardSetMilestones: true,
+    countsTowardCollectionScore: true,
     totalCards: MACHINES[2].cards.length,
     sortOrder: 3,
   },
@@ -815,8 +932,18 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     name: "Grail Vault · Crowd Crate",
     subtitle: "1/1 Community Vault Grails",
     countsTowardSetMilestones: false,
+    countsTowardCollectionScore: true,
     totalCards: VAULT_GRAIL_CARDS.length,
     sortOrder: 4,
+  },
+  {
+    collectionId: "daily_capsule",
+    name: "Daily Capsule · Free Check-In",
+    subtitle: "Collectible-Only Daily Relics · 0 USDC Buyback",
+    countsTowardSetMilestones: false,
+    countsTowardCollectionScore: false,
+    totalCards: DAILY_CAPSULE_CARDS.length,
+    sortOrder: 5,
   },
 ];
 
@@ -868,6 +995,22 @@ export function getAllCollectionCardSeeds(): CollectionCardSeedRow[] {
       tagline: c.tagline,
       artworkId: c.artworkId,
       poolCopies: 1,
+      sortOrder: idx + 1,
+    });
+  });
+  DAILY_CAPSULE_CARDS.forEach((c, idx) => {
+    rows.push({
+      cardDefinitionId: c.id,
+      collectionId: "daily_capsule",
+      name: c.name,
+      setName: c.set,
+      rarity: c.rarity,
+      grade: c.grade,
+      fmvUsdc: c.fmvUsdc,
+      edition: c.edition,
+      tagline: c.tagline,
+      artworkId: c.artworkId,
+      poolCopies: c.poolCopies,
       sortOrder: idx + 1,
     });
   });

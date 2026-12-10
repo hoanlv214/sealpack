@@ -1,6 +1,17 @@
 import { useEffect } from "react";
 import { createPortal } from "react-dom";
-import { Coins, ExternalLink, HelpCircle, ShieldCheck, Sparkles, Swords, Trophy, X } from "lucide-react";
+import {
+  ArrowLeftRight,
+  BookOpen,
+  Coins,
+  ExternalLink,
+  Gift,
+  HelpCircle,
+  Sparkles,
+  Swords,
+  Trophy,
+  X,
+} from "lucide-react";
 import { useNetwork } from "../context/NetworkContext";
 
 interface HowItWorksModalProps {
@@ -11,27 +22,37 @@ const TERMS = [
   {
     icon: Sparkles,
     title: "Pre-Sealed Packs (Arc + Walrus)",
-    desc: "Every pack batch is shuffled and sealed on Walrus before anyone pays. When you pay with Arc Testnet USDC, your transaction block hash picks a slot deterministically so odds cannot be rigged.",
+    desc: "Every 100-slot batch is shuffled and sealed on Walrus before anyone pays. When you pay with Arc Testnet USDC, your transaction block hash picks a slot deterministically so odds cannot be rigged.",
   },
   {
-    icon: ShieldCheck,
-    title: "Slab & FMV (Fair Market Value)",
-    desc: "Each pulled card is a graded collectible slab (PSA / BGS / CGC) with a transparent Fair Market Value (FMV) in USDC and an optional on-chain ERC-721 NFT.",
+    icon: Gift,
+    title: "Daily Free Capsule & Streaks (00:00 UTC)",
+    desc: "Claim 1 free collectible-only slab every UTC calendar day with zero USDC required to build Daily Streaks (+20–50 XP) and unlock streak cosmetics. Excluded from USDC buybacks.",
   },
   {
     icon: Coins,
-    title: "Instant Buyback (90–92% FMV)",
-    desc: "Don't want to hold a card you pulled with real USDC? Sell it right back to the SealPack treasury within 7 days for an instant on-chain USDC payout.",
-  },
-  {
-    icon: Trophy,
-    title: "Grail Vault",
-    desc: "Community co-funded mystery crate holding a 1/1 Mythic card. Everyone who contributes USDC gets weighted odds to win when the funding goal reaches 100%.",
+    title: "Instant Buyback (90–92% FMV · Real USDC Only)",
+    desc: "Cards pulled with Real USDC carry a Fair Market Value (FMV) and can be sold back to Treasury within 7 days for instant Arc USDC payout. Free, Bot & Promo cards are strictly Collectible-Only.",
   },
   {
     icon: Swords,
-    title: "Pack Battles & Exchange",
-    desc: "Challenge other players or the House Bot (winner takes all pulled cards), send sealed Gift Packs to friends, or propose atomic card-for-card P2P Swaps.",
+    title: "Pack Battles & 3-Step Tie-Breaker",
+    desc: "Compete 1V1, 3P, or 4P (Highest or Lowest FMV) for Winner Takes All. Exact ties resolve by: 1) Total FMV → 2) Best single card FMV → 3) Deterministic SHA-256(battleSeed:tie) % tiedSeats.",
+  },
+  {
+    icon: Trophy,
+    title: "Grail Vault (Crowd-Funded 1/1 Mythic)",
+    desc: "Co-fund a sealed 1/1 Mythic crate starting at $0.05 USDC. When funding reaches 100%, Walrus unseals rev 1 and draws one winner weighted by each contributor's USDC share.",
+  },
+  {
+    icon: ArrowLeftRight,
+    title: "Exchange: P2P Trades & Gift Packs",
+    desc: "Propose $0-fee atomic 1–6 slab swaps (offered cards lock in TRADE_PENDING until accepted/cancelled) or send sealed Gift Packs that friends open gas-free (7-day refund window if unclaimed).",
+  },
+  {
+    icon: BookOpen,
+    title: "Set Binder, Score v1 & Opt-In Public Showcase",
+    desc: "Hold unique slabs for rarity points + 25%–100% set bonuses, complete Daily/Weekly Missions, and optionally publish your Collector Profile (#/collector/:wallet) from My Slabs → Share Showcase.",
   },
 ];
 

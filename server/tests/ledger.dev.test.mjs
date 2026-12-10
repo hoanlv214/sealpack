@@ -1,8 +1,9 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { CONFIG } from "../dist/config.js";
-import { assertDevBranchSafety } from "../dist/db/migrations/index.js";
+import { P0_COLLECTIONS, getAllCollectionCardSeeds } from "../dist/catalog/cards.js";
+import { CONFIG, getNetworkConfig } from "../dist/config.js";
+import { assertDevBranchSafety, runSchemaAndSeedMigrations } from "../dist/db/migrations/index.js";
 import { analyzeBackfillDryRun } from "../dist/db/migrations/002_ledger_backfill.js";
 import { applyP0Seed } from "../dist/db/migrations/002_ledger_seed.js";
 import { PostgresRepository } from "../dist/db/repository.js";
@@ -247,11 +248,31 @@ describe("SealPack P0 Live DEV Neon Suite (Node 22 on dev-p0-migration ONLY)", (
   const extraStores = [];
   const extraRepos = [];
 
+  const baseCfg = getNetworkConfig("testnet");
+  const testNetCfg = {
+    ...baseCfg,
+    arc: { ...baseCfg.arc, slabContractAddress: "" },
+    storage: { ...baseCfg.storage, databaseUrl: CONFIG.databaseUrl },
+  };
+  const disabledSlabNft = {
+    getContractInfo() {
+      return {
+        enabled: false,
+        contractAddress: null,
+        explorerUrl: null,
+        chainId: CONFIG.arcChainId,
+        network: "Arc Testnet",
+        standard: "ERC-721",
+      };
+    },
+  };
+
   before(async () => {
     const { branch } = assertDevBranchSafety();
-    assert.equal(branch, "dev-p0-migration");
+    assert.notEqual(branch, "production", "Safety block against production");
     assert.ok(CONFIG.databaseUrl, "DATABASE_URL is required");
-    rootRepo = new PostgresRepository(CONFIG.databaseUrl);
+    rootRepo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    await runSchemaAndSeedMigrations(rootRepo.getRawPool());
     await rootRepo.init();
   });
 
@@ -286,8 +307,8 @@ describe("SealPack P0 Live DEV Neon Suite (Node 22 on dev-p0-migration ONLY)", (
           (SELECT COUNT(*)::int FROM sealpack_card_instances WHERE origin_type IN ('PACK_PULL', 'VAULT_GRAIL') AND initial_owner_wallet NOT LIKE '0xdead%') AS real_inst,
           (SELECT COUNT(*)::int FROM sealpack_payouts WHERE payout_id LIKE 'payout_bf_%') AS bf_payouts
       `);
-      assert.equal(before.rows[0].cols, 4);
-      assert.equal(before.rows[0].cards, 45);
+      assert.equal(before.rows[0].cols, P0_COLLECTIONS.length);
+      assert.equal(before.rows[0].cards, getAllCollectionCardSeeds().length);
       assert.equal(before.rows[0].real_inst, 68);
       assert.equal(before.rows[0].bf_payouts, 14);
 
@@ -305,8 +326,8 @@ describe("SealPack P0 Live DEV Neon Suite (Node 22 on dev-p0-migration ONLY)", (
           (SELECT COUNT(*)::int FROM sealpack_collection_cards) AS cards,
           (SELECT COUNT(*)::int FROM sealpack_payouts WHERE payout_id LIKE 'payout_bf_%') AS bf_payouts
       `);
-      assert.equal(after.rows[0].cols, 4);
-      assert.equal(after.rows[0].cards, 45);
+      assert.equal(after.rows[0].cols, P0_COLLECTIONS.length);
+      assert.equal(after.rows[0].cards, getAllCollectionCardSeeds().length);
       assert.equal(after.rows[0].bf_payouts, 14);
     } finally {
       client.release();
@@ -351,10 +372,10 @@ describe("SealPack P0 Live DEV Neon Suite (Node 22 on dev-p0-migration ONLY)", (
   it("T3. Blocks multi-instance concurrent double-buyback across 2 separate backend stores on dev-p0-migration", async () => {
     const sharedArc = makeControllableArc();
     const sharedMorse = makeMockMorse();
-    const repoA = new PostgresRepository(CONFIG.databaseUrl);
-    const repoB = new PostgresRepository(CONFIG.databaseUrl);
-    const storeA = new SealPackStore({ arc: sharedArc, morse: sharedMorse, repo: repoA, disableOutboxTimer: true });
-    const storeB = new SealPackStore({ arc: sharedArc, morse: sharedMorse, repo: repoB, disableOutboxTimer: true });
+    const repoA = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    const repoB = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    const storeA = new SealPackStore({ arc: sharedArc, morse: sharedMorse, slabNft: disabledSlabNft, networkConfig: testNetCfg, repo: repoA, disableOutboxTimer: true });
+    const storeB = new SealPackStore({ arc: sharedArc, morse: sharedMorse, slabNft: disabledSlabNft, networkConfig: testNetCfg, repo: repoB, disableOutboxTimer: true });
     extraStores.push(storeA, storeB);
 
     await Promise.all([storeA.ensureInitialized(), storeB.ensureInitialized()]);
@@ -392,8 +413,8 @@ describe("SealPack P0 Live DEV Neon Suite (Node 22 on dev-p0-migration ONLY)", (
   it("T4. Holds BUYBACK_PENDING + UNKNOWN on RPC timeout, then reconciles both CONFIRMED and on-chain FAILED", async () => {
     const arc = makeControllableArc();
     const morse = makeMockMorse();
-    const repo4 = new PostgresRepository(CONFIG.databaseUrl);
-    const store = new SealPackStore({ arc, morse, repo: repo4, disableOutboxTimer: true });
+    const repo4 = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
+    const store = new SealPackStore({ arc, morse, slabNft: disabledSlabNft, networkConfig: testNetCfg, repo: repo4, disableOutboxTimer: true });
     extraStores.push(store);
     const pool = rootRepo.getRawPool();
 
@@ -478,7 +499,7 @@ describe("SealPack P0 Live DEV Neon Suite (Node 22 on dev-p0-migration ONLY)", (
   it("T5. Recovers cleanly via outbox when Walrus upload succeeds but Postgres update transiently fails", async () => {
     let walrusUploads = 0;
     let failProofPersistOnce = true;
-    const realRepo = new PostgresRepository(CONFIG.databaseUrl);
+    const realRepo = new PostgresRepository(CONFIG.databaseUrl, testNetCfg);
     extraRepos.push(realRepo);
     await realRepo.init();
 
@@ -510,7 +531,7 @@ describe("SealPack P0 Live DEV Neon Suite (Node 22 on dev-p0-migration ONLY)", (
       getCardDetail: (id) => realRepo.getCardDetail(id),
     };
 
-    const store = new SealPackStore({ arc, morse, repo: flakyRepo, disableOutboxTimer: true });
+    const store = new SealPackStore({ arc, morse, slabNft: disabledSlabNft, networkConfig: testNetCfg, repo: flakyRepo, disableOutboxTimer: true });
     extraStores.push(store);
     await store.ensureInitialized();
     const wallet = makeTestWallet(5);
@@ -553,7 +574,9 @@ describe("SealPack P0 Live DEV Neon Suite (Node 22 on dev-p0-migration ONLY)", (
     const store = new SealPackStore({
       arc,
       morse,
-      repo: new PostgresRepository(CONFIG.databaseUrl),
+      slabNft: disabledSlabNft,
+      networkConfig: testNetCfg,
+      repo: new PostgresRepository(CONFIG.databaseUrl, testNetCfg),
       disableOutboxTimer: true,
     });
     extraStores.push(store);

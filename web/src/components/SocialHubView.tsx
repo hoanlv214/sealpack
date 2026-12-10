@@ -13,6 +13,7 @@ import {
 import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
 import { friendlyError } from "../utils/errors";
+import { RulesGuideBox } from "./RulesGuideBox";
 
 interface SocialHubViewProps {
   machines: MachineSummary[];
@@ -119,7 +120,11 @@ export function SocialHubView({
   }, [selectedMachine, quantity]);
 
   const myOwnedForTrade = useMemo(
-    () => ownedItems.filter((item) => item.status === "OWNED"),
+    () =>
+      ownedItems.filter(
+        (item) =>
+          item.status === "OWNED" && item.fundingSource !== "FREE_DAILY" && item.machineId !== "daily_capsule",
+      ),
     [ownedItems],
   );
 
@@ -132,7 +137,11 @@ export function SocialHubView({
     setLoadingCounterparty(true);
     try {
       const res = await api.getCollection(clean);
-      setCounterpartyItems((res.items || []).filter((i) => i.status === "OWNED"));
+      setCounterpartyItems(
+        (res.items || []).filter(
+          (i) => i.status === "OWNED" && i.fundingSource !== "FREE_DAILY" && i.machineId !== "daily_capsule",
+        ),
+      );
       setRequestedIds([]);
     } catch (err) {
       toast.error(friendlyError(err, "Failed to load counterparty cards"));
@@ -285,7 +294,35 @@ export function SocialHubView({
       </div>
 
       {subTab === "gifts" && (
-        <div className="ax-social-grid">
+        <>
+          <RulesGuideBox
+            testId="gifts-rules-guide"
+            title="How Sealed Gift Packs Work"
+            summary="Buy sealed packs for any EVM wallet. Recipients unseal gas-free; unclaimed gifts can be cancelled or expire after 7 days."
+            rules={[
+              {
+                label: "Send to Any EVM Address",
+                detail:
+                  "Choose Spark, Nova, or Sovereign (1x, 3x, or 5x packs) and enter another wallet address. Self-gifting is blocked.",
+              },
+              {
+                label: "Zero-Gas Claim & Reveal",
+                detail:
+                  "Only the designated recipient wallet can claim and unseal the gift. Cards are drawn from the sealed Walrus pool and written directly into their Vault.",
+              },
+              {
+                label: "7-Day Expiry & Refund",
+                detail:
+                  "While a gift stays PENDING, the sender can cancel anytime. Real USDC gifts refund back to the sender on-chain from the VaultRouter escrow.",
+              },
+              {
+                label: "Provenance Isolation",
+                detail:
+                  "Real USDC gifts stay eligible for Instant Buyback by the recipient; Promo/Sponsored demo gifts remain Collectible-Only.",
+              },
+            ]}
+          />
+          <div className="ax-social-grid">
           {/* Gift Composer */}
           <div className="panel" style={{ padding: 16, display: "grid", gap: 14, minWidth: 0 }}>
             <div>
@@ -536,10 +573,39 @@ export function SocialHubView({
             )}
           </div>
         </div>
+        </>
       )}
 
       {subTab === "trades" && (
-        <div className="ax-social-grid">
+        <>
+          <RulesGuideBox
+            testId="trades-rules-guide"
+            title="How P2P Card Trading Works"
+            summary="Swap 1–6 held slabs directly with another wallet for $0 fee. Offered cards lock safely until accepted, cancelled, or 48h expiry."
+            rules={[
+              {
+                label: "1–6 Held Slabs per Side",
+                detail:
+                  "Select up to 6 unwithdrawn OWNED slabs from your Vault and request 1–6 slabs held by any counterparty wallet.",
+              },
+              {
+                label: "Atomic Custody Lock",
+                detail:
+                  "Offered slabs enter TRADE_PENDING state when proposed so they cannot be sold or double-traded while an offer is OPEN.",
+              },
+              {
+                label: "$0 Platform Fee & Instant Cancel",
+                detail:
+                  "When the counterparty accepts, both sides swap custody atomically in Postgres and anchor a Walrus trade receipt. Cancel anytime to unlock offered slabs.",
+              },
+              {
+                label: "Provenance Always Preserved",
+                detail:
+                  "Trading never alters a slab's original fundingSource: FREE_DAILY and SPONSORED_DEMO slabs stay Collectible-Only after trading.",
+              },
+            ]}
+          />
+          <div className="ax-social-grid">
           {/* Trade Composer */}
           <div className="panel" style={{ padding: 16, display: "grid", gap: 14, minWidth: 0 }}>
             <div>
@@ -816,6 +882,7 @@ export function SocialHubView({
             )}
           </div>
         </div>
+        </>
       )}
     </div>
   );

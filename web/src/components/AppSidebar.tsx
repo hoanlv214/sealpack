@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { SIDEBAR_MODULES, type ModuleId } from "../config/navigation";
+import type { LegalDocId } from "../config/legalContent";
 import { useNetwork } from "../context/NetworkContext";
 import { soundEngine } from "../services/sound";
 import { cn } from "../utils/cn";
@@ -28,6 +29,8 @@ export interface AppSidebarProps {
   isAdminWallet?: boolean;
   promoRemaining?: number | null;
   onOpenPromoPass?: () => void;
+  activeLegalDoc?: LegalDocId | null;
+  onOpenLegal?: (doc: LegalDocId) => void;
 }
 
 interface ToolItemSpec {
@@ -68,6 +71,8 @@ export function AppSidebar({
   isAdminWallet = false,
   promoRemaining = null,
   onOpenPromoPass,
+  activeLegalDoc = null,
+  onOpenLegal,
 }: AppSidebarProps) {
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const { activeNetwork, networkConfig, selectNetwork, switchingNetwork } = useNetwork();
@@ -512,6 +517,48 @@ export function AppSidebar({
               </span>
             )}
           </button>
+
+          {!showDesktopCollapsed && onOpenLegal && (
+            <div className="mt-2 px-1 flex items-center justify-center gap-2 text-[11px] text-slate-500">
+              <a
+                href="/terms"
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  e.preventDefault();
+                  soundEngine.playClick();
+                  onOpenLegal("terms");
+                  onCloseMobile();
+                }}
+                className={cn(
+                  "no-underline transition-colors",
+                  activeLegalDoc === "terms"
+                    ? "text-[#C7F284] font-semibold"
+                    : "text-slate-400 hover:text-slate-200",
+                )}
+              >
+                Terms
+              </a>
+              <span aria-hidden="true">·</span>
+              <a
+                href="/privacy"
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  e.preventDefault();
+                  soundEngine.playClick();
+                  onOpenLegal("privacy");
+                  onCloseMobile();
+                }}
+                className={cn(
+                  "no-underline transition-colors",
+                  activeLegalDoc === "privacy"
+                    ? "text-[#C7F284] font-semibold"
+                    : "text-slate-400 hover:text-slate-200",
+                )}
+              >
+                Privacy
+              </a>
+            </div>
+          )}
         </div>
       </aside>
 

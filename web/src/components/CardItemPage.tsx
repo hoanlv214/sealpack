@@ -309,7 +309,7 @@ export function CardItemPage({
 
               {/* Action Strip */}
               <div className="ax-social-actions">
-                {detail.ownershipState === "OWNED" && detail.mintStatus === "NONE" && (
+                {detail.ownershipState === "OWNED" && detail.mintStatus === "NONE" && detail.fundingSource !== "FREE_DAILY" && (
                   <button
                     type="button"
                     data-testid="item-mint-btn"
@@ -400,8 +400,8 @@ export function CardItemPage({
                 )}
               </div>
 
-              {/* Withdraw to External Wallet Box */}
-              {detail.ownershipState === "OWNED" && (
+              {/* Withdraw to External Wallet Box (hidden for off-chain FREE_DAILY collectibles) */}
+              {detail.ownershipState === "OWNED" && detail.fundingSource !== "FREE_DAILY" && (
                 <div
                   style={{
                     padding: 12,
@@ -548,6 +548,8 @@ export function CardItemPage({
                         ) : (
                           shortAddr(detail.erc721Contract)
                         )
+                      ) : detail.fundingSource === "FREE_DAILY" ? (
+                        "Off-chain Collectible (Not ERC-721)"
                       ) : (
                         "Pending Deploy/Mint"
                       )}
@@ -591,7 +593,11 @@ export function CardItemPage({
                   <div className="ax-spec-row">
                     <span className="ax-spec-label">Walrus Blob</span>
                     <span className="ax-spec-val mono" title={detail.walrusBlobId || ""}>
-                      {detail.walrusBlobId ? `${detail.walrusBlobId.slice(0, 14)}...` : "Pending"}
+                      {detail.fundingSource === "FREE_DAILY"
+                        ? "N/A (Off-chain Promo)"
+                        : detail.walrusBlobId
+                          ? `${detail.walrusBlobId.slice(0, 14)}...`
+                          : "Pending"}
                     </span>
                   </div>
                   <div className="ax-spec-row">
