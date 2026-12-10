@@ -29,7 +29,8 @@ export type OutboxJobType =
   | "MINT_ARC_ERC721"
   | "WITHDRAW_ARC_ERC721"
   | "BURN_ARC_ERC721"
-  | "SETTLE_VAULT_ORDER";
+  | "SETTLE_VAULT_ORDER"
+  | "REFUND_GIFT_ORDER";
 
 export interface ReservedBuybackBatch {
   payoutId: string;
@@ -73,6 +74,7 @@ export interface PayoutRecordSummary {
   explorerUrl: string | null;
   status: PayoutStatus;
   failureReason: string | null;
+  createdAt?: string;
   cardInstanceIds: string[];
 }
 

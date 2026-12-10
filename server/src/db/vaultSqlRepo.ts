@@ -199,13 +199,17 @@ export async function saveVaultContributionSql(
     };
 
     await params.upsertPull(prizePull);
-    await dualWriteRevealedPullsTx(client, {
-      originType: "VAULT_GRAIL",
-      poolId: freshVault.vaultId,
-      walrusPoolSeal: freshVault.walrusSeal,
-      pulls: [prizePull],
-      isCombo: false,
-    });
+    await dualWriteRevealedPullsTx(
+      client,
+      {
+        originType: "VAULT_GRAIL",
+        poolId: freshVault.vaultId,
+        walrusPoolSeal: freshVault.walrusSeal,
+        pulls: [prizePull],
+        isCombo: false,
+      },
+      netCfg,
+    );
 
     outboxJobId = `job_walvault_${freshVault.vaultId}`;
     await client.query(

@@ -93,14 +93,14 @@ export function HowItWorksModal({ onClose }: HowItWorksModalProps) {
           ))}
         </div>
 
-        <div className="mt-4 rounded-xl border border-emerald-400/25 bg-emerald-400/[0.06] p-3 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="min-w-0">
-            <div className="text-[12px] font-bold text-emerald-300">Need free Testnet USDC?</div>
-            <div className="text-[11.5px] text-slate-300">
-              Grab 20 free Arc Testnet USDC from Circle Faucet to try packs, battles, and buybacks.
+        {networkConfig.arc.faucetUrl && (
+          <div className="mt-4 rounded-xl border border-emerald-400/25 bg-emerald-400/[0.06] p-3 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <div className="text-[12px] font-bold text-emerald-300">Need free Testnet USDC?</div>
+              <div className="text-[11.5px] text-slate-300">
+                Grab 20 free {networkConfig.arc.chainName} USDC from Circle Faucet to try packs, battles, and buybacks.
+              </div>
             </div>
-          </div>
-          {networkConfig.arc.faucetUrl && (
             <a
               href={networkConfig.arc.faucetUrl}
               target="_blank"
@@ -111,8 +111,8 @@ export function HowItWorksModal({ onClose }: HowItWorksModalProps) {
               <span>Circle Faucet</span>
               <ExternalLink size={12} />
             </a>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

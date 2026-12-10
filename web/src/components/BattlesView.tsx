@@ -204,7 +204,7 @@ export function BattlesView({
           <div>
             <div className="ax-label">3 · Packs / seat</div>
             <div className="ax-seg">
-              {[1, 2, 3].map((n) => (
+              {[1, 3].map((n) => (
                 <button
                   key={n}
                   type="button"

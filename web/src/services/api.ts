@@ -89,6 +89,14 @@ export function isCardBuybackEligible(item: {
   return true;
 }
 
+export type OwnershipState =
+  | "OWNED"
+  | "BUYBACK_PENDING"
+  | "BOUGHT_BACK"
+  | "WITHDRAW_PENDING"
+  | "WITHDRAWN"
+  | "TRADE_PENDING";
+
 export interface PullRecord {
   pullId: string;
   machineId: "spark" | "nova" | "sovereign";
@@ -105,7 +113,8 @@ export interface PullRecord {
   buybackRate: number;
   buybackValueUsdc: number;
   buybackExpiresAt: string;
-  status: "OWNED" | "BOUGHT_BACK";
+  status: OwnershipState;
+  ownershipState?: OwnershipState;
   isDemoSponsored?: boolean;
   fundingSource?: CardFundingSource;
   arcPayment: {
@@ -265,6 +274,17 @@ export function clearStoredAuthSession(): void {
   }
 }
 
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const session = getStoredAuthSession();
   const authHeader: Record<string, string> = session?.token
@@ -284,7 +304,7 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
     if (res.status === 401) {
       clearStoredAuthSession();
     }
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiRequestError(data.error || `Request failed (${res.status})`, res.status, data.code);
   }
   return data;
 }

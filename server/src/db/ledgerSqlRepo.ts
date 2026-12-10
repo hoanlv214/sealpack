@@ -80,7 +80,7 @@ export async function dualWriteRevealedPullsTx(
         initial_owner_wallet, current_owner_wallet, ownership_state, mint_status,
         vault_id, grading_company, grading_id, generic_grade, parallel_label, release_year, nft_standard,
         is_demo_sponsored, funding_source,
-        arc_reveal_tx_hash, slot_commitment, entropy_digest, salt,
+        arc_reveal_tx_hash, vault_order_id, slot_commitment, entropy_digest, salt,
         receipt_content_sha256, walrus_blob_id, walrus_blob_sha256,
         revealed_at, updated_at
       )
@@ -91,7 +91,7 @@ export async function dualWriteRevealedPullsTx(
         $15, $16, 'OWNED', 'NONE',
         $17, 'SealPack Grading (SPG)', $18, $19, $20, 2026, 'ERC-721',
         $21, $22,
-        $23, $24, $25, $26,
+        $23, $30, $24, $25, $26,
         $27, $28, NULL,
         $29::timestamptz, NOW()
       )
@@ -127,6 +127,7 @@ export async function dualWriteRevealedPullsTx(
         receiptSha,
         pull.walrusPullProof?.blobId || null,
         pull.createdAt,
+        pull.arcPayment?.orderId || null,
       ],
     );
 
@@ -149,7 +150,8 @@ export async function dualWriteRevealedPullsTx(
       ],
     );
 
-    if (params.walrusPoolSeal) {
+    const pullPoolSeal = pull.walrusPoolSeal || params.walrusPoolSeal;
+    if (pullPoolSeal) {
       await client.query(
         `
         INSERT INTO sealpack_card_proofs (
@@ -162,15 +164,15 @@ export async function dualWriteRevealedPullsTx(
         [
           `proof_pool_${pull.pullId}`,
           pull.pullId,
-          params.walrusPoolSeal.mode === "live_walrus_morse" && params.walrusPoolSeal.blobId ? "ANCHORED" : "STAGED",
-          params.walrusPoolSeal.contentSha256,
-          params.walrusPoolSeal.blobId || null,
-          params.walrusPoolSeal.walrusUrl || null,
-          params.walrusPoolSeal.mode,
-          params.walrusPoolSeal.entryName,
-          params.walrusPoolSeal.collection,
-          JSON.stringify(params.walrusPoolSeal),
-          params.walrusPoolSeal.sealedAt || pull.createdAt,
+          pullPoolSeal.mode === "live_walrus_morse" && pullPoolSeal.blobId ? "ANCHORED" : "STAGED",
+          pullPoolSeal.contentSha256,
+          pullPoolSeal.blobId || null,
+          pullPoolSeal.walrusUrl || null,
+          pullPoolSeal.mode,
+          pullPoolSeal.entryName,
+          pullPoolSeal.collection,
+          JSON.stringify(pullPoolSeal),
+          pullPoolSeal.sealedAt || pull.createdAt,
         ],
       );
     }
@@ -470,7 +472,7 @@ export async function recordPayoutSignedSql(
   },
 ): Promise<void> {
   const cleanHash = params.txHash.toLowerCase();
-  await client.query(
+  const updRes = await client.query<{ payout_id: string }>(
     `
     UPDATE sealpack_payouts
     SET tx_hash = $2,
@@ -479,9 +481,14 @@ export async function recordPayoutSignedSql(
         explorer_url = $5,
         updated_at = NOW()
     WHERE payout_id = $1
+      AND status = 'PENDING'
+    RETURNING payout_id
     `,
     [params.payoutId, cleanHash, params.txFingerprint, params.rawSignedTx, params.explorerUrl],
   );
+  if ((updRes.rowCount ?? 0) === 0) {
+    throw new Error(`Payout ${params.payoutId} is no longer PENDING; aborting broadcast to prevent double payout.`);
+  }
   await client.query(
     `
     UPDATE sealpack_arc_nonces
@@ -909,6 +916,7 @@ export async function getPayoutSummarySql(pool: Pool, payoutId: string): Promise
     explorer_url: string | null;
     status: PayoutRecordSummary["status"];
     failure_reason: string | null;
+    created_at: Date | string;
   }>(`SELECT * FROM sealpack_payouts WHERE payout_id = $1`, [payoutId]);
   const p = res.rows[0];
   if (!p) return null;
@@ -933,6 +941,7 @@ export async function getPayoutSummarySql(pool: Pool, payoutId: string): Promise
     explorerUrl: p.explorer_url,
     status: p.status,
     failureReason: p.failure_reason,
+    createdAt: iso(p.created_at) ?? undefined,
     cardInstanceIds: itemsRes.rows.map((r) => r.card_instance_id),
   };
 }
@@ -1304,11 +1313,18 @@ export async function getWalletCollectionSql(pool: Pool, wallet: string): Promis
   );
 
   return res.rows.map((r) => {
+    const mappedStatus: PullRecord["status"] =
+      r.ownership_state === "OWNED"
+        ? "OWNED"
+        : r.ownership_state === "BOUGHT_BACK"
+          ? "BOUGHT_BACK"
+          : r.ownership_state;
     const rec: PullRecord = {
       ...r.legacy_record,
       pullId: r.card_instance_id,
       ownerWallet: r.current_owner_wallet || r.legacy_record.ownerWallet,
-      status: r.ownership_state === "BOUGHT_BACK" ? "BOUGHT_BACK" : r.ownership_state === "OWNED" ? "OWNED" : r.legacy_record.status,
+      status: mappedStatus,
+      ownershipState: r.ownership_state,
       buybackValueUsdc: Number(r.buyback_value_usdc),
       isDemoSponsored: r.is_demo_sponsored,
       fundingSource: r.funding_source,
@@ -1316,4 +1332,18 @@ export async function getWalletCollectionSql(pool: Pool, wallet: string): Promis
     };
     return rec;
   });
+}
+
+export async function getVaultOrderIdsForCardsSql(pool: Pool, cardInstanceIds: string[]): Promise<string[]> {
+  if (cardInstanceIds.length === 0) return [];
+  const res = await pool.query<{ vault_order_id: string }>(
+    `
+    SELECT DISTINCT vault_order_id
+    FROM sealpack_card_instances
+    WHERE card_instance_id = ANY($1::text[])
+      AND vault_order_id IS NOT NULL
+    `,
+    [cardInstanceIds],
+  );
+  return res.rows.map((r) => r.vault_order_id);
 }

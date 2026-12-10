@@ -440,9 +440,11 @@ export function createApp(customDeps?: {
       await authGuard(req, res, async () => {
         const nReq = req as AuthedRequest;
         if (nReq.authMode === "promo") {
+          let unitsConsumed = 0;
           try {
             const units = getQuotaUnits ? await getQuotaUnits(req) : 1;
-            await ctx.walletAuth.consumePromoQuota(nReq.promoCodeHash, Math.max(1, Math.floor(units)));
+            unitsConsumed = Math.max(1, Math.floor(units));
+            await ctx.walletAuth.consumePromoQuota(nReq.promoCodeHash, unitsConsumed);
           } catch (err) {
             res.status(429).json({
               ok: false,
@@ -451,6 +453,12 @@ export function createApp(customDeps?: {
             });
             return;
           }
+          const promoCodeHash = nReq.promoCodeHash;
+          res.once("finish", () => {
+            if (res.statusCode >= 400 && unitsConsumed > 0) {
+              void ctx.walletAuth.refundPromoQuota(promoCodeHash, unitsConsumed).catch(() => {});
+            }
+          });
         }
         next();
       });
@@ -1004,7 +1012,7 @@ export function createApp(customDeps?: {
     rateLimitSponsored,
     requireSponsoredAuth(
       (req) => req.body?.contributorWallet,
-      (req) => Math.max(1, Math.min(5, Math.ceil(Math.max(0.05, Number(req.body?.amountUsdc) || 0.25) / 0.25))),
+      (req) => Math.max(1, Math.min(2, Math.ceil(Math.max(0.05, Number(req.body?.amountUsdc) || 0.25) / 0.25))),
     ),
     async (req, res) => {
       try {

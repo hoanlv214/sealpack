@@ -70,6 +70,8 @@ export function CardDetailModal({
       await onBuyback(detail.cardInstanceId);
       await loadDetail();
       onUpdated?.();
+    } catch {
+      /* error toast handled by parent */
     } finally {
       setBuyingBack(false);
     }

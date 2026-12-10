@@ -1004,6 +1004,51 @@ export class WalletAuthService {
     };
   }
 
+  async refundPromoQuota(
+    codeHash: string | null | undefined,
+    units = 1,
+  ): Promise<void> {
+    if (!codeHash) return;
+    const refundUnits = Math.max(1, Math.floor(units));
+    const dynamic = await this.findDynamicPromoByHash(codeHash);
+    const pool = this.getPool();
+    if (dynamic) {
+      if (pool) {
+        await pool.query(
+          `
+          UPDATE sealpack_promo_codes
+          SET used_count = GREATEST(0, used_count - $2),
+              updated_at = NOW()
+          WHERE code_hash = $1
+          `,
+          [codeHash, refundUnits],
+        );
+      } else {
+        dynamic.usedCount = Math.max(0, dynamic.usedCount - refundUnits);
+      }
+      this.invalidatePromoCache();
+      return;
+    }
+
+    const matched = this.findEnvPromoByHash(codeHash);
+    if (!matched) return;
+    if (pool) {
+      await pool.query(
+        `
+        UPDATE sealpack_promo_code_usage
+        SET used_count = GREATEST(0, used_count - $2),
+            updated_at = NOW()
+        WHERE code_hash = $1
+        `,
+        [codeHash, refundUnits],
+      );
+    } else {
+      const current = this.memPromoUsage.get(matched.codeHash) ?? 0;
+      this.memPromoUsage.set(matched.codeHash, Math.max(0, current - refundUnits));
+    }
+    this.invalidatePromoCache();
+  }
+
   private extractBearer(authHeader?: string): string | null {
     if (!authHeader) return null;
     const m = /^Bearer\s+([a-zA-Z0-9._-]+)$/i.exec(authHeader.trim());

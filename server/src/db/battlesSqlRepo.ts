@@ -96,9 +96,9 @@ export async function createBattleSql(
     `
     INSERT INTO sealpack_battle_participants (
       battle_id, seat_index, wallet, is_bot, funding_source, is_sponsored,
-      arc_tx_hash, arc_block_hash, arc_block_number, entry_paid_usdc
+      arc_tx_hash, arc_block_hash, arc_block_number, vault_order_id, entry_paid_usdc
     )
-    VALUES ($1, 0, $2, FALSE, $3, $4, $5, $6, $7, $8)
+    VALUES ($1, 0, $2, FALSE, $3, $4, $5, $6, $7, $8, $9)
     `,
     [
       params.battleId,
@@ -108,6 +108,7 @@ export async function createBattleSql(
       txLower,
       params.payment.blockHash.toLowerCase(),
       params.payment.blockNumber,
+      params.payment.orderId || null,
       params.payment.amountUsdc,
     ],
   );
@@ -191,9 +192,9 @@ export async function joinBattleSql(
     `
     INSERT INTO sealpack_battle_participants (
       battle_id, seat_index, wallet, is_bot, funding_source, is_sponsored,
-      arc_tx_hash, arc_block_hash, arc_block_number, entry_paid_usdc
+      arc_tx_hash, arc_block_hash, arc_block_number, vault_order_id, entry_paid_usdc
     )
-    VALUES ($1, $2, $3, FALSE, $4, $5, $6, $7, $8, $9)
+    VALUES ($1, $2, $3, FALSE, $4, $5, $6, $7, $8, $9, $10)
     `,
     [
       params.battleId,
@@ -204,6 +205,7 @@ export async function joinBattleSql(
       txLower,
       params.payment.blockHash.toLowerCase(),
       params.payment.blockNumber,
+      params.payment.orderId || null,
       params.payment.amountUsdc,
     ],
   );
@@ -313,6 +315,7 @@ async function resolveBattleLockedSql(
     arc_tx_hash: string;
     arc_block_hash: string;
     arc_block_number: string;
+    vault_order_id?: string | null;
     entry_paid_usdc: string;
   }>(
     `SELECT * FROM sealpack_battle_participants WHERE battle_id = $1 ORDER BY seat_index ASC`,
@@ -615,6 +618,7 @@ async function resolveBattleLockedSql(
         blockNumber: Number(d.participant.arc_block_number || 0),
         blockHash: d.participant.arc_block_hash,
         explorerUrl: `${netCfg.arc.explorerUrl}/tx/${d.participant.arc_tx_hash}`,
+        orderId: (d.participant.vault_order_id as `0x${string}` | undefined) || undefined,
         sponsored: d.isDemoSponsored,
       },
       walrusPoolSeal: workingPool.walrusSeal,
@@ -676,7 +680,7 @@ async function resolveBattleLockedSql(
         initial_owner_wallet, current_owner_wallet, ownership_state, mint_status,
         vault_id, grading_company, grading_id, generic_grade, parallel_label, release_year, nft_standard,
         is_demo_sponsored, funding_source,
-        arc_reveal_tx_hash, slot_commitment, entropy_digest, salt,
+        arc_reveal_tx_hash, vault_order_id, slot_commitment, entropy_digest, salt,
         receipt_content_sha256, revealed_at, updated_at
       )
       VALUES (
@@ -686,7 +690,7 @@ async function resolveBattleLockedSql(
         $14, $15, 'OWNED', 'NONE',
         $16, 'SealPack Grading (SPG)', $17, $18, $19, 2026, 'ERC-721',
         $20, $21,
-        $22, $23, $24, $25,
+        $22, $28, $23, $24, $25,
         $26, $27::timestamptz, NOW()
       )
       `,
@@ -718,6 +722,7 @@ async function resolveBattleLockedSql(
         d.salt,
         receiptContentSha256,
         now,
+        d.participant.vault_order_id || null,
       ],
     );
 
@@ -891,12 +896,13 @@ export async function recordWalrusBattleAnchoredSql(
     [params.battleId, params.walrusBlobId, params.walrusBlobSha256, params.anchor.walrusUrl || null],
   );
 
+  const proofStatus = params.anchor.mode === "live_walrus_morse" ? "ANCHORED" : "STAGED";
   const updatedPulls: PullRecord[] = [];
   for (const cid of params.cardInstanceIds) {
     await client.query(
       `
       UPDATE sealpack_card_proofs
-      SET proof_status = 'ANCHORED',
+      SET proof_status = $7,
           walrus_blob_id = $2,
           walrus_blob_sha256 = $3,
           walrus_url = $4,
@@ -912,6 +918,7 @@ export async function recordWalrusBattleAnchoredSql(
         params.anchor.walrusUrl || null,
         params.anchor.mode,
         JSON.stringify(params.anchor),
+        proofStatus,
       ],
     );
 

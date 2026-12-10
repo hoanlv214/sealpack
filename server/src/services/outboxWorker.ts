@@ -1,7 +1,7 @@
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { IStateRepository } from "../db/repository.js";
 import type { StagedBuybackAnchorPayload } from "../db/types.js";
-import type { IArcUsdcService } from "./arcUsdc.js";
+import { BroadcastAmbiguousError, type IArcUsdcService } from "./arcUsdc.js";
 import type { IArcSlabNftService } from "./arcSlabNft.js";
 import type { IMorseWalrusService } from "./morseWalrus.js";
 import { canonicalJson, sha256Hex, type WalrusSealAnchor } from "./poolEngine.js";
@@ -335,16 +335,19 @@ export class OutboxWorker {
           return true;
         }
         if (!payout.txHash) {
-          // If reserved without ever signing/broadcasting after multiple attempts, safely unlock cards (#9)
-          if (payout.status === "PENDING" && job.attempts >= 3 && this.repo.finalizePayoutFailed) {
+          // Only unlock an unsigned PENDING payout after BOTH >=3 attempts AND a 5-minute grace window
+          // so a slow prepareTransactionRequest RPC call can never race into a double payout (#2)
+          const createdMs = payout.createdAt ? Date.parse(payout.createdAt) : 0;
+          const agedOut = createdMs > 0 && Date.now() - createdMs >= 5 * 60_000;
+          if (payout.status === "PENDING" && job.attempts >= 3 && agedOut && this.repo.finalizePayoutFailed) {
             await this.repo.finalizePayoutFailed({
               payoutId: payout.payoutId,
-              reason: "Payout never signed/broadcast before reconciliation timeout; restoring cards to OWNED.",
+              reason: "Payout never signed/broadcast after 5m grace window; restoring cards to OWNED.",
             });
             await this.repo.completeOutboxJob(job.jobId);
             return true;
           }
-          await this.repo.retryOrFailOutboxJob(job.jobId, "No txHash recorded yet; holding PENDING/UNKNOWN.");
+          await this.repo.retryOrFailOutboxJob(job.jobId, "No txHash recorded yet; holding PENDING within grace window.");
           return true;
         }
         if (!this.arc.reconcilePayoutTransaction) {
@@ -359,6 +362,7 @@ export class OutboxWorker {
           valueAtomic: payout.valueAtomic,
           nonce: payout.nonce,
           fromAddress: payout.fromAddress,
+          payoutId: payout.payoutId,
         });
 
         if (rec.outcome === "CONFIRMED" && this.repo.finalizePayoutConfirmed) {
@@ -435,7 +439,7 @@ export class OutboxWorker {
           return true;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
+          const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known/i.test(msg);
           await this.repo.finalizeSlabMintFailed({
             cardInstanceId: reserved.cardInstanceId,
             chainId: this.netCfg.arc.chainId,
@@ -487,7 +491,7 @@ export class OutboxWorker {
           return true;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known|nonce too low/i.test(msg);
+          const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known/i.test(msg);
           await this.repo.finalizeSlabBurnFailed({
             chainId: this.netCfg.arc.chainId,
             fromAddress: info.vaultCustodian,
@@ -553,7 +557,104 @@ export class OutboxWorker {
               chainId: this.netCfg.arc.chainId,
               fromAddress,
               nonce: allocatedNonce,
-              status: "FAILED",
+              status: err instanceof BroadcastAmbiguousError ? "UNKNOWN" : "FAILED",
+              txHash: err instanceof BroadcastAmbiguousError ? err.txHash : null,
+            }).catch(() => {});
+          }
+          throw err;
+        }
+      }
+
+      if (job.jobType === "REFUND_GIFT_ORDER") {
+        const giftId = String(job.payload.giftId || "");
+        const senderWallet = String(job.payload.senderWallet || "");
+        const amountUsdc = Number(job.payload.amountUsdc || 0);
+        const orderIdRaw = job.payload.orderId ? String(job.payload.orderId) : null;
+        if (!giftId || !senderWallet || amountUsdc <= 0) {
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        }
+
+        const orderId = orderIdRaw && /^0x[0-9a-fA-F]{64}$/.test(orderIdRaw) ? (orderIdRaw as `0x${string}`) : null;
+        const fromAddress = (this.arc.getTreasuryAddress?.() || "").toLowerCase();
+        const routerAddr = this.arc.getVaultRouterAddress?.() || fromAddress;
+
+        let orderStatus: number | null = null;
+        if (orderId && this.arc.getEscrowedOrderStatus) {
+          const st = await this.arc.getEscrowedOrderStatus(orderId);
+          orderStatus = st.status;
+          if (orderStatus === 3) {
+            // Already REFUNDED on-chain via claimRefund or prior relayerRefund -> NEVER double-refund (#4)
+            await this.repo.completeVaultSettlementJob?.(orderId);
+            await this.repo.markGiftRefunded?.(giftId);
+            await this.repo.completeOutboxJob(job.jobId);
+            return true;
+          }
+        }
+
+        const useRelayerRefund = orderId && orderStatus === 1 && this.arc.relayerRefundOrder;
+        let allocatedNonce: number | undefined;
+        if (
+          this.repo.allocateTreasuryNonce &&
+          this.arc.getPendingNonce &&
+          fromAddress &&
+          fromAddress !== "0x0000000000000000000000000000000000000000"
+        ) {
+          const onChainPendingNonce = await this.arc.getPendingNonce(fromAddress);
+          allocatedNonce = await this.repo.allocateTreasuryNonce({
+            chainId: this.netCfg.arc.chainId,
+            fromAddress,
+            txPurpose: "VAULT_REFUND",
+            entityId: orderId || `gift:${giftId}`,
+            toAddress: useRelayerRefund ? routerAddr : senderWallet.toLowerCase(),
+            onChainPendingNonce,
+          });
+        }
+
+        try {
+          if (useRelayerRefund && orderId) {
+            const refTx = await this.arc.relayerRefundOrder!(
+              orderId,
+              `gift_cancelled:${giftId}`,
+              allocatedNonce,
+            );
+            if (allocatedNonce !== undefined && this.repo.markTreasuryNonceResult) {
+              await this.repo.markTreasuryNonceResult({
+                chainId: this.netCfg.arc.chainId,
+                fromAddress,
+                nonce: allocatedNonce,
+                status: "CONFIRMED",
+                txHash: refTx.txHash,
+              });
+            }
+            await this.repo.completeVaultSettlementJob?.(orderId);
+          } else {
+            const payoutTx = await this.arc.executeBuybackPayout(senderWallet, amountUsdc, {
+              payoutId: `gift_refund_${giftId}`,
+              walrusRevealSha256: `gift_cancel:${giftId}`,
+              nonce: allocatedNonce,
+            });
+            if (allocatedNonce !== undefined && this.repo.markTreasuryNonceResult) {
+              await this.repo.markTreasuryNonceResult({
+                chainId: this.netCfg.arc.chainId,
+                fromAddress,
+                nonce: allocatedNonce,
+                status: "CONFIRMED",
+                txHash: payoutTx.txHash,
+              });
+            }
+          }
+          await this.repo.markGiftRefunded?.(giftId);
+          await this.repo.completeOutboxJob(job.jobId);
+          return true;
+        } catch (err) {
+          if (allocatedNonce !== undefined && this.repo.markTreasuryNonceResult) {
+            await this.repo.markTreasuryNonceResult({
+              chainId: this.netCfg.arc.chainId,
+              fromAddress,
+              nonce: allocatedNonce,
+              status: err instanceof BroadcastAmbiguousError ? "UNKNOWN" : "FAILED",
+              txHash: err instanceof BroadcastAmbiguousError ? err.txHash : null,
             }).catch(() => {});
           }
           throw err;

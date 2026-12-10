@@ -384,8 +384,30 @@ export function CollectionView({
                     />
                   </div>
                   <div className="mono card-meta-row" style={{ fontSize: 11.5 }}>
-                    <span className="shrink-0" style={{ color: pull.status === "OWNED" ? "#34d399" : "var(--t3)" }}>
-                      {pull.status === "OWNED" ? "HELD" : "SOLD"}
+                    <span
+                      className="shrink-0"
+                      style={{
+                        color:
+                          pull.status === "OWNED"
+                            ? "#34d399"
+                            : pull.status === "BUYBACK_PENDING" || pull.status === "WITHDRAW_PENDING"
+                              ? "#fbbf24"
+                              : pull.status === "TRADE_PENDING"
+                                ? "#38bdf8"
+                                : "var(--t3)",
+                      }}
+                    >
+                      {pull.status === "OWNED"
+                        ? "HELD"
+                        : pull.status === "BUYBACK_PENDING"
+                          ? "PAYOUT PENDING"
+                          : pull.status === "TRADE_PENDING"
+                            ? "IN TRADE"
+                            : pull.status === "WITHDRAW_PENDING"
+                              ? "WITHDRAWING"
+                              : pull.status === "WITHDRAWN"
+                                ? "WITHDRAWN"
+                                : "SOLD"}
                     </span>
                     <span className="truncate" style={{ color: "var(--t2)" }}>
                       {isCardBuybackEligible(pull)

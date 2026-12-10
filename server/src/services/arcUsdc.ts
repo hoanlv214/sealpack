@@ -123,6 +123,25 @@ export interface SignedUsdcTransfer {
   explorerUrl: string;
 }
 
+export class BroadcastAmbiguousError extends Error {
+  readonly txHash: string;
+  constructor(message: string, txHash: string) {
+    super(message);
+    this.name = "BroadcastAmbiguousError";
+    this.txHash = txHash;
+  }
+}
+
+function isReceiptNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = "name" in err ? String((err as { name?: unknown }).name || "") : "";
+  const msg = err instanceof Error ? err.message : String(err);
+  if (name === "TransactionReceiptNotFoundError") return true;
+  // Explicitly reject transient network / HTTP / rate-limit errors
+  if (/429|502|503|504|timeout|timed out|fetch failed|econn|network|socket/i.test(msg)) return false;
+  return /TransactionReceiptNotFoundError|receipt.*could not be found|transaction receipt.*not found/i.test(msg);
+}
+
 export interface ArcReconciliationResult {
   outcome: "CONFIRMED" | "FAILED" | "UNKNOWN";
   txHash: string;
@@ -154,7 +173,7 @@ export interface IArcUsdcService {
   executeBuybackPayout(
     toAddress: string,
     amountUsdc: number,
-    opts?: { payoutId?: string; walrusRevealSha256?: string },
+    opts?: { payoutId?: string; walrusRevealSha256?: string; nonce?: number },
   ): Promise<ArcPayoutReceipt>;
   executeSponsoredDemoPayment(amountUsdc: number, nonce?: number): Promise<ArcPaymentProof>;
   getPendingNonce?(address?: string): Promise<number>;
@@ -173,6 +192,7 @@ export interface IArcUsdcService {
     valueAtomic: string;
     nonce?: number | null;
     fromAddress?: string | null;
+    payoutId?: string | null;
   }): Promise<ArcReconciliationResult>;
 }
 
@@ -180,6 +200,8 @@ export class ArcUsdcService implements IArcUsdcService {
   private readonly netCfg: NetworkRuntimeConfig;
   private readonly chain: ReturnType<typeof buildArcChain>;
   private publicClient;
+  private readonly defaultPublicClient;
+  private readonly pinnedPublicClient;
 
   private writeQueue: Promise<unknown> = Promise.resolve();
 
@@ -193,6 +215,18 @@ export class ArcUsdcService implements IArcUsdcService {
         this.netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 20_000, retryCount: 2 })),
       ),
     });
+    this.defaultPublicClient = this.publicClient;
+    this.pinnedPublicClient = createPublicClient({
+      chain: this.chain,
+      pollingInterval: 300,
+      transport: fallback([http(this.netCfg.arc.rpcUrls[0], { timeout: 20_000, retryCount: 1 })]),
+    });
+  }
+
+  private getPinnedReadClient() {
+    // Use the single-node pinned client in production (prevents multi-RPC lag skew),
+    // while honoring test stubs that replace this.publicClient.
+    return this.publicClient !== this.defaultPublicClient ? this.publicClient : this.pinnedPublicClient;
   }
 
   private async broadcastUsdcTransfer(
@@ -229,13 +263,21 @@ export class ArcUsdcService implements IArcUsdcService {
       }
 
       // Tx already broadcast — wait on multi-RPC fallback publicClient so we never double-send!
-      const receipt = await this.publicClient.waitForTransactionReceipt({
-        hash: txHash,
-        timeout: 45_000,
-        pollingInterval: 300,
-      });
+      let receipt;
+      try {
+        receipt = await this.publicClient.waitForTransactionReceipt({
+          hash: txHash,
+          timeout: 45_000,
+          pollingInterval: 300,
+        });
+      } catch (waitErr) {
+        throw new BroadcastAmbiguousError(
+          `Arc transaction ${txHash} broadcast but confirmation ambiguous: ${waitErr instanceof Error ? waitErr.message : String(waitErr)}`,
+          txHash,
+        );
+      }
       if (receipt.status !== "success") {
-        throw new Error(`Arc transaction ${txHash} failed on-chain.`);
+        throw new BroadcastAmbiguousError(`Arc transaction ${txHash} failed on-chain.`, txHash);
       }
       return {
         txHash,
@@ -385,6 +427,7 @@ export class ArcUsdcService implements IArcUsdcService {
     }
 
     if (routerAddr) {
+      let orderEscrowedCount = 0;
       let matchedAtomic6 = 0n;
       let matchedPayer: `0x${string}` = receipt.from;
       let matchedOrderId: `0x${string}` | undefined;
@@ -392,7 +435,7 @@ export class ArcUsdcService implements IArcUsdcService {
       let matchedMachineId: number | undefined;
       let matchedPackCount: number | undefined;
       let matchedRefundAfter: number | undefined;
-      let matchedGiftRecipient: string | undefined;
+      const giftRecipientsByOrder = new Map<string, string>();
 
       for (const log of receipt.logs) {
         if (log.address.toLowerCase() !== routerAddr) continue;
@@ -412,7 +455,8 @@ export class ArcUsdcService implements IArcUsdcService {
               packCount: number;
               refundAfter: bigint;
             };
-            matchedAtomic6 += BigInt(args.amountUsdc6);
+            orderEscrowedCount += 1;
+            matchedAtomic6 = BigInt(args.amountUsdc6);
             matchedPayer = args.payer;
             matchedOrderId = args.orderId;
             matchedKind = Number(args.kind);
@@ -424,46 +468,24 @@ export class ArcUsdcService implements IArcUsdcService {
               orderId: `0x${string}`;
               recipient: `0x${string}`;
             };
-            matchedGiftRecipient = String(args.recipient || "");
+            if (args.orderId && args.recipient) {
+              giftRecipientsByOrder.set(String(args.orderId).toLowerCase(), String(args.recipient));
+            }
           }
         } catch {
           // Ignore unrelated router events
         }
       }
 
-      if (matchedAtomic6 === 0n || !matchedOrderId) {
+      if (orderEscrowedCount !== 1 || matchedAtomic6 === 0n || !matchedOrderId) {
         throw new Error(
-          `Arc transaction ${hash} did not emit a valid SealPackVaultRouter OrderEscrowed event at ${routerAddr}.`,
-        );
-      }
-      const matchedAmount = Number(formatUnits(matchedAtomic6, 6));
-      if (matchedAtomic6 < minAtomic6) {
-        throw new Error(
-          `Arc VaultRouter order ${matchedOrderId} escrowed ${matchedAmount.toFixed(6)} USDC, required ${minAmountUsdc.toFixed(6)} USDC.`,
-        );
-      }
-      if (expectedPayer && matchedPayer.toLowerCase() !== expectedPayer.trim().toLowerCase()) {
-        throw new Error(
-          `Arc payment sender (${matchedPayer}) does not match claiming wallet (${expectedPayer}).`,
-        );
-      }
-      if (options?.expectedKind !== undefined && matchedKind !== options.expectedKind) {
-        throw new Error(
-          `Arc VaultRouter order ${matchedOrderId} has kind=${matchedKind}, expected kind=${options.expectedKind}.`,
-        );
-      }
-      if (options?.expectedMachineId !== undefined && matchedMachineId !== options.expectedMachineId) {
-        throw new Error(
-          `Arc VaultRouter order ${matchedOrderId} targets machineId=${matchedMachineId}, expected ${options.expectedMachineId}.`,
-        );
-      }
-      if (options?.expectedPackCount !== undefined && matchedPackCount !== options.expectedPackCount) {
-        throw new Error(
-          `Arc VaultRouter order ${matchedOrderId} has packCount=${matchedPackCount}, expected ${options.expectedPackCount}.`,
+          orderEscrowedCount > 1
+            ? `Arc transaction ${hash} emitted ${orderEscrowedCount} OrderEscrowed events; batched multi-order transactions are rejected.`
+            : `Arc transaction ${hash} did not emit a valid SealPackVaultRouter OrderEscrowed event at ${routerAddr}.`,
         );
       }
 
-      // Live on-chain order state check: prevents refund-then-redeem attacks (#1)
+      // Live on-chain order state check: prevents refund-then-redeem and multi-log spoofing (#1, #5)
       const onChainOrder = (await this.publicClient.readContract({
         address: routerAddr,
         abi: SEALPACK_VAULT_ROUTER_ABI,
@@ -488,12 +510,21 @@ export class ArcUsdcService implements IArcUsdcService {
           `Arc VaultRouter order ${matchedOrderId} is not PENDING on-chain (status=${statusName}); already settled or refunded orders cannot be redeemed.`,
         );
       }
-      const orderRefundAfter = Number(onChainOrder.refundAfter ?? matchedRefundAfter ?? 0);
-      const minBufferSec = options?.minRefundBufferSec ?? 120;
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (orderRefundAfter > 0 && orderRefundAfter <= nowSec + minBufferSec) {
+
+      const authoritativeAtomic6 = BigInt(onChainOrder.amountUsdc6 ?? matchedAtomic6);
+      const authoritativeKind = Number(onChainOrder.kind ?? matchedKind);
+      const authoritativeMachineId = Number(onChainOrder.machineId ?? matchedMachineId);
+      const authoritativePackCount = Number(onChainOrder.packCount ?? matchedPackCount);
+      const matchedAmount = Number(formatUnits(authoritativeAtomic6, 6));
+
+      if (authoritativeAtomic6 < minAtomic6) {
         throw new Error(
-          `Arc VaultRouter order ${matchedOrderId} is too close to or past its refund deadline (refundAfter=${orderRefundAfter}).`,
+          `Arc VaultRouter order ${matchedOrderId} escrowed ${matchedAmount.toFixed(6)} USDC, required ${minAmountUsdc.toFixed(6)} USDC.`,
+        );
+      }
+      if (expectedPayer && matchedPayer.toLowerCase() !== expectedPayer.trim().toLowerCase()) {
+        throw new Error(
+          `Arc payment sender (${matchedPayer}) does not match claiming wallet (${expectedPayer}).`,
         );
       }
       if (onChainOrder.payer && onChainOrder.payer.toLowerCase() !== matchedPayer.toLowerCase()) {
@@ -501,7 +532,32 @@ export class ArcUsdcService implements IArcUsdcService {
           `Arc VaultRouter order ${matchedOrderId} on-chain payer mismatch (${onChainOrder.payer} vs ${matchedPayer}).`,
         );
       }
+      if (options?.expectedKind !== undefined && authoritativeKind !== options.expectedKind) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} has kind=${authoritativeKind}, expected kind=${options.expectedKind}.`,
+        );
+      }
+      if (options?.expectedMachineId !== undefined && authoritativeMachineId !== options.expectedMachineId) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} targets machineId=${authoritativeMachineId}, expected ${options.expectedMachineId}.`,
+        );
+      }
+      if (options?.expectedPackCount !== undefined && authoritativePackCount !== options.expectedPackCount) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} has packCount=${authoritativePackCount}, expected ${options.expectedPackCount}.`,
+        );
+      }
 
+      const orderRefundAfter = Number(onChainOrder.refundAfter ?? matchedRefundAfter ?? 0);
+      const minBufferSec = options?.minRefundBufferSec ?? 120;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(orderRefundAfter) || orderRefundAfter <= nowSec + minBufferSec) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} is too close to or past its refund deadline (refundAfter=${orderRefundAfter}).`,
+        );
+      }
+
+      const matchedGiftRecipient = giftRecipientsByOrder.get(matchedOrderId.toLowerCase());
       const effectiveRecipient =
         matchedGiftRecipient ||
         (onChainOrder.recipient && onChainOrder.recipient !== "0x0000000000000000000000000000000000000000"
@@ -525,9 +581,9 @@ export class ArcUsdcService implements IArcUsdcService {
         explorerUrl: `${this.netCfg.arc.explorerUrl}/tx/${hash}`,
         sponsored: false,
         orderId: matchedOrderId,
-        orderKind: matchedKind,
-        orderMachineId: matchedMachineId,
-        orderPackCount: matchedPackCount,
+        orderKind: authoritativeKind,
+        orderMachineId: authoritativeMachineId,
+        orderPackCount: authoritativePackCount,
         orderRecipient: effectiveRecipient,
         refundAfter: orderRefundAfter,
         paymentRail: "VAULT_ROUTER",
@@ -536,9 +592,10 @@ export class ArcUsdcService implements IArcUsdcService {
 
     let matchedAtomic6 = 0n;
     let matchedNativeAtomic18 = 0n;
-    let matchedPayer: `0x${string}` = receipt.from;
+    let matchedPayer: `0x${string}` | null = null;
+    const expectedPayerLower = expectedPayer?.trim().toLowerCase();
 
-    // 1. Check ERC-20 USDC Transfer logs to treasury
+    // 1. Check ERC-20 USDC Transfer logs to treasury (only sum transfers from a single consistent payer)
     for (const log of receipt.logs) {
       if (log.address.toLowerCase() !== this.netCfg.arc.usdcAddress.toLowerCase()) continue;
       try {
@@ -548,6 +605,9 @@ export class ArcUsdcService implements IArcUsdcService {
           topics: log.topics,
         });
         if (decoded.eventName === "Transfer" && decoded.args.to.toLowerCase() === treasury) {
+          const fromLower = decoded.args.from.toLowerCase();
+          if (expectedPayerLower && fromLower !== expectedPayerLower) continue;
+          if (matchedPayer && matchedPayer.toLowerCase() !== fromLower) continue;
           matchedAtomic6 += BigInt(decoded.args.value);
           matchedPayer = decoded.args.from;
         }
@@ -565,6 +625,7 @@ export class ArcUsdcService implements IArcUsdcService {
       }
     }
 
+    const finalPayer: `0x${string}` = matchedPayer ?? receipt.from;
     const minAtomic18 = parseUnits(Math.max(0, minAmountUsdc).toFixed(6), 18);
     const matchedAmount =
       matchedAtomic6 > 0n
@@ -577,14 +638,14 @@ export class ArcUsdcService implements IArcUsdcService {
       );
     }
 
-    if (expectedPayer && matchedPayer.toLowerCase() !== expectedPayer.trim().toLowerCase()) {
+    if (expectedPayer && finalPayer.toLowerCase() !== expectedPayer.trim().toLowerCase()) {
       throw new Error(
-        `Arc payment sender (${matchedPayer}) does not match claiming wallet (${expectedPayer}).`,
+        `Arc payment sender (${finalPayer}) does not match claiming wallet (${expectedPayer}).`,
       );
     }
 
     return {
-      payer: matchedPayer,
+      payer: finalPayer,
       recipient: this.getTreasuryAddress(),
       amountUsdc: Math.round(matchedAmount * 1_000_000) / 1_000_000,
       txHash: hash,
@@ -636,13 +697,21 @@ export class ArcUsdcService implements IArcUsdcService {
           }
           throw err;
         }
-        const receipt = await this.publicClient.waitForTransactionReceipt({
-          hash: txHash,
-          timeout: 45_000,
-          pollingInterval: 300,
-        });
+        let receipt;
+        try {
+          receipt = await this.publicClient.waitForTransactionReceipt({
+            hash: txHash,
+            timeout: 45_000,
+            pollingInterval: 300,
+          });
+        } catch (waitErr) {
+          throw new BroadcastAmbiguousError(
+            `VaultRouter settleOrder tx ${txHash} broadcast but confirmation ambiguous: ${waitErr instanceof Error ? waitErr.message : String(waitErr)}`,
+            txHash,
+          );
+        }
         if (receipt.status !== "success") {
-          throw new Error(`VaultRouter settleOrder tx ${txHash} reverted.`);
+          throw new BroadcastAmbiguousError(`VaultRouter settleOrder tx ${txHash} reverted.`, txHash);
         }
         return { txHash };
       }
@@ -689,13 +758,21 @@ export class ArcUsdcService implements IArcUsdcService {
           }
           throw err;
         }
-        const receipt = await this.publicClient.waitForTransactionReceipt({
-          hash: txHash,
-          timeout: 45_000,
-          pollingInterval: 300,
-        });
+        let receipt;
+        try {
+          receipt = await this.publicClient.waitForTransactionReceipt({
+            hash: txHash,
+            timeout: 45_000,
+            pollingInterval: 300,
+          });
+        } catch (waitErr) {
+          throw new BroadcastAmbiguousError(
+            `VaultRouter relayerRefund tx ${txHash} broadcast but confirmation ambiguous: ${waitErr instanceof Error ? waitErr.message : String(waitErr)}`,
+            txHash,
+          );
+        }
         if (receipt.status !== "success") {
-          throw new Error(`VaultRouter relayerRefund tx ${txHash} reverted.`);
+          throw new BroadcastAmbiguousError(`VaultRouter relayerRefund tx ${txHash} reverted.`, txHash);
         }
         return { txHash };
       }
@@ -706,7 +783,7 @@ export class ArcUsdcService implements IArcUsdcService {
   async executeBuybackPayout(
     toAddress: string,
     amountUsdc: number,
-    opts?: { payoutId?: string; walrusRevealSha256?: string },
+    opts?: { payoutId?: string; walrusRevealSha256?: string; nonce?: number },
   ): Promise<ArcPayoutReceipt> {
     if (!/^0x[0-9a-fA-F]{40}$/.test(toAddress)) {
       throw new Error("Invalid recipient wallet address for buyback.");
@@ -743,6 +820,7 @@ export class ArcUsdcService implements IArcUsdcService {
               abi: SEALPACK_VAULT_ROUTER_ABI,
               functionName: "executeBuyback",
               args: [pullIdHash, toAddress as `0x${string}`, rawValue, walrusAnchor],
+              ...(opts?.nonce !== undefined ? { nonce: opts.nonce } : {}),
             });
           } catch (err) {
             lastError = err;
@@ -752,13 +830,21 @@ export class ArcUsdcService implements IArcUsdcService {
             }
             throw err;
           }
-          const receipt = await this.publicClient.waitForTransactionReceipt({
-            hash: txHash,
-            timeout: 45_000,
-            pollingInterval: 300,
-          });
+          let receipt;
+          try {
+            receipt = await this.publicClient.waitForTransactionReceipt({
+              hash: txHash,
+              timeout: 45_000,
+              pollingInterval: 300,
+            });
+          } catch (waitErr) {
+            throw new BroadcastAmbiguousError(
+              `VaultRouter executeBuyback tx ${txHash} broadcast but confirmation ambiguous: ${waitErr instanceof Error ? waitErr.message : String(waitErr)}`,
+              txHash,
+            );
+          }
           if (receipt.status !== "success") {
-            throw new Error(`VaultRouter executeBuyback tx ${txHash} reverted.`);
+            throw new BroadcastAmbiguousError(`VaultRouter executeBuyback tx ${txHash} reverted.`, txHash);
           }
           return {
             txHash,
@@ -775,6 +861,7 @@ export class ArcUsdcService implements IArcUsdcService {
         account,
         toAddress as `0x${string}`,
         rawValue,
+        opts?.nonce,
       );
       return {
         txHash,
@@ -967,10 +1054,12 @@ export class ArcUsdcService implements IArcUsdcService {
     valueAtomic: string;
     nonce?: number | null;
     fromAddress?: string | null;
+    payoutId?: string | null;
   }): Promise<ArcReconciliationResult> {
     const hash = params.txHash as `0x${string}`;
-    try {
-      const receipt = await this.publicClient.getTransactionReceipt({ hash });
+    const readClient = this.getPinnedReadClient();
+
+    const inspectReceipt = (receipt: Awaited<ReturnType<typeof readClient.getTransactionReceipt>>): ArcReconciliationResult => {
       if (receipt.status === "reverted") {
         return {
           outcome: "FAILED",
@@ -980,7 +1069,6 @@ export class ArcUsdcService implements IArcUsdcService {
         };
       }
       if (receipt.status === "success") {
-        // Verify expected ERC-20 Transfer log to recipient for exact atomic amount if logs present
         const expectedTo = params.toAddress.toLowerCase();
         const expectedVal = BigInt(params.valueAtomic);
         let logMatched = false;
@@ -1023,11 +1111,16 @@ export class ArcUsdcService implements IArcUsdcService {
         txHash: hash,
         reason: `Unexpected receipt status ${receipt.status}`,
       };
+    };
+
+    try {
+      const receipt = await readClient.getTransactionReceipt({ hash });
+      return inspectReceipt(receipt);
     } catch (err) {
-      // If our tx has no receipt AND the sender's confirmed (latest) nonce has already strictly passed
-      // this transaction's nonce, a DIFFERENT transaction occupied this nonce on-chain, so our tx can NEVER mine.
+      // Only check nonce supersession when the receipt error is genuinely "not found" (NOT transient RPC/429/timeout) (#1)
       const sender = (params.fromAddress || this.getTreasuryAddress()) as `0x${string}`;
       if (
+        isReceiptNotFoundError(err) &&
         typeof params.nonce === "number" &&
         Number.isInteger(params.nonce) &&
         params.nonce >= 0 &&
@@ -1036,16 +1129,53 @@ export class ArcUsdcService implements IArcUsdcService {
       ) {
         try {
           const confirmedNonce = Number(
-            await this.publicClient.getTransactionCount({
+            await readClient.getTransactionCount({
               address: sender,
               blockTag: "latest",
             }),
           );
           if (confirmedNonce > params.nonce) {
+            // Re-verify receipt on the EXACT same pinned RPC node AFTER observing confirmedNonce > params.nonce
+            // so a tx that mined between the two calls can NEVER be misclassified as FAILED!
+            try {
+              const lateReceipt = await readClient.getTransactionReceipt({ hash });
+              return inspectReceipt(lateReceipt);
+            } catch (secondErr) {
+              if (!isReceiptNotFoundError(secondErr)) {
+                return {
+                  outcome: "UNKNOWN",
+                  txHash: hash,
+                  reason: `Second receipt check failed transiently (${secondErr instanceof Error ? secondErr.message : String(secondErr)}); preserving UNKNOWN.`,
+                };
+              }
+            }
+            const routerAddr = this.getVaultRouterAddress();
+            if (routerAddr && params.payoutId && typeof readClient.readContract === "function") {
+              try {
+                const pullIdHash = keccak256(stringToBytes(params.payoutId));
+                const alreadyUsed = Boolean(
+                  await readClient.readContract({
+                    address: routerAddr,
+                    abi: SEALPACK_VAULT_ROUTER_ABI,
+                    functionName: "usedBuybacks",
+                    args: [pullIdHash],
+                  }),
+                );
+                if (alreadyUsed) {
+                  return {
+                    outcome: "UNKNOWN",
+                    txHash: hash,
+                    reason: `VaultRouter usedBuybacks(${params.payoutId}) is already true on-chain; holding UNKNOWN instead of FAILED.`,
+                  };
+                }
+              } catch {
+                // Ignore if readContract is unstubbed in mocks or transiently fails
+              }
+            }
             return {
               outcome: "FAILED",
               txHash: hash,
-              reason: `Confirmed on-chain nonce (${confirmedNonce}) passed tx nonce (${params.nonce}) with no receipt for ${hash}; transaction was superseded and can never mine.`,
+              reason: `Confirmed on-chain nonce (${confirmedNonce}) passed tx nonce (${params.nonce}) on pinned RPC with no receipt for ${hash}; transaction was superseded and can never mine.`,
             };
           }
         } catch {

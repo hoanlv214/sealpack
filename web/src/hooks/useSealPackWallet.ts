@@ -239,46 +239,62 @@ export function useSealPackWallet() {
     toast.info("Wallet disconnected");
   }, [disconnect, exitPromoPass, isPromoSession]);
 
-  const ensureWalletSession = useCallback(async (): Promise<string> => {
-    if (isPromoSession && promoSession?.token) {
-      return promoSession.token;
-    }
-    if (!isRealWalletConnected || !wagmiAddress) {
-      await openAppKitModal("Connect");
-      throw new Error("Connect your wallet via Reown and sign in to authorize this action.");
-    }
-    const lower = wagmiAddress.toLowerCase();
-    const existing = getStoredAuthSession();
-    if (existing && existing.wallet === lower && existing.token && existing.authMode !== "promo") {
-      setAuthSessionWallet(lower);
-      return existing.token;
-    }
-    if (authPromiseRef.current) {
-      return authPromiseRef.current;
-    }
+  const ensureWalletSession = useCallback(
+    async (opts?: { verifyServer?: boolean }): Promise<string> => {
+      if (isPromoSession && promoSession?.token) {
+        return promoSession.token;
+      }
+      if (!isRealWalletConnected || !wagmiAddress) {
+        await openAppKitModal("Connect");
+        throw new Error("Connect your wallet via Reown and sign in to authorize this action.");
+      }
+      const lower = wagmiAddress.toLowerCase();
+      const existing = getStoredAuthSession();
+      if (existing && existing.wallet === lower && existing.token && existing.authMode !== "promo") {
+        if (!opts?.verifyServer) {
+          setAuthSessionWallet(lower);
+          return existing.token;
+        }
+        try {
+          const me = await api.getAuthMe();
+          if (me.authenticated && me.wallet?.toLowerCase() === lower) {
+            setAuthSessionWallet(lower);
+            return existing.token;
+          }
+        } catch {
+          // Expired or revoked session; fall through to re-sign
+        }
+        clearStoredAuthSession();
+        setAuthSessionWallet(null);
+      }
+      if (authPromiseRef.current) {
+        return authPromiseRef.current;
+      }
 
-    const p = (async () => {
-      const nonceRes = await api.requestAuthNonce(wagmiAddress);
-      const signature = await signMessageAsync({ message: nonceRes.message });
-      const verified = await api.verifyAuthSignature(wagmiAddress, nonceRes.nonce, signature);
-      setStoredAuthSession({
-        wallet: verified.wallet,
-        token: verified.token,
-        expiresAt: verified.expiresAt,
-        authMode: "wallet",
-      });
-      setAuthSessionWallet(verified.wallet);
-      toast.success(`Wallet session verified on ${targetChainName} (24h)`);
-      return verified.token;
-    })();
+      const p = (async () => {
+        const nonceRes = await api.requestAuthNonce(wagmiAddress);
+        const signature = await signMessageAsync({ message: nonceRes.message });
+        const verified = await api.verifyAuthSignature(wagmiAddress, nonceRes.nonce, signature);
+        setStoredAuthSession({
+          wallet: verified.wallet,
+          token: verified.token,
+          expiresAt: verified.expiresAt,
+          authMode: "wallet",
+        });
+        setAuthSessionWallet(verified.wallet);
+        toast.success(`Wallet session verified on ${targetChainName} (24h)`);
+        return verified.token;
+      })();
 
-    authPromiseRef.current = p;
-    try {
-      return await p;
-    } finally {
-      authPromiseRef.current = null;
-    }
-  }, [isPromoSession, isRealWalletConnected, promoSession, signMessageAsync, targetChainName, wagmiAddress]);
+      authPromiseRef.current = p;
+      try {
+        return await p;
+      } finally {
+        authPromiseRef.current = null;
+      }
+    },
+    [isPromoSession, isRealWalletConnected, promoSession, signMessageAsync, targetChainName, wagmiAddress],
+  );
 
   const sendArcUsdc = useCallback(
     async (treasuryAddress: string, amountUsdc: number): Promise<string> => {

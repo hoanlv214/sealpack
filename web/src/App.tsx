@@ -26,6 +26,7 @@ import { useNetwork } from "./context/NetworkContext";
 import { useSealPackWallet } from "./hooks/useSealPackWallet";
 import {
   api,
+  ApiRequestError,
   type ActivityCategory,
   type ActivityEventDTO,
   type BattleDetail,
@@ -296,6 +297,21 @@ export function App() {
 
   const selectedMachine = machines.find((m) => m.config.id === selectedMachineId) || machines[0];
 
+  const submitPaidActionWithAuthRetry = useCallback(
+    async <T,>(fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (err) {
+        if (err instanceof ApiRequestError && err.status === 401) {
+          await ensureWalletSession({ verifyServer: true });
+          return fn();
+        }
+        throw err;
+      }
+    },
+    [ensureWalletSession],
+  );
+
   const handleCreateBattle = async (params: {
     machineId: "spark" | "nova" | "sovereign";
     mode: BattleMode;
@@ -327,23 +343,25 @@ export function App() {
           demoSponsored: true,
         });
       } else {
-        await ensureWalletSession();
-  const txHash = await createBattleViaRouter({
+        await ensureWalletSession({ verifyServer: true });
+        const txHash = await createBattleViaRouter({
           battleRef: `${params.machineId}:${params.mode}:${params.packsPerPlayer}:${walletAddress}:${Date.now()}`,
           machineId: params.machineId,
           packCount: params.packsPerPlayer as 1 | 3 | 5,
           entryCostUsdc: params.entryCostUsdc,
           fallbackTreasury: treasury!.treasuryAddress,
         });
-        res = await api.createBattle({
-          machineId: params.machineId,
-          mode: params.mode,
-          winRule: params.winRule,
-          packsPerPlayer: params.packsPerPlayer,
-          fillWithBot: params.fillWithBot,
-          playerWallet: walletAddress,
-          txHash,
-        });
+        res = await submitPaidActionWithAuthRetry(() =>
+          api.createBattle({
+            machineId: params.machineId,
+            mode: params.mode,
+            winRule: params.winRule,
+            packsPerPlayer: params.packsPerPlayer,
+            fillWithBot: params.fillWithBot,
+            playerWallet: walletAddress,
+            txHash,
+          }),
+        );
       }
       toast.success(
         res.battle.status === "SETTLED"
@@ -386,13 +404,15 @@ export function App() {
         await ensureWalletSession();
         res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, demoSponsored: true });
       } else {
-        await ensureWalletSession();
-  const txHash = await joinBattleViaRouter({
+        await ensureWalletSession({ verifyServer: true });
+        const txHash = await joinBattleViaRouter({
           battleId: battle.battleId,
           entryCostUsdc: battle.entryCostUsdc,
           fallbackTreasury: treasury!.treasuryAddress,
         });
-        res = await api.joinBattle(battle.battleId, { playerWallet: walletAddress, txHash });
+        res = await submitPaidActionWithAuthRetry(() =>
+          api.joinBattle(battle.battleId, { playerWallet: walletAddress, txHash }),
+        );
       }
       toast.success(
         res.battle.status === "SETTLED"
@@ -453,8 +473,8 @@ export function App() {
         throw err;
       }
       if (!params.useSponsored && treasury) {
-        await ensureWalletSession();
-  const txHash = await createGiftPackViaRouter({
+        await ensureWalletSession({ verifyServer: true });
+        const txHash = await createGiftPackViaRouter({
           giftRef: `${params.machineId}:${params.quantity}:${walletAddress}:${params.recipientWallet}:${Date.now()}`,
           recipient: params.recipientWallet,
           machineId: params.machineId,
@@ -462,14 +482,16 @@ export function App() {
           totalCostUsdc: params.totalCostUsdc,
           fallbackTreasury: treasury.treasuryAddress,
         });
-        res = await api.createGiftPack({
-          machineId: params.machineId,
-          quantity: params.quantity,
-          senderWallet: walletAddress,
-          recipientWallet: params.recipientWallet,
-          message: params.message,
-          txHash,
-        });
+        res = await submitPaidActionWithAuthRetry(() =>
+          api.createGiftPack({
+            machineId: params.machineId,
+            quantity: params.quantity,
+            senderWallet: walletAddress,
+            recipientWallet: params.recipientWallet,
+            message: params.message,
+            txHash,
+          }),
+        );
       } else {
         await ensureWalletSession();
         res = await api.createGiftPack({
@@ -611,9 +633,10 @@ export function App() {
     soundEngine.playPackTear();
     setLandedPulls([]);
     setReelPhase("spinning");
-    const toastId = toast.loading("Confirm SealPackVaultRouter escrow tx in your wallet...");
+    const toastId = toast.loading("Verifying wallet session...");
     try {
-      await ensureWalletSession();
+      await ensureWalletSession({ verifyServer: true });
+      toast.loading("Confirm SealPackVaultRouter escrow tx in your wallet...", { id: toastId });
       const txHash = await openPackViaRouter({
         machineId: selectedMachine.config.id,
         packCount: packQuantity,
@@ -623,13 +646,15 @@ export function App() {
         fallbackTreasury: treasury.treasuryAddress,
       });
       toast.loading("Confirming on Arc Testnet (~0.5s)...", { id: toastId });
-      const res = await api.ripPack({
-        machineId: selectedMachine.config.id,
-        playerWallet: walletAddress,
-        txHash,
-        quantity: packQuantity,
-        turboAutoBuyback: turboMode,
-      });
+      const res = await submitPaidActionWithAuthRetry(() =>
+        api.ripPack({
+          machineId: selectedMachine.config.id,
+          playerWallet: walletAddress,
+          txHash,
+          quantity: packQuantity,
+          turboAutoBuyback: turboMode,
+        }),
+      );
       const pulledList = res.pulls?.length ? res.pulls : [res.pull];
       const topCard = res.bestPull || pulledList[pulledList.length - 1];
       setLandedPulls(pulledList);
@@ -796,18 +821,20 @@ export function App() {
     }
     const toastId = toast.loading(`Contributing $${amountUsdc.toFixed(2)} USDC to Grail Vault...`);
     try {
-      await ensureWalletSession();
+      await ensureWalletSession({ verifyServer: true });
       const txHash = await contributeVaultViaRouter({
         vaultId,
         walrusCommitHash: vault?.walrusSeal?.contentSha256 || vault?.secretCommitment,
         amountUsdc,
         fallbackTreasury: treasury.treasuryAddress,
       });
-      const res = await api.contributeVault(vaultId, {
-        contributorWallet: walletAddress,
-        txHash,
-        amountUsdc,
-      });
+      const res = await submitPaidActionWithAuthRetry(() =>
+        api.contributeVault(vaultId, {
+          contributorWallet: walletAddress,
+          txHash,
+          amountUsdc,
+        }),
+      );
       setVault(res.vault);
       if (res.vault.status === "REVEALED") {
         toast.success(`Grail Vault Unsealed! Winner: ${shortAddr(res.vault.winnerWallet)}`, {

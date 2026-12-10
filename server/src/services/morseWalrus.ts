@@ -89,7 +89,7 @@ export class MorseWalrusService implements IMorseWalrusService {
   }
 
   isConfigured(): boolean {
-    return Boolean(this.netCfg.morse.privateKey);
+    return Boolean(this.netCfg.morse.privateKey && this.netCfg.morse.allowPublicAnchor);
   }
 
   private withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -637,18 +637,21 @@ export class MorseWalrusService implements IMorseWalrusService {
     // Prefer HTTP aggregator (single fast request, ~0.3-1s) with fallback to direct Walrus storage nodes (#14)
     let bytes: Uint8Array;
     let source = "walrus_aggregator";
+    let aggTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       const aggReader = HttpAggregatorReadAdapter.fromMorseConfig(cfg, client);
       bytes = await Promise.race([
         aggReader.readBlobRef(rev.blobRef),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Walrus aggregator read timeout")), 5_000),
-        ),
+        new Promise<never>((_, reject) => {
+          aggTimer = setTimeout(() => reject(new Error("Walrus aggregator read timeout")), 5_000);
+        }),
       ]);
     } catch {
       const directReader = DefaultWalrusReadAdapter.fromConfig({ network: this.netCfg.morse.network, suiClient: client });
       bytes = await directReader.readBlobRef(rev.blobRef);
       source = "direct_storage_nodes";
+    } finally {
+      if (aggTimer !== undefined) clearTimeout(aggTimer);
     }
 
     const actualSha256 = sha256Hex(bytes);

@@ -30,12 +30,15 @@ const EVENT_KIND_LABELS: Record<string, string> = {
   GIFT_CREATED: "Gift Sent",
   GIFT_CLAIMED: "Gift Opened",
   GIFT_CANCELLED: "Gift Cancelled",
+  GIFT_REFUNDED: "Gift Refunded",
   TRADE_CREATED: "Swap Proposed",
   TRADE_ACCEPTED: "Swap Completed",
   TRADE_CANCELLED: "Swap Cancelled",
   VAULT_CONTRIBUTION: "Vault Funded",
   VAULT_REVEALED: "Grail Unsealed",
   BUYBACK: "Instant Buyback",
+  SLAB_MINTED: "Slab Minted",
+  SLAB_WITHDRAWN: "Slab Withdrawn",
 };
 
 function formatActivityKind(raw: string): string {

@@ -14,6 +14,7 @@ import {
   getBinderDataSql,
   getCardDetailSql,
   getPayoutSummarySql,
+  getVaultOrderIdsForCardsSql,
   getWalletCollectionSql,
   markPayoutBroadcastSql,
   markPayoutUnknownSql,
@@ -315,6 +316,10 @@ export interface IStateRepository {
   }>;
   cancelGiftPack?(params: { giftId: string; senderWallet: string }): Promise<{ orderId: string | null; sponsored: boolean } | void>;
   getWalletCollection?(wallet: string): Promise<PullRecord[]>;
+  getVaultOrderIdsForCards?(cardInstanceIds: string[]): Promise<string[]>;
+  getPoolSnapshot?(machineId: MachineId): Promise<MachinePool | null>;
+  enqueueGiftRefundJob?(params: { giftId: string; senderWallet: string; amountUsdc: number; orderId: string | null }): Promise<string>;
+  markGiftRefunded?(giftId: string): Promise<void>;
   allocateTreasuryNonce?(params: {
     chainId: number;
     fromAddress: string;
@@ -328,7 +333,7 @@ export interface IStateRepository {
     chainId: number;
     fromAddress: string;
     nonce: number;
-    status: "CONFIRMED" | "FAILED";
+    status: "CONFIRMED" | "FAILED" | "UNKNOWN";
     txHash?: string | null;
   }): Promise<void>;
   enqueueVaultSettlementJob?(params: { orderId: string; anchorRef: string }): Promise<string>;
@@ -1521,6 +1526,69 @@ export class PostgresRepository implements IStateRepository {
     return getWalletCollectionSql(this.pool, wallet);
   }
 
+  async getVaultOrderIdsForCards(cardInstanceIds: string[]): Promise<string[]> {
+    await this.init();
+    return getVaultOrderIdsForCardsSql(this.pool, cardInstanceIds);
+  }
+
+  async getPoolSnapshot(machineId: MachineId): Promise<MachinePool | null> {
+    await this.init();
+    const res = await this.pool.query<{
+      pool_id: string;
+      machine_id: MachineId;
+      batch_number: number;
+      merkle_root: string;
+      walrus_seal: MachinePool["walrusSeal"];
+      slots: MachinePool["slots"];
+      created_at: Date | string;
+    }>(`SELECT * FROM sealpack_pools WHERE machine_id = $1`, [machineId]);
+    const r = res.rows[0];
+    if (!r) return null;
+    return {
+      poolId: r.pool_id,
+      machineId: r.machine_id,
+      batchNumber: Number(r.batch_number),
+      merkleRoot: r.merkle_root,
+      walrusSeal: r.walrus_seal ?? undefined,
+      slots: Array.isArray(r.slots) ? r.slots : [],
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+    };
+  }
+
+  async enqueueGiftRefundJob(params: {
+    giftId: string;
+    senderWallet: string;
+    amountUsdc: number;
+    orderId: string | null;
+  }): Promise<string> {
+    await this.init();
+    const jobId = `job_giftref_${params.giftId}`.slice(0, 120);
+    await this.pool.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload
+      )
+      VALUES ($1, 'REFUND_GIFT_ORDER', $2, 'PENDING', $3::jsonb)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [jobId, `refund_gift:${params.giftId}`, JSON.stringify(params)],
+    );
+    return jobId;
+  }
+
+  async markGiftRefunded(giftId: string): Promise<void> {
+    await this.init();
+    await this.pool.query(
+      `
+      UPDATE sealpack_gifts
+      SET status = 'REFUNDED',
+          updated_at = NOW()
+      WHERE gift_id = $1 AND status IN ('PENDING', 'CANCELLED')
+      `,
+      [giftId],
+    );
+  }
+
   async allocateTreasuryNonce(params: {
     chainId: number;
     fromAddress: string;
@@ -1538,7 +1606,7 @@ export class PostgresRepository implements IStateRepository {
     chainId: number;
     fromAddress: string;
     nonce: number;
-    status: "CONFIRMED" | "FAILED";
+    status: "CONFIRMED" | "FAILED" | "UNKNOWN";
     txHash?: string | null;
   }): Promise<void> {
     await this.init();

@@ -125,6 +125,7 @@ export async function claimGiftPackSql(
     arc_block_hash: string;
     arc_block_number: string;
     arc_explorer_url: string;
+    order_id?: string | null;
     sponsored: boolean;
     status: GiftStatus;
     expires_at: Date | string;
@@ -316,6 +317,7 @@ export async function claimGiftPackSql(
         blockNumber: Number(gift.arc_block_number || 0),
         blockHash: gift.arc_block_hash,
         explorerUrl: gift.arc_explorer_url,
+        orderId: (gift.order_id as `0x${string}` | undefined) || undefined,
         sponsored: gift.sponsored,
       },
       walrusPoolSeal: workingPool.walrusSeal,
@@ -375,7 +377,7 @@ export async function claimGiftPackSql(
         initial_owner_wallet, current_owner_wallet, ownership_state, mint_status,
         vault_id, grading_company, grading_id, generic_grade, parallel_label, release_year, nft_standard,
         is_demo_sponsored, funding_source,
-        arc_reveal_tx_hash, slot_commitment, entropy_digest, salt,
+        arc_reveal_tx_hash, vault_order_id, slot_commitment, entropy_digest, salt,
         receipt_content_sha256, revealed_at, updated_at
       )
       VALUES (
@@ -385,7 +387,7 @@ export async function claimGiftPackSql(
         $14, $14, 'OWNED', 'NONE',
         $15, 'SealPack Grading (SPG)', $16, $17, $18, 2026, 'ERC-721',
         $19, $20,
-        $21, $22, $23, $24,
+        $21, $27, $22, $23, $24,
         $25, $26::timestamptz, NOW()
       )
       `,
@@ -416,6 +418,7 @@ export async function claimGiftPackSql(
         d.salt,
         receiptContentSha256,
         now,
+        gift.order_id || null,
       ],
     );
 
@@ -575,12 +578,13 @@ export async function recordWalrusGiftAnchoredSql(
     ],
   );
 
+  const proofStatus = params.anchor.mode === "live_walrus_morse" ? "ANCHORED" : "STAGED";
   const updatedPulls: PullRecord[] = [];
   for (const id of params.cardInstanceIds) {
     const upd = await client.query<{ proof_id: string }>(
       `
       UPDATE sealpack_card_proofs
-      SET proof_status = 'ANCHORED',
+      SET proof_status = $10,
           receipt_content_sha256 = $2,
           walrus_blob_id = $3,
           walrus_blob_sha256 = $4,
@@ -605,6 +609,7 @@ export async function recordWalrusGiftAnchoredSql(
         params.anchor.entryName,
         params.anchor.collection,
         JSON.stringify(params.anchor),
+        proofStatus,
       ],
     );
     if ((upd.rowCount ?? 0) === 0) continue;
@@ -1216,11 +1221,12 @@ export async function recordWalrusTradeAnchoredSql(
     ],
   );
 
+  const proofStatus = params.anchor.mode === "live_walrus_morse" ? "ANCHORED" : "STAGED";
   for (const id of params.cardInstanceIds) {
     await client.query(
       `
       UPDATE sealpack_card_proofs
-      SET proof_status = 'ANCHORED',
+      SET proof_status = $10,
           receipt_content_sha256 = $2,
           walrus_blob_id = $3,
           walrus_blob_sha256 = $4,
@@ -1245,6 +1251,7 @@ export async function recordWalrusTradeAnchoredSql(
         params.anchor.entryName,
         params.anchor.collection,
         JSON.stringify(params.anchor),
+        proofStatus,
       ],
     );
   }
