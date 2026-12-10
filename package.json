@@ -8,6 +8,7 @@
     "web"
   ],
   "scripts": {
+    "dev": "bun run --parallel dev:server dev:web",
     "dev:server": "bun --filter @sealpack/server dev",
     "dev:web": "bun --filter @sealpack/web dev",
     "bootstrap:morse": "bun --filter @sealpack/server bootstrap:morse",

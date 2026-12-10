@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "tsc && node dist/index.js",
+    "dev": "bun --watch --no-clear-screen src/index.ts",
     "start": "node dist/index.js",
     "bootstrap:morse": "bun src/scripts/bootstrapMorse.ts",
     "migrate:pg": "node dist/scripts/migrateJsonToPg.js",

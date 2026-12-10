@@ -107,7 +107,7 @@ export function GachaReelMachine({
         const c = Math.cos(theta);
         const frontness = (c + 1) / 2;
 
-        const x = s * 310;
+        const x = s * 272;
         const z = (c - 1) * 190;
         const y = (1 - c) * 10;
         const rotY = -s * 28;
@@ -402,7 +402,7 @@ export function GachaReelMachine({
             }}
             onKeyDown={handleKeyDown}
             className={cn(
-              "relative w-full h-[310px] flex items-center justify-center select-none touch-none outline-none focus-visible:ring-1 focus-visible:ring-[#C7F284]/40 rounded-2xl",
+              "relative w-full h-[358px] flex items-center justify-center select-none touch-none outline-none focus-visible:ring-1 focus-visible:ring-[#C7F284]/40 rounded-2xl",
               isDraggingUi ? "cursor-grabbing" : "cursor-grab",
             )}
           >
@@ -455,7 +455,7 @@ export function GachaReelMachine({
         )}
 
         {phase === "spinning" && (
-          <div className="relative flex flex-col items-center justify-center h-[320px]">
+          <div className="relative flex flex-col items-center justify-center h-[380px]">
             <div className="stage-contact-shadow" />
             <div ref={trackRef} data-testid="gacha-reel-track">
               <FoilPackArt

@@ -1513,7 +1513,9 @@ export function createApp(customDeps?: {
   return { app, store, arc, morse, slabNft, geminiScout, contexts };
 }
 
-const isEntrypoint = Boolean(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url);
+const isEntrypoint = Boolean(
+  process.argv[1] && pathToFileURL(resolve(process.argv[1])).href.toLowerCase() === import.meta.url.toLowerCase(),
+);
 if (isEntrypoint) {
   const { app, store } = createApp();
   (async () => {
@@ -1523,9 +1525,21 @@ if (isEntrypoint) {
         await store.ensureInitialized();
         const storage = await store.getStorageHealth();
         console.log(`[SealPack] Storage backend: ${storage.backend} (${storage.target})`);
-        app.listen(CONFIG.port, CONFIG.host, () => {
+        const httpServer = app.listen(CONFIG.port, CONFIG.host, () => {
           console.log(`[SealPack] API listening on http://${CONFIG.host}:${CONFIG.port}`);
         });
+
+        let shuttingDown = false;
+        const shutdown = async (signal: string) => {
+          if (shuttingDown) return;
+          shuttingDown = true;
+          console.log(`[SealPack] Received ${signal}, shutting down cleanly...`);
+          await new Promise<void>((res) => httpServer.close(() => res()));
+          await store.close().catch(() => {});
+          process.exit(0);
+        };
+        process.once("SIGINT", () => void shutdown("SIGINT"));
+        process.once("SIGTERM", () => void shutdown("SIGTERM"));
         return;
       } catch (err) {
         lastErr = err;

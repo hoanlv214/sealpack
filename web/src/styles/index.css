@@ -317,22 +317,22 @@
 
 @keyframes sachetAnticipate {
   0% {
-    transform: rotate(0deg) scale(1);
+    transform: translateY(0) rotate(0deg) scale(1);
   }
   22% {
-    transform: rotate(-3deg) scale(1.02);
+    transform: translateY(-2px) rotate(-1.4deg) scale(1.02, 0.99);
   }
   44% {
-    transform: rotate(3deg) scale(1.03);
+    transform: translateY(1px) rotate(1.6deg) scale(1.025, 0.985);
   }
   66% {
-    transform: rotate(-3.5deg) scale(1.04);
+    transform: translateY(-1px) rotate(-1.8deg) scale(1.035, 0.98);
   }
   86% {
-    transform: rotate(3.5deg) scale(1.04);
+    transform: translateY(1px) rotate(1.3deg) scale(1.04, 0.985);
   }
   100% {
-    transform: rotate(0deg) scale(1.04);
+    transform: translateY(0) rotate(0deg) scale(1.04, 0.99);
   }
 }
 
@@ -348,14 +348,18 @@
   }
 }
 
-/* ... then is flung away up-right while spinning (like the reference flap) */
+/* ... then the intact crimped top strip curls slightly and flings up-right */
 @keyframes sachetStripFly {
   0% {
-    transform: translate(0%, 0%) rotate(9deg);
+    transform: perspective(520px) translate3d(0%, 0%, 0px) rotateX(0deg) rotate(9deg);
+    opacity: 1;
+  }
+  32% {
+    transform: perspective(520px) translate3d(18%, -14%, 22px) rotateX(22deg) rotate(24deg);
     opacity: 1;
   }
   100% {
-    transform: translate(80%, -42%) rotate(62deg);
+    transform: perspective(520px) translate3d(84%, -46%, 6px) rotateX(38deg) rotate(62deg);
     opacity: 0;
   }
 }
@@ -506,11 +510,19 @@
 
 @keyframes comboPouchCollapse {
   0% {
-    transform: translateY(0) scale(1.04);
+    transform: translateY(0) scale(1.04, 1);
     opacity: 1;
   }
+  24% {
+    transform: translateY(5px) scale(1.06, 0.95) rotate(-1.2deg);
+    opacity: 1;
+  }
+  62% {
+    transform: translateY(132px) scale(0.98, 0.94) rotate(1.8deg);
+    opacity: 0.82;
+  }
   100% {
-    transform: translateY(290px) scale(1.04);
+    transform: translateY(300px) scale(0.86, 0.82) rotate(4deg);
     opacity: 0;
   }
 }
@@ -1662,11 +1674,11 @@
     margin-right: 7px;
   }
 
-  /* Collector Graded Vertical Slab (authentic 5 : 7.4 rectangular slab proportions) */
+  /* Collector Graded Vertical Slab (sleek 5 : 8 rectangular slab matching 2.25:1 foil packs) */
   .collector-slab {
     position: relative;
     width: 100%;
-    aspect-ratio: 5 / 7.4;
+    aspect-ratio: 5 / 8;
     border-radius: 15px;
     border: 1.5px solid rgba(255, 255, 255, 0.24);
     padding: 7px;
@@ -2044,7 +2056,7 @@
   }
 
   .pack-strip-fly {
-    animation: sachetStripFly 0.65s cubic-bezier(0.5, 0, 0.9, 0.5) both;
+    animation: sachetStripFly 0.62s cubic-bezier(0.38, 0.05, 0.85, 0.45) both;
     will-change: transform, opacity;
   }
 
@@ -2260,9 +2272,9 @@
   }
 
   .flip-card-3d {
-    perspective: 1150px;
+    perspective: 1000px;
     width: 100%;
-    aspect-ratio: 5 / 7.4;
+    aspect-ratio: 5 / 8;
   }
 
   .flip-card-inner {
@@ -2270,11 +2282,6 @@
     width: 100%;
     height: 100%;
     transform-style: preserve-3d;
-    transition: transform 0.62s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .flip-card-inner.is-flipped {
-    transform: rotateY(180deg);
   }
 
   .flip-face-back,
@@ -2288,11 +2295,64 @@
   .flip-face-back {
     position: absolute;
     inset: 0;
+    transform: rotateY(180deg);
   }
 
   .flip-face-front {
     position: relative;
-    transform: rotateY(180deg);
+  }
+
+  /* Cosmo Zoo progressive-tear stage overlays */
+  .cz-rays {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 1100px;
+    height: 1100px;
+    margin: -550px 0 0 -550px;
+    opacity: 0;
+    z-index: 12;
+    pointer-events: none;
+    background: repeating-conic-gradient(from 0deg, color-mix(in srgb, var(--pack-accent, #54e9cf) 34%, #ffffff) 0 2deg, transparent 2deg 9deg);
+    -webkit-mask: radial-gradient(circle, #000 0%, transparent 55%);
+    mask: radial-gradient(circle, #000 0%, transparent 55%);
+  }
+
+  .cz-ring {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    border-radius: 9999px;
+    border: 2px solid color-mix(in srgb, var(--pack-accent, #54e9cf) 80%, #ffffff);
+    box-shadow:
+      0 0 36px color-mix(in srgb, var(--pack-accent, #54e9cf) 85%, #ffffff),
+      inset 0 0 36px color-mix(in srgb, var(--pack-accent, #54e9cf) 65%, #ffffff);
+    opacity: 0;
+    z-index: 12;
+    pointer-events: none;
+  }
+
+  .cz-flash {
+    position: absolute;
+    inset: -12%;
+    background: radial-gradient(
+      circle at 50% 48%,
+      rgba(255, 255, 255, 0.96),
+      color-mix(in srgb, var(--hero-glow, #c7f284) 55%, #ffffff) 38%,
+      transparent 76%
+    );
+    opacity: 0;
+    pointer-events: none;
+    z-index: 50;
+  }
+
+  .cz-shine {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 30;
+    background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, 0.44) 50%, transparent 65%);
+    transform: translateX(-120%);
   }
 
   .hero-charge-rim {
