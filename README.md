@@ -26,6 +26,8 @@ Every 100-slot pack pool and Crowd-Funded Grail Vault crate is shuffled, salted,
 - **Crowd-Funded Grail Vault:** Multiple players pool USDC contributions toward a shared Mythic Grail crate pre-sealed on Walrus (`rev 0`). At 100% funded, deterministic entropy selects a weighted winner and unseals the crate on Walrus (`rev 1`), protected against mixed real/sponsored funding and concurrent rotation races.
 - **Pack Battles & Collector Leaderboard:** Winner-takes-all `1V1`, `3P`, and `4P` duels (`HIGHEST_FMV` or `LOWEST_FMV` Crazy Mode) with instant House Bot fills (`creator`-only), strict lobby funding isolation, and live `Score v1` / XP / wins leaderboards.
 - **Social Exchange, Set Binder & Missions:** Sealed **Gift Packs** (`1x`/`3x`/`5x` to recipient wallets), atomic **P2P Card Swaps** with `TRADE_PENDING` escrow locks, Set Binder completion bonuses, daily/weekly/milestone Missions, unlockable Cosmetics (Frames & Badges), and a **Unified Activity Feed**.
+- **Retention Foundation (`Daily Capsule` & `Collector Showcase`):** Daily free `FREE_DAILY` pull on server UTC reset (honestly disclosed as off-chain server CSPRNG promo distribution; strictly soulbound with zero buyback, P2P, ERC-721, Score v1, or feed leakage), streak tracking with `Idempotency-Key` retry protection, and opt-in **Collector Showcase** (private by default, max 3 featured owned cards, read-only privacy).
+- **3-Slab Deck Duel (`deck_duel_v2`):** Lightweight, zero-USDC async collection-strategy duel where owned Binder cards (including up to `3/3 FREE_DAILY` slabs) battle across 3 lanes under a `10★` star budget cap and Low-Card Underdog bonus. Features Starter Loaner Practice, opt-in Ghost PvP Defense (`DEFAULT FALSE`), deterministic House Bot, **Seasonal Challenger Rating**, and SHA-256 **Replay Consistency Verification**.
 - **Read-Only Gemini AI Pack Scout:** Powered by Gemini (`gemini-4-hydrogen` default via Interactions API SSE streaming) with 6 deterministic read-only tools for EV analysis, Hold-vs-Buyback math, Grail Vault share math, and cryptographic proof verification.
 - **Modular 2-Level Web Shell & Zero-Hardcode Dual-Network Architecture:** Collapsible navigation sidebar (`208px` expanded / `56px` collapsed with hover tooltips), dynamic top module tabs (`Gacha`, `Vault`, `Exchange`, `Explorer`), runtime chain discovery via `GET /api/config` + per-request `X-SealPack-Network` routing (zero hardcoded RPCs/chain IDs in frontend code), Reown AppKit + Wagmi wallet integration, and EIP-191 signed sessions.
 - **Mainnet Security Gate (`Coming Soon`):** Isolated `mainnet` configuration (`Chain ID 5042`, `rpc.mainnet.arc.io`, `explorer.arc.io`, Walrus/Morse Mainnet with `uploadRelay` + public SHA-256 commitment support) is pre-wired behind `SEALPACK_MAINNET_ENABLED=false`, returning `503 MAINNET_COMING_SOON` until the `SealPackSlab.sol` smart contract security audit completes.
@@ -62,8 +64,9 @@ flowchart LR
 ```
 
 Deep-dive documentation:
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Provenance isolation, concurrency locking, PostgreSQL Outbox, ERC-721 state machine, and auth model.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Provenance isolation, concurrency locking, PostgreSQL Outbox, ERC-721 state machine, Retention Foundation, 3-Slab Deck Duel, and auth model.
 - [docs/API.md](docs/API.md) — Complete REST & SSE endpoint reference, auth requirements, and payloads.
+- [docs/STAGING_CHECKLIST.md](docs/STAGING_CHECKLIST.md) — Pre-deploy secrets, Migration `012`–`014` rollout/rollback plan, live smoke tests, and commit batching.
 - [docs/audit/sealpack-contracts-audit.md](docs/audit/sealpack-contracts-audit.md) — Internal security review of `SealPackVaultRouter.sol` & hardened `SealPackSlab.sol` (`262/262` Foundry tests, `45/45` Arc Testnet fork checks, Slither `0 High`).
 
 ---
@@ -77,17 +80,18 @@ sealpack/
 ├── vercel.json                   # Vercel SPA build & routing config for @sealpack/web
 ├── .env.example                  # Full dual-network (Testnet + Mainnet) environment template
 ├── docs/
-│   ├── ARCHITECTURE.md           # Deep-dive security, concurrency, dual-network & roadmap architecture
-│   └── API.md                    # Complete HTTP + SSE API documentation
+│   ├── ARCHITECTURE.md           # Deep-dive security, concurrency, dual-network, Retention & Deck Duel
+│   ├── API.md                    # Complete HTTP + SSE API documentation
+│   └── STAGING_CHECKLIST.md      # Staging env checklist, Migration 012–014 rollout/rollback & smoke tests
 ├── server/
 │   ├── src/
 │   │   ├── index.ts              # Dual-network Express app, /api/config, rate limiters & routes
 │   │   ├── config.ts             # Centralized Testnet/Mainnet presets, Mainnet gate & Gemini guard
-│   │   ├── catalog/cards.ts      # Spark / Nova / Sovereign & Grail Vault catalogs + FMV math
-│   │   ├── contracts/            # SealPackSlab ERC-721 ABI/bytecode artifact
+│   │   ├── catalog/cards.ts      # Spark / Nova / Sovereign, Daily Capsule & Grail Vault catalogs
+│   │   ├── contracts/            # SealPackSlab & SealPackVaultRouter artifacts
 │   │   ├── scripts/              # migrateDev.ts, bootstrapMorse.ts, migrateJsonToPg.ts, deploy
 │   │   ├── db/
-│   │   │   ├── types.ts          # Core DTOs, funding sources, battle/social/ERC-721 states
+│   │   │   ├── types.ts          # Core DTOs, funding sources, battle/social/ERC-721/retention/duel types
 │   │   │   ├── repository.ts     # IStateRepository + PostgresRepository / JsonFileRepository
 │   │   │   ├── sqlHelpers.ts     # Shared iso(), card row mapper, consumeArcTxHashTx()
 │   │   │   ├── ledgerSqlRepo.ts  # Pull dual-write, buyback reserve/finalize, binder, card detail
@@ -96,11 +100,15 @@ sealpack/
 │   │   │   ├── socialSqlRepo.ts  # Gift Packs, P2P trade escrow, batched gifts & activity feed
 │   │   │   ├── slabNftSqlRepo.ts # Treasury nonce allocator, ERC-721 mint/withdraw/burn SQL
 │   │   │   ├── progressionSqlRepo.ts # XP events, mission claims, auto cosmetics
+│   │   │   ├── retentionSqlRepo.ts   # Daily Capsule, Collector Showcase & cohort retention telemetry
+│   │   │   ├── deckDuelSqlRepo.ts    # 3-Slab Deck Duel persistence, HMAC offers, cooldowns & standings
 │   │   │   ├── outboxSqlRepo.ts  # SKIP LOCKED outbox claim/complete/retry handlers
 │   │   │   ├── jsonLedgerRepo.ts # Offline JSON fallback companion store
-│   │   │   └── migrations/       # Idempotent DDL + seed + backfill migrations (001–007)
+│   │   │   ├── jsonDeckDuelHelper.ts # Offline JSON fallback helper for 3-Slab Deck Duel
+│   │   │   └── migrations/       # Idempotent atomic DDL + seed migrations (001–014)
 │   │   └── services/
 │   │       ├── store.ts          # Core domain orchestrator (parameterized per NetworkRuntimeConfig)
+│   │       ├── deckDuelEngine.ts # Pure integer deterministic combat, canonical hash & rating math
 │   │       ├── provenance.ts     # Canonical fail-closed resolvePullFundingSource()
 │   │       ├── paymentGuards.ts  # EVM normalization, mixed-flag & payer checks
 │   │       ├── vaultHelpers.ts   # Grail Vault creation & SEALED card redaction
@@ -113,26 +121,29 @@ sealpack/
 │   │       ├── geminiScout.ts    # Gemini Interactions API SSE agent
 │   │       └── scoutAnalytics.ts # Deterministic EV, binder & Hold-vs-Buyback math
 │   └── tests/
-│       ├── sealpack.test.ts            # Unit tests: pool distribution, commitments, buyback, vault
-│       ├── geminiScout.test.ts         # Unit tests: AI Scout math, redaction & tool loop
-│       ├── dualNetwork.test.ts         # Unit tests: /api/config, Mainnet Coming Soon gate & isolation
-│       ├── ledger.dev.test.mjs         # Neon Dev: core ledger & backfill dry-run
-│       ├── economicIsolation.dev.test.mjs # Neon Dev: P0.1 provenance & mixed-funding isolation
-│       ├── battles.dev.test.mjs        # Neon Dev: Pack Battles & Leaderboard
-│       ├── social.dev.test.mjs         # Neon Dev: Gift Packs & P2P Trades
-│       ├── slabNft.dev.test.mjs        # Neon Dev: ERC-721 mint, burn & withdraw lifecycle
-│       ├── security.vault.dev.test.mjs # Neon Dev: Vault locks, EIP-191 auth & route guards
-│       └── gate.recovery.dev.test.mjs  # Neon Dev: payout & outbox crash recovery
+│       ├── sealpack.test.ts             # Unit/HTTP tests: pool distribution, commitments, buyback, vault
+│       ├── geminiScout.test.ts          # Unit/HTTP tests: AI Scout math, redaction & tool loop
+│       ├── dualNetwork.test.ts          # Unit/HTTP tests: /api/config, Mainnet gate & isolation
+│       ├── retentionFoundation.test.ts  # Unit/HTTP tests: Daily Capsule, Showcase & privacy
+│       ├── deckDuelEngine.test.ts       # Unit tests: 3-Slab Deck Duel rules, golden vectors & caps
+│       ├── deckDuelHttp.test.ts         # HTTP tests: auth, Partial Intel, idempotency & rate limits
+│       ├── deckDuelBalance.sim.ts       # Full-catalog reproducible balance simulation (136,170 decks)
+│       ├── *.dev.test.mjs (9 suites)    # Neon Dev PostgreSQL suites (ledger, battles, social, slabNft,
+│                                        # security.vault, economicIsolation, gate.recovery,
+│                                        # retentionFoundation, deckDuel)
 └── web/
+    ├── playwright.config.ts             # Desktop (1280x800) & Mobile (390x844) E2E test configuration
+    ├── e2e/                             # Playwright specs (retention.spec.ts, deckDuel.spec.ts)
     └── src/
-        ├── App.tsx                     # App shell, session auth, wallet flows, toast orchestration
-        ├── config/                     # navigation.ts, networkConfig.ts (/api/config), reownAppKit.ts
-        ├── context/                    # NetworkContext.tsx (active network & switcher state)
-        ├── hooks/useSealPackWallet.ts  # Dynamic multi-network Wagmi/AppKit Arc wallet hook
-        ├── services/                   # api.ts (X-SealPack-Network), scoutApi.ts, wallet.ts
-        └── components/                 # AppHeader (Network Switcher), AppSidebar, GachaReelMachine,
-                                        # BattlesView, GrailVaultView, CollectionView, CardItemPage,
-                                        # CardDetailModal, SocialHubView, PackScoutDrawer, ...
+        ├── App.tsx                      # App shell, session auth, wallet flows, toast orchestration
+        ├── config/                      # navigation.ts, networkConfig.ts (/api/config), reownAppKit.ts
+        ├── context/                     # NetworkContext.tsx (active network & switcher state)
+        ├── hooks/useSealPackWallet.ts   # Dynamic multi-network Wagmi/AppKit Arc wallet hook
+        ├── services/                    # api.ts (X-SealPack-Network), scoutApi.ts, wallet.ts
+        └── components/                  # AppHeader, AppSidebar, GachaReelMachine, BattlesView,
+                                         # DeckDuelView (DeckBuilderPanel, DeckDuelArenaPanel,
+                                         # DeckDuelReplayModal), DailyCapsuleBanner, CollectorShowcasePage,
+                                         # GrailVaultView, CollectionView, LeaderboardView, SocialHubView, ...
 ```
 
 ---
@@ -167,22 +178,30 @@ bun run dev:web      # Vite UI on http://localhost:5175 (proxies /api -> :4100)
 | :--- | :--- |
 | `bun run typecheck` | Typecheck both `@sealpack/server` and `@sealpack/web` |
 | `bun run build` | Build server TypeScript (`server/dist`) and Vite bundle (`web/dist`) |
-| `bun test server/tests/sealpack.test.ts server/tests/geminiScout.test.ts server/tests/dualNetwork.test.ts` | Run fast offline engine, AI Scout & dual-network tests |
+| `bun test` (across `server/tests/*.test.ts`) | Run all 10 offline unit & HTTP test suites |
+| `bun server/tests/deckDuelBalance.sim.ts` | Run reproducible full-catalog balance simulation (`deck_duel_v2`) |
+| `npm --prefix web run test:e2e` | Run Playwright Desktop + Mobile E2E tests (`retention.spec.ts`, `deckDuel.spec.ts`) |
 | `bun run bootstrap:morse` | Bootstrap Morse publication & Walrus collections on Sui testnet |
 | `bun run migrate:pg` | Run schema migrations and migrate local JSON state to PostgreSQL |
 
-### Neon Dev Integration Suites
-Build `@sealpack/server` first (`*.dev.test.mjs` imports compiled `server/dist`), stop any background `dev:server` sharing the same Neon `sealpack_outbox_jobs` queue, and set `NO_PROXY=127.0.0.1,localhost` if running behind a local HTTP proxy:
+### Neon Dev Integration Suites (`9/9`)
+Build `@sealpack/server` first (`*.dev.test.mjs` imports compiled `server/dist`), stop any background `dev:server` sharing the same Neon `sealpack_outbox_jobs` queue, and ensure `NEON_BRANCH` is set to an isolated non-production branch:
 
 ```powershell
-bun --filter @sealpack/server build
-$env:NO_PROXY="127.0.0.1,localhost"
-node --test server/tests/slabNft.dev.test.mjs
-node --test server/tests/security.vault.dev.test.mjs
+npm --prefix server run build
+$env:NEON_BRANCH_NAME = "dev-p3-onchain-nft"
+node --test server/tests/retentionFoundation.dev.test.mjs
+node --test server/tests/deckDuel.dev.test.mjs
+node --test server/tests/battles.dev.test.mjs
+node --test server/tests/ledger.dev.test.mjs
+node --test server/tests/social.dev.test.mjs
+node --test server/tests/gate.recovery.dev.test.mjs
 node --test server/tests/economicIsolation.dev.test.mjs
+node --test server/tests/security.vault.dev.test.mjs
+node --test server/tests/slabNft.dev.test.mjs
 ```
 
-*(Note: `battles.dev.test.mjs` and `social.dev.test.mjs` assert historical feature branch names `dev-p0-migration` and `dev-p2-social`, while Pack Battles, P2P Trades, and Gift Packs on `dev-p3-onchain-nft` are covered by `economicIsolation.dev.test.mjs` and `security.vault.dev.test.mjs`.)*
+All 9 suites automatically bootstrap/upgrade through canonical `runSchemaAndSeedMigrations()` (`001`–`014` + cumulative seeds).
 
 ---
 
@@ -193,7 +212,7 @@ SealPack deploys cleanly across two decoupled services backed by Neon:
 1. **PostgreSQL (`Neon`):** Provision a Neon project/branch (`DATABASE_URL`) for Testnet state (keep `MAINNET_DATABASE_URL` separate when activating Mainnet).
 2. **Backend API (`Render`, [render.yaml](render.yaml)):**
    - Connects repo using [render.yaml](render.yaml) (`buildCommand` installs `bun` and compiles `server/dist`; `startCommand` runs `node server/dist/index.js`).
-   - Required env vars on Render: `DATABASE_URL`, `ARC_TESTNET_TREASURY_PRIVATE_KEY`, `ARC_TESTNET_SLAB_ERC721_CONTRACT`, `MORSE_TESTNET_PRIVATE_KEY`, `MORSE_TESTNET_PUBLICATION_ID`, `MORSE_TESTNET_PUBLISHER_CAP_ID`, `WALLETCONNECT_PROJECT_ID`, `GEMINI_API_KEY`, `CORS_ALLOWED_ORIGINS` (your Vercel URL), `PUBLIC_API_BASE_URL` (your Render URL), and `SEALPACK_MAINNET_ENABLED=false`.
+   - Required env vars on Render: `DATABASE_URL`, `DECK_DUEL_OFFER_SECRET` (mandatory >=32 chars when `NODE_ENV=production`), `SEALPACK_ADMIN_KEY`, `ARC_TESTNET_TREASURY_PRIVATE_KEY`, `ARC_TESTNET_SLAB_ERC721_CONTRACT`, `MORSE_TESTNET_PRIVATE_KEY`, `MORSE_TESTNET_PUBLICATION_ID`, `MORSE_TESTNET_PUBLISHER_CAP_ID`, `WALLETCONNECT_PROJECT_ID`, `GEMINI_API_KEY`, `CORS_ALLOWED_ORIGINS` (your Vercel URL), `PUBLIC_API_BASE_URL` (your Render URL), and `SEALPACK_MAINNET_ENABLED=false`.
 3. **Frontend Web (`Vercel`, [vercel.json](vercel.json)):**
    - Uses [vercel.json](vercel.json) (`vite`, `outputDirectory: web/dist`, SPA rewrites).
    - Required env var on Vercel: `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`.

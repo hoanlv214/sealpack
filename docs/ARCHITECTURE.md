@@ -40,7 +40,7 @@ To prevent free testnet actions (`SPONSORED_DEMO`), server bots (`HOUSE_BOT`), o
   - Strictly `REAL_USDC | SPONSORED_DEMO | UNKNOWN_LEGACY`.
   - Pre-payment checks in `createBattle()` and `joinBattle()` validate `txHash` vs `demoSponsored` against the DB lobby's `funding_mode` **before** contacting Arc RPC or sponsored demo issuers. `UNKNOWN_LEGACY` lobbies refuse all joins.
 - **Per-Card Provenance (`sealpack_card_instances.funding_source`):**
-  - Strictly `REAL_USDC | SPONSORED_DEMO | HOUSE_BOT | UNKNOWN_LEGACY`.
+  - Strictly `REAL_USDC | SPONSORED_DEMO | HOUSE_BOT | FREE_DAILY | UNKNOWN_LEGACY`.
   - Canonical resolver `resolvePullFundingSource()` in `server/src/services/provenance.ts` enforces:
     1. Explicit persisted `fundingSource` if present.
     2. Explicit sponsored flags (`isDemoSponsored === true` or `arcPayment.sponsored === true`) → `SPONSORED_DEMO`.
@@ -48,7 +48,8 @@ To prevent free testnet actions (`SPONSORED_DEMO`), server bots (`HOUSE_BOT`), o
     4. Verified real settlement (`arcPayment.sponsored === false && txHash && blockNumber > 0`) → `REAL_USDC`.
     5. Everything else fails closed to `UNKNOWN_LEGACY`.
 - **Zero Value Leakage Across Features:**
-  - `HOUSE_BOT` cards (from bot battle seats) and `SPONSORED_DEMO` cards always mint/trade as collectible-only (`buybackRate = 0`, `buybackValueUsdc = 0`).
+  - `HOUSE_BOT` cards (from bot battle seats), `SPONSORED_DEMO` cards, and `FREE_DAILY` cards (Daily Capsule off-chain promo pulls) always carry `buybackRate = 0`, `buybackValueUsdc = 0`.
+  - `FREE_DAILY` cards are strictly **soulbound**: blocked from Instant USDC Buyback, ERC-721 mint/withdraw, P2P trades (`createTradeOfferSql`), `collectionScoreV1`, Leaderboard score/FMV, and global `/api/feed`, while remaining eligible (`up to 3/3`) in **3-Slab Deck Duel**.
   - P2P trades (`acceptTradeOfferSql`) and Battle transfers preserve original `funding_source` and `is_demo_sponsored`.
   - Grail Vaults forbid mixing sponsored and real contributions (`saveVaultContributionSql` + `contributeVault`).
   - `reserveBuybackBatchSql` locks cards in sorted ID order (`ORDER BY ci.card_instance_id ASC FOR UPDATE OF ci`) and rejects the entire batch atomically (`0 USDC` paid) if any card does not have `funding_source === 'REAL_USDC'`, `is_demo_sponsored === false`, `buyback_value_usdc > 0`, unexpired 7-day buyback window, and `ownership_state === 'OWNED'`.
@@ -104,10 +105,12 @@ Database triggers in `005_onchain_nft_schema.ts` and repo guards enforce invaria
   1. `POST /api/auth/nonce` issues a time-limited sign-in challenge nonce.
   2. `POST /api/auth/verify` verifies the wallet's `personal_sign` signature and returns a bearer token stored in `sealpack_wallet_sessions`.
 - **Middleware Enforcement (`server/src/index.ts`):**
-  - `requireWalletAuth(getTargetWallet, { allowAdminKey })`: verifies `Authorization: Bearer <token>` (`401 WALLET_AUTH_REQUIRED` if missing/invalid), verifies wallet match against request target wallet (`403 WALLET_MISMATCH`), or accepts `x-admin-key` when enabled.
+  - `requireWalletAuth(getTargetWallet, { allowAdminKey, allowPromoSession })`: verifies `Authorization: Bearer <token>` (`401 WALLET_AUTH_REQUIRED` if missing/invalid), verifies wallet match against request target wallet (`403 WALLET_MISMATCH`), optionally rejects Promo Pass sessions (`allowPromoSession: false` → `403 PROMO_SESSION_RESTRICTED` on Retention/Showcase/Deck Duel routes), or accepts `x-admin-key` when enabled.
   - `requireSponsoredAuth(getTargetWallet)`: when `req.body.demoSponsored` is true and `ALLOW_PUBLIC_SPONSORED_DEMO !== "true"` (default `false`), delegates to `requireWalletAuth` so anonymous callers cannot drain sponsored pools or mint cards freely.
-  - Creator/owner route checks: `POST /api/battles/:battleId/fill-bots` verifies caller is `battle.creatorWallet`; `POST /api/cards/:cardInstanceId/mint` verifies caller is `card.currentOwnerWallet`.
-- **Bounded Rate Limiters:** Separate sliding-window limiters protect auth routes (`30/min`), write routes (`60/min`), sponsored routes (`12/min`), and AI Scout streaming (`20/min`) using bounded insertion-order eviction (`maxKeys: 5000`).
+  - Creator/owner/admin route checks: `POST /api/battles/:battleId/fill-bots` verifies caller is `battle.creatorWallet`; `POST /api/cards/:cardInstanceId/mint` verifies caller is `card.currentOwnerWallet`; `GET /api/analytics/retention` requires an `SEALPACK_ADMIN_WALLETS` signer or `x-admin-key` (`403 ADMIN_WALLET_REQUIRED`).
+- **Bounded Rate Limiters & In-Memory Caches (Single-Instance Assumption):**
+  - Sliding-window limiters in `server/src/index.ts` use bounded `maxKeys: 5000` maps per process: `rateLimitAuth` (`20/min`), `rateLimitWrite` (`25/min`), `rateLimitScout` (`20/min`), `rateLimitDailyClaim` (`10/min`), `rateLimitDuelPlay` (`15/min`), `rateLimitRead` (`90/min`), and `rateLimitSponsored` (`6/min` per IP).
+  - Read caches (`retentionCache` `60s` TTL and `duelStandingsCache` `30s` TTL, max 64 keys with Ranked settlement invalidation) are also stored in-memory per process. Horizontal autoscaling (>1 API instance) requires backing rate limits and caches with Redis before scaling out.
 
 ---
 
@@ -139,3 +142,26 @@ SealPack eliminates hardcoded chain/explorer/Walrus constants from frontend code
 1. **Isolated Server Contexts (`NetworkRuntimeContext`):** `createApp()` maintains dedicated, non-overlapping `testnet` (`5042002`) and `mainnet` (`5042`) service graphs (`ArcUsdcService`, `MorseWalrusService`, `ArcSlabNftService`, `SealPackStore`, `WalletAuthService`), reading separate env vars (`ARC_TESTNET_*` / `TESTNET_DATABASE_URL` vs `ARC_MAINNET_*` / `MAINNET_DATABASE_URL`) so Mainnet never falls back to Testnet RPCs, keys, or databases.
 2. **Mainnet Security Audit Gate (`SEALPACK_MAINNET_ENABLED=false`):** Mainnet remains disabled behind `SEALPACK_MAINNET_ENABLED=false` (`503 MAINNET_COMING_SOON` + `Soon` UI badge) until external third-party audit and Mainnet multisig role separation (`DEFAULT_ADMIN_ROLE` / `vaultCustodian` multisig vs isolated `RELAYER_ROLE` / `PAUSER_ROLE`) are completed. Additionally, `demoSponsored: true` is unconditionally blocked on Mainnet (`403 MAINNET_SPONSORED_DISABLED`).
 3. **Walrus Mainnet Commitment Support:** Because Walrus Mainnet Seal servers are commercial, `MorseWalrusService` automatically supports both Mysten `MAINNET_SEAL_COMMITTEE` (when `MORSE_MAINNET_SEAL_API_KEY` is supplied) and trustless public SHA-256 commitment pre-seals (`addEntryFromBytes`) paired with configurable `uploadRelay` tips (`MORSE_MAINNET_UPLOAD_RELAY_URL`).
+
+---
+
+## 9. Retention Foundation (Migrations `012`–`013`)
+
+- **Atomic DDL + Cumulative Seed (`server/src/db/migrations/index.ts`):** `runSchemaAndSeedMigrations()` executes DDL migrations (`001`–`014`) and cumulative catalog/mission/cosmetic seed rows inside one advisory-locked PostgreSQL transaction (`DDL_ADVISORY_LOCK_KEY`), preventing schema-without-seed partial states on mid-flight disconnects.
+- **Daily Capsule (`sealpack_daily_claims`, `sealpack_daily_streaks`):** `claimDailyFreePackSql` serializes per wallet via `pg_advisory_xact_lock`, derives UTC reset boundaries on Postgres (`NOW() AT TIME ZONE 'UTC'`), enforces 1 claim per UTC day + `Idempotency-Key` replay/`409` conflict semantics, and draws from the `daily_capsule` catalog (`FREE_DAILY`) via server CSPRNG (`offchain_promo_csprng:<claimId>`). UI surfaces explicitly label Daily Capsule pulls as **Off-chain Promo Distribution** (never Walrus pre-sealed proofs).
+- **Opt-In Collector Showcase (`sealpack_collector_profiles`) & Read Privacy:** Profiles default to private (`is_public = FALSE`) with DB `CHECK` constraints on `display_name`, `bio`, and `featured_card_ids` (`<= 3` items), re-filter `OWNED` ownership on read, and `GET /api/progression/:wallet` performs zero DB writes.
+- **Cohort Retention Telemetry (`GET /api/analytics/retention`):** Admin-only, 60s cached query computing exact UTC D1/D7 cohorts with explicit denominators (`d1EligibleWallets`, `d7EligibleWallets`), Hold Ratio including `WITHDRAWN` / `BUYBACK_PENDING` / `TRADE_PENDING`, and Gift Pack spend attributed strictly to senders.
+
+---
+
+## 10. 3-Slab Deck Duel (`deck_duel_v2`, Migration `014`)
+
+- **Separate Collection-Strategy Domain:** Deck Duel introduces 3 dedicated tables (`sealpack_duel_decks`, `sealpack_duel_standings`, `sealpack_duels`) with full rollback support (`MIGRATION_014_DOWN_SQL`), zero USDC flows, and snapshot-based settlement that leaves Pack Battles, Buyback, P2P Escrow, and ERC-721 custody state machines intact.
+- **Pure Deterministic Engine (`server/src/services/deckDuelEngine.ts`):** Integer-only ruleset across all 57 cards (symmetric `19 Spark / 19 Nova / 19 Sovereign` and `7/7/7` high-star distribution):
+  - **Deck Rules:** Exactly 3 distinct `card_instance_id`s and `card_definition_id`s, total `<= 10★` star budget, `FREE_DAILY` permitted up to `3/3` (`SPONSORED_DEMO` and `HOUSE_BOT` blocked). Starter Loaner decks are restricted strictly to `PRACTICE` (`0` XP, `0` Rating, `0` Mission progress, enforced at engine, API, and Postgres `chk_duels_loaner_practice_only` levels).
+  - **Combat Balance:** Slot roles (`Vanguard`, `Tactician`, `Anchor`), **Low-Card-Only Matchup-Relative Underdog** bonus (`min(2 * (opponentStars - myStars), 4)` granted strictly to Common/Uncommon slabs when facing higher-star decks), Binder Mastery scaling, Synergy, Faction multipliers, and a 4-tier deterministic tie-breaker.
+- **Concurrency, Offer Security & Anti-Farming (`server/src/db/deckDuelSqlRepo.ts`):**
+  - **Lock Ordering:** Acquires `card_instance_id ASC FOR SHARE` locks inside settlement transactions and revalidates current `OWNED` custody atomically — verified deadlock-free on Neon PostgreSQL against concurrent reciprocal Alice↔Bob matches, Instant Buyback, P2P Trade escrow, and ERC-721 Withdrawals (`D6`).
+  - **Match-Offer Signing & Cooldowns:** `GET /api/duels/opponents` requires `is_defense_eligible = TRUE` (explicit consent, default `FALSE`, decoupled from Public Showcase) and reveals **Partial Intel** (Lane 1 only; zero FMV/salt/private metadata). Tokens are HMAC-SHA256 signed with a domain-separated `DECK_DUEL_OFFER_SECRET` (fails closed if unset when `NODE_ENV=production`), single-use consumed in `sealpack_duels`, protected by `Idempotency-Key` replay/`409` conflict, and paired with a deck-hash-independent daily cooldown `(season_id, challenger_wallet, defender_wallet, play_day_utc)`.
+  - **Seasonal Challenger Rating & XP Caps:** Only Challengers gain/lose rating (`5` settled Ranked matches/day cap; House Bot rating clamped at `1100` storing `actualDelta`), and Match XP caps at `3` settled Ranked matches/day (counted by settled Ranked rows, never `xp_awarded > 0`).
+- **Honest Verification Semantics:** `GET /api/duels/:duelId/verify` performs **Replay Consistency Verification** — recomputing `resolveDeckDuelV2` and SHA-256 over the canonical UTF-8 snapshot and combat log under `rulesVersion = "deck_duel_v2"`. It verifies deterministic consistency between stored snapshot, log, and digest, and explicitly does **not** claim trustless provable fairness or tamper-proof DB storage (future staked tournaments require external commit-reveal or Walrus anchoring).
