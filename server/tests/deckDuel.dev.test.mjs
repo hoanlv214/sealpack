@@ -1094,6 +1094,7 @@ describe("SealPack Phase 3B — 3-Slab Deck Duel Real PostgreSQL DEV Suite", () 
       ripThreeDistinctCards(store, p2pCounterparty),
     ]);
     await withTx((c) => saveDuelDeckSql(c, { wallet: p2pWallet, cardInstanceIds: p2pCards.map((p) => p.pullId) }));
+    await withTx((c) => setDefenseConsentSql(c, { wallet: p2pWallet, enabled: true }));
     const cpDeck = await withTx((c) =>
       saveDuelDeckSql(c, { wallet: p2pCounterparty, cardInstanceIds: cpCards.map((p) => p.pullId) }),
     );
@@ -1157,7 +1158,10 @@ describe("SealPack Phase 3B — 3-Slab Deck Duel Real PostgreSQL DEV Suite", () 
       (err) => err instanceof DeckDuelError && err.code === "CHALLENGER_DECK_INVALIDATED",
     );
 
-    await withTx((c) => setDefenseConsentSql(c, { wallet: p2pWallet, enabled: true }));
+    await assert.rejects(
+      () => withTx((c) => setDefenseConsentSql(c, { wallet: p2pWallet, enabled: true })),
+      (err) => err instanceof DeckDuelError && err.code === "CHALLENGER_DECK_INVALIDATED",
+    );
     const p2pDeckSaved = await getMyDuelDeckSql(dbPool, p2pWallet);
     const cpTokToStaleDef = signMatchOfferToken(
       {

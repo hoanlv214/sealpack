@@ -628,10 +628,32 @@ describe("Deck Duel v2 Engine (Phase 3A)", () => {
     expect(verifyReplayConsistency({ ...golden, outcome: "DRAW" }).consistent).toBe(false);
     expect(verifyReplayConsistency({ ...golden, tieBreakerUsed: "TOTAL_POWER" }).consistent).toBe(false);
     expect(verifyReplayConsistency({ ...golden, rulesVersion: "deck_duel_v999" }).consistent).toBe(false);
+    // Prototype-chain rulesVersion names must NOT resolve as engine runners
+    expect(verifyReplayConsistency({ ...golden, rulesVersion: "toString" }).consistent).toBe(false);
+    expect(verifyReplayConsistency({ ...golden, rulesVersion: "constructor" }).consistent).toBe(false);
 
     const tamperedLog = structuredClone(golden.combatLog);
     tamperedLog.challengerTotalPower += 1;
     expect(verifyReplayConsistency({ ...golden, combatLog: tamperedLog }).consistent).toBe(false);
+
+    // Non-serializable combatLog must return structured failure cleanly rather than throwing
+    const circularLog = structuredClone(golden.combatLog) as unknown as Record<string, unknown>;
+    circularLog.selfRef = circularLog;
+    const malformedRes = verifyReplayConsistency({
+      ...golden,
+      combatLog: circularLog as unknown as typeof golden.combatLog,
+    });
+    expect(malformedRes.consistent).toBe(false);
+    expect(malformedRes.reason).toContain("INVALID_COMBAT_LOG");
+
+    // Injected extra/non-canonical fields in inputSnapshot must fail INPUT_SNAPSHOT_MISMATCH
+    const tamperedExtraSnap = {
+      ...structuredClone(golden.inputSnapshot),
+      injectedAuditField: "tamper",
+    } as unknown as typeof golden.inputSnapshot;
+    const extraFieldRes = verifyReplayConsistency({ ...golden, inputSnapshot: tamperedExtraSnap });
+    expect(extraFieldRes.consistent).toBe(false);
+    expect(extraFieldRes.reason).toContain("INPUT_SNAPSHOT_MISMATCH");
 
     const tamperedSnapshot = structuredClone(golden.inputSnapshot);
     tamperedSnapshot.challenger.cards[0].binderMasteryBonus = 6;

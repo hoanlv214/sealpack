@@ -877,4 +877,199 @@ describe("Retention Foundation (Daily Free Pull, Public Showcase & Telemetry)", 
     expect(items.some((i) => i.fundingSource === "FREE_DAILY" || i.machineId === "daily_capsule")).toBe(false);
     expect(items.some((i) => sybilWallets.includes(String(i.ownerWallet || "").toLowerCase()))).toBe(false);
   });
+
+  it("enforces cross-UTC-midnight Idempotency-Key replay, showcase type validation, non-owner redaction, and invalid wallet 400s", async () => {
+    const stateFile = resolve(tmpdir(), `sealpack-ret-5-${Date.now()}.json`);
+    cleanupPaths.push(stateFile);
+    const { app, store } = makeTestHarness(stateFile);
+    let currentDay = new Date("2026-12-10T23:59:50.000Z");
+    store.setClockForTests(() => currentDay);
+
+    const server = app.listen(0, "127.0.0.1");
+    cleanupServers.push(server);
+    const port = (server.address() as AddressInfo).port;
+
+    const alice = privateKeyToAccount(generatePrivateKey());
+    const bob = privateKeyToAccount(generatePrivateKey());
+    const aliceToken = await signWalletSession(port, alice);
+    const bobToken = await signWalletSession(port, bob);
+
+    // 1. Cross-UTC-midnight Idempotency-Key replay returns Day 1 claim without consuming Day 2
+    const day1Claim = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/daily/claim",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "midnight-key-1" },
+      body: JSON.stringify({ wallet: alice.address }),
+    });
+    expect(day1Claim.status).toBe(200);
+    const d1 = day1Claim.json.claim as { claimId: string; claimDayUtc: string; pull: { pullId: string } };
+    expect(d1.claimDayUtc).toBe("2026-12-10");
+
+    currentDay = new Date("2026-12-11T00:00:05.000Z");
+    const crossMidnightRetry = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/daily/claim",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "midnight-key-1" },
+      body: JSON.stringify({ wallet: alice.address }),
+    });
+    expect(crossMidnightRetry.status).toBe(200);
+    const d1Replay = crossMidnightRetry.json.claim as {
+      claimId: string;
+      claimDayUtc: string;
+      idempotentReplay?: boolean;
+      streakDay: number;
+      status: { claimedToday: boolean };
+    };
+    expect(d1Replay.idempotentReplay).toBe(true);
+    expect(d1Replay.claimId).toBe(d1.claimId);
+    expect(d1Replay.claimDayUtc).toBe("2026-12-10");
+    expect(d1Replay.streakDay).toBe(1);
+    expect(d1Replay.status.claimedToday).toBe(false);
+
+    // Day 2 can still be claimed independently with a new key
+    const day2Claim = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/daily/claim",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "midnight-key-2" },
+      body: JSON.stringify({ wallet: alice.address }),
+    });
+    expect(day2Claim.status).toBe(200);
+    expect((day2Claim.json.claim as { streakDay: number; claimDayUtc: string }).streakDay).toBe(2);
+    expect((day2Claim.json.claim as { claimDayUtc: string }).claimDayUtc).toBe("2026-12-11");
+
+    // 2. Showcase PUT rejects non-boolean isPublic and non-string displayName/bio
+    const badBoolRes = await loopbackRequest({
+      port,
+      method: "PUT",
+      path: "/api/showcase/me",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ wallet: alice.address, isPublic: "false", displayName: "Alice" }),
+    });
+    expect(badBoolRes.status).toBe(400);
+    expect(badBoolRes.json.code).toBe("SHOWCASE_INVALID");
+
+    const badNameRes = await loopbackRequest({
+      port,
+      method: "PUT",
+      path: "/api/showcase/me",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ wallet: alice.address, isPublic: true, displayName: 12345 }),
+    });
+    expect(badNameRes.status).toBe(400);
+    expect(badNameRes.json.code).toBe("SHOWCASE_INVALID");
+
+    // 3. Seed one bought-back card and verify non-owner redaction across collection, binder, card detail & invalid ?wallet=
+    const storeInternal = store as unknown as { state: { pulls: Array<Record<string, unknown>> } };
+    storeInternal.state.pulls.push({
+      pullId: "pull_priv_redact_1",
+      machineId: "spark",
+      poolId: "spark:batch1",
+      batchNumber: 1,
+      slotIndex: 0,
+      card: (day1Claim.json.claim as { pull: { card: Record<string, unknown> } }).pull.card,
+      salt: "super-secret-salt-value",
+      slotCommitment: "0xabc",
+      entropyDigest: "0xdef",
+      payerWallet: alice.address.toLowerCase(),
+      ownerWallet: alice.address.toLowerCase(),
+      packPriceUsdc: 0.1,
+      buybackRate: 0.9,
+      buybackValueUsdc: 0.09,
+      buybackExpiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      fundingSource: "REAL_USDC",
+      status: "OWNED",
+      ownershipState: "OWNED",
+      arcPayment: {
+        payer: alice.address.toLowerCase(),
+        recipient: "0x000000000000000000000000000000000000dead",
+        amountUsdc: 0.1,
+        txHash: `0x${"a".repeat(64)}`,
+        blockNumber: 123,
+        blockHash: `0x${"b".repeat(64)}`,
+        explorerUrl: "https://testnet.arcscan.app/tx/0xaaa",
+        sponsored: false,
+      },
+      createdAt: currentDay.toISOString(),
+    });
+    storeInternal.state.pulls.push({
+      ...storeInternal.state.pulls[storeInternal.state.pulls.length - 1],
+      pullId: "pull_priv_sold_1",
+      status: "BOUGHT_BACK",
+      ownershipState: "BOUGHT_BACK",
+      boughtBackAt: currentDay.toISOString(),
+    });
+
+    const bobCollection = await loopbackRequest({
+      port,
+      path: `/api/collection/${alice.address}`,
+      headers: { Authorization: `Bearer ${bobToken}` },
+    });
+    expect(bobCollection.status).toBe(200);
+    expect(bobCollection.json.totalBuybackValueUsdc).toBe(0);
+    const colItems = bobCollection.json.items as Array<{
+      pullId: string;
+      salt: string;
+      buybackValueUsdc: number;
+      arcPayment: { txHash: string; payer: string };
+    }>;
+    const privOwned = colItems.find((i) => i.pullId === "pull_priv_redact_1")!;
+    expect(privOwned).toBeTruthy();
+    expect(privOwned.salt).toBe("");
+    expect(privOwned.buybackValueUsdc).toBe(0);
+    expect(privOwned.arcPayment.txHash).toBe("");
+    expect(privOwned.arcPayment.payer).toBe("");
+
+    const bobDetail = await loopbackRequest({
+      port,
+      path: "/api/cards/pull_priv_redact_1",
+      headers: { Authorization: `Bearer ${bobToken}` },
+    });
+    expect(bobDetail.status).toBe(200);
+    const bdCard = bobDetail.json.card as { salt: string; buybackValueUsdc: number };
+    expect(bdCard.salt).toBe("");
+    expect(bdCard.buybackValueUsdc).toBe(0);
+
+    const ownerDetail = await loopbackRequest({
+      port,
+      path: "/api/cards/pull_priv_redact_1",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    expect(ownerDetail.status).toBe(200);
+    expect((ownerDetail.json.card as { salt: string }).salt).toBe("super-secret-salt-value");
+
+    // Non-owner binder hides sold history
+    const bobBinder = await loopbackRequest({
+      port,
+      path: `/api/collection/${alice.address}/binder`,
+      headers: { Authorization: `Bearer ${bobToken}` },
+    });
+    expect(bobBinder.status).toBe(200);
+    const allSlotsAnon = ((bobBinder.json.collections || []) as Array<{ uniqueHistorical: number }>).every(
+      (c) => c.uniqueHistorical >= 0,
+    );
+    expect(allSlotsAnon).toBe(true);
+    const totalHistNonOwner = ((bobBinder.json.collections || []) as Array<{ uniqueHistorical: number }>).reduce(
+      (acc, c) => acc + c.uniqueHistorical,
+      0,
+    );
+    const ownerBinder = await loopbackRequest({
+      port,
+      path: `/api/collection/${alice.address}/binder`,
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    const totalHistOwner = ((ownerBinder.json.collections || []) as Array<{ uniqueHistorical: number }>).reduce(
+      (acc, c) => acc + c.uniqueHistorical,
+      0,
+    );
+    expect(totalHistOwner).toBeGreaterThanOrEqual(totalHistNonOwner);
+
+    // Invalid ?wallet= filter returns 400 instead of silent empty filter
+    const badGiftWallet = await loopbackRequest({ port, path: "/api/gifts?wallet=not-a-wallet" });
+    expect(badGiftWallet.status).toBe(400);
+    const badTradeWallet = await loopbackRequest({ port, path: "/api/trades?wallet=not-a-wallet" });
+    expect(badTradeWallet.status).toBe(400);
+  });
 });

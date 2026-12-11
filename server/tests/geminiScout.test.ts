@@ -17,6 +17,7 @@ import { canonicalJson, sha256Hex, type WalrusSealAnchor } from "../src/services
 import {
   computeMachineEvReport,
   evaluateSlabHoldVsBuyback,
+  getCollectorPortfolioReport,
   getGrailVaultReport,
   verifyPullProofReport,
 } from "../src/services/scoutAnalytics.js";
@@ -363,6 +364,30 @@ describe("AI Pack Scout & Gemini Interactions Suite", () => {
     expect(slabEval.data.pullId).toBe(rip.pull.pullId);
     expect(slabEval.data.buybackEligible).toBe(true);
     expect(slabEval.data.buybackValueUsdc).toBe(rip.pull.buybackValueUsdc);
+
+    // Claim FREE_DAILY slab and confirm Scout isolates it from sell/milestones & marks offchainPromo cleanly
+    const dailyClaim = await store.claimDailyFreePack(player, new Date("2026-12-10T12:00:00.000Z"));
+    const portfolio = await getCollectorPortfolioReport(store, player);
+    const summaryArr = portfolio.data.setBinderSummary as Array<{
+      collectionId: string;
+      nextMilestonePct: number | null;
+      duplicateOwnedCount: number;
+      safeToSellDuplicates: unknown[];
+    }>;
+    const dailySet = summaryArr.find((s) => s.collectionId === "daily_capsule");
+    expect(dailySet).toBeTruthy();
+    expect(dailySet!.nextMilestonePct).toBeNull();
+    expect(dailySet!.duplicateOwnedCount).toBe(0);
+    expect(dailySet!.safeToSellDuplicates).toEqual([]);
+
+    const dailyProof = await verifyPullProofReport(store, dailyClaim.pull.pullId, player);
+    expect(dailyProof.data.offchainPromo).toBe(true);
+    expect(dailyProof.factCard.metrics.some((m) => m.value === "OFF-CHAIN PROMO")).toBe(true);
+
+    const dailyEval = await evaluateSlabHoldVsBuyback(store, dailyClaim.pull.pullId);
+    expect(dailyEval.data.fundingSource).toBe("FREE_DAILY");
+    expect(dailyEval.data.buybackEligible).toBe(false);
+    expect(dailyEval.data.wouldDropSetCompletion).toBe(false);
   });
 
   it("4. Streams multi-round Gemini Interactions API with parallel function calls, re-specified tools, and read-only enforcement", async () => {

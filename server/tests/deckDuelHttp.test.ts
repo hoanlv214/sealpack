@@ -964,6 +964,173 @@ describe("Phase 3C — 3-Slab Deck Duel HTTP Integration", () => {
     expect(playInvalidated.json.code).toBe("CHALLENGER_DECK_INVALIDATED");
   });
 
+  it("enforces season allowlist, PRACTICE prerequisites, stale botSeed rejection, consent on invalid decks, and zero-stat standings exclusion", async () => {
+    const stateFile = resolve(tmpdir(), `sealpack-dd-hardening-${Date.now()}.json`);
+    cleanupPaths.push(stateFile);
+    const { app, store } = makeTestHarness(stateFile);
+    let currentNow = new Date("2026-12-06T10:00:00.000Z");
+    store.setClockForTests(() => currentNow);
+
+    const server = app.listen(0, "127.0.0.1");
+    cleanupServers.push(server);
+    const port = (server.address() as AddressInfo).port;
+
+    const alice = privateKeyToAccount(generatePrivateKey());
+    const bob = privateKeyToAccount(generatePrivateKey());
+    const carol = privateKeyToAccount(generatePrivateKey());
+    const aliceToken = await signWalletSession(port, alice);
+    const bobToken = await signWalletSession(port, bob);
+    const carolToken = await signWalletSession(port, carol);
+
+    const aliceCards = await seedPaidDeckCards(port, alice.address, aliceToken);
+    const bobCards = await seedThreeDailyCards(port, bob.address, bobToken, (d) => {
+      currentNow = d;
+    }, 3);
+
+    await loopbackRequest({
+      port,
+      method: "PUT",
+      path: "/api/duels/deck",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ wallet: alice.address, cardInstanceIds: aliceCards.map((p) => p.pullId) }),
+    });
+    await loopbackRequest({
+      port,
+      method: "PUT",
+      path: "/api/duels/deck",
+      headers: { Authorization: `Bearer ${bobToken}` },
+      body: JSON.stringify({ wallet: bob.address, cardInstanceIds: bobCards.map((p) => p.pullId) }),
+    });
+
+    // 1. Inactive season rejected on opponents & play
+    const badSeasonOpps = await loopbackRequest({
+      port,
+      path: "/api/duels/opponents?seasonId=S99",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    expect(badSeasonOpps.status).toBe(400);
+
+    const badSeasonPlay = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/duels/play",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "bad-season-1" },
+      body: JSON.stringify({ wallet: alice.address, mode: "PRACTICE", usesLoaner: true, seasonId: "S99" }),
+    });
+    expect(badSeasonPlay.status).toBe(400);
+
+    // 2. PRACTICE vs human without defense consent OR without prior same-day RANKED_PVP fails with unified 403
+    const pracNonConsented = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/duels/play",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "prac-nonconsent-1" },
+      body: JSON.stringify({ wallet: alice.address, mode: "PRACTICE", defenderWallet: bob.address }),
+    });
+    const pracMissingWallet = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/duels/play",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "prac-missing-1" },
+      body: JSON.stringify({ wallet: alice.address, mode: "PRACTICE", defenderWallet: carol.address }),
+    });
+    expect(pracNonConsented.status).toBe(403);
+    expect(pracMissingWallet.status).toBe(403);
+    expect(pracNonConsented.json.code).toBe(pracMissingWallet.json.code);
+
+    // Even once Bob opts in, Alice still gets 403 PRACTICE_REQUIRES_RANKED_FIRST until she plays RANKED_PVP first
+    await loopbackRequest({
+      port,
+      method: "PUT",
+      path: "/api/duels/defense-consent",
+      headers: { Authorization: `Bearer ${bobToken}` },
+      body: JSON.stringify({ wallet: bob.address, enabled: true }),
+    });
+    const pracBeforeRanked = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/duels/play",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "prac-before-ranked-1" },
+      body: JSON.stringify({ wallet: alice.address, mode: "PRACTICE", defenderWallet: bob.address }),
+    });
+    expect(pracBeforeRanked.status).toBe(403);
+    expect(pracBeforeRanked.json.code).toBe("PRACTICE_REQUIRES_RANKED_FIRST");
+
+    // 3. Stale Ranked Bot offer rejection after playing a Bot duel
+    const oppsBefore = await loopbackRequest({
+      port,
+      path: "/api/duels/opponents",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    const staleBotOffer = (oppsBefore.json.opponents as Array<{ mode: string; matchOfferToken: string }>).find(
+      (o) => o.mode === "RANKED_BOT",
+    )!;
+    const oppsFresh = await loopbackRequest({
+      port,
+      path: "/api/duels/opponents",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    const freshBotOffer = (oppsFresh.json.opponents as Array<{ mode: string; matchOfferToken: string }>).find(
+      (o) => o.mode === "RANKED_BOT",
+    )!;
+    const botPlay1 = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/duels/play",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "bot-seq-1" },
+      body: JSON.stringify({ wallet: alice.address, mode: "RANKED", matchOfferToken: freshBotOffer.matchOfferToken }),
+    });
+    expect(botPlay1.status).toBe(200);
+
+    const botPlayStale = await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/duels/play",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Idempotency-Key": "bot-seq-stale" },
+      body: JSON.stringify({ wallet: alice.address, mode: "RANKED", matchOfferToken: staleBotOffer.matchOfferToken }),
+    });
+    expect(botPlayStale.status).toBe(409);
+
+    // 4. Practice-only participant Carol NEVER appears in Ranked standings
+    await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/duels/play",
+      headers: { Authorization: `Bearer ${carolToken}`, "Idempotency-Key": "carol-prac-only" },
+      body: JSON.stringify({ wallet: carol.address, mode: "PRACTICE", usesLoaner: true }),
+    });
+    const stRes = await loopbackRequest({ port, path: "/api/duels/standings?seasonId=S1" });
+    expect(stRes.status).toBe(200);
+    const stWallets = (stRes.json.standings as Array<{ wallet: string }>).map((s) => s.wallet);
+    expect(stWallets).toContain(alice.address.toLowerCase());
+    expect(stWallets).not.toContain(carol.address.toLowerCase());
+
+    // 5. Enabling defense-consent after deck invalidation (buyback) is rejected
+    await loopbackRequest({
+      port,
+      method: "PUT",
+      path: "/api/duels/defense-consent",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ wallet: alice.address, enabled: false }),
+    });
+    await loopbackRequest({
+      port,
+      method: "POST",
+      path: "/api/pulls/buyback-batch",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ pullIds: [aliceCards[0].pullId], playerWallet: alice.address }),
+    });
+    const badConsent = await loopbackRequest({
+      port,
+      method: "PUT",
+      path: "/api/duels/defense-consent",
+      headers: { Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ wallet: alice.address, enabled: true }),
+    });
+    expect(badConsent.status).toBe(409);
+    expect(badConsent.json.code).toBe("CHALLENGER_DECK_INVALIDATED");
+  });
+
   it("enforces rateLimitDuelPlay (429 after 15 requests/min on POST /api/duels/play)", async () => {
     const stateFile = resolve(tmpdir(), `sealpack-dd-rl-${Date.now()}.json`);
     cleanupPaths.push(stateFile);

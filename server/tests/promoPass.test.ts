@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   getNetworkConfig,
+  parseAdminWallets,
   parsePromoPassCodes,
   type NetworkId,
   type NetworkRuntimeConfig,
@@ -724,5 +725,159 @@ describe("Testnet Promo Code Pass Auth & Isolation Suite", () => {
 
     const cfgAfterRevoke = JSON.parse((await loopbackRequest({ port, path: "/api/config" })).text);
     expect(cfgAfterRevoke.networks.testnet.ready.promoPassEnabled).toBe(false);
+  });
+
+  it("parses SEALPACK_ADMIN_WALLETS cleanly across quotes, spaces, and semicolons", () => {
+    const target = "0xb40971a5d88f31c7b8d88bf93f7d044f1383bf01";
+    const other = "0x1111111111111111111111111111111111111111";
+    expect(parseAdminWallets(`"${target}"`)).toEqual([target]);
+    expect(parseAdminWallets(` '${target.toUpperCase()}' ;  "${other}",invalid `)).toEqual([
+      target,
+      other,
+    ]);
+  });
+
+  it("supports batch random promo code creation by quantity (CREATE_PROMO_CODES_BATCH) with tamper & bounds enforcement", async () => {
+    const adminAccount = privateKeyToAccount(
+      "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    );
+    const testnetState = resolve(tmpdir(), `sealpack-batch-t-${Date.now()}.json`);
+    const mainnetState = resolve(tmpdir(), `sealpack-batch-m-${Date.now()}.json`);
+    tempFiles.push(testnetState, mainnetState);
+
+    const testnetCtx = makePromoContext("testnet", testnetState, {
+      promoPassCodes: [],
+      adminWallets: [adminAccount.address.toLowerCase()],
+    });
+    const mainnetCtx = makePromoContext("mainnet", mainnetState, {
+      promoPassCodes: [],
+      adminWallets: [adminAccount.address.toLowerCase()],
+    });
+
+    const { app } = createApp({
+      defaultNetwork: "testnet",
+      requireWalletAuth: true,
+      networkContexts: { testnet: testnetCtx, mainnet: mainnetCtx },
+    });
+
+    const server = app.listen(0, "127.0.0.1");
+    servers.push(server);
+    const port = (server.address() as AddressInfo).port;
+
+    // 1. Out-of-range batch quantity fails cleanly (0 and 101 -> 400)
+    for (const badQty of [0, 101]) {
+      const badRes = await loopbackRequest({
+        port,
+        path: "/api/admin/promo-codes/challenge",
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          wallet: adminAccount.address,
+          action: "CREATE_PROMO_CODES_BATCH",
+          quantity: badQty,
+          prefix: "ARC",
+          maxUses: 5,
+        }),
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // 2. Request challenge for 10 random codes with prefix ARC & 5 maxUses
+    const challRes = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes/challenge",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        wallet: adminAccount.address,
+        action: "CREATE_PROMO_CODES_BATCH",
+        quantity: 10,
+        prefix: "ARC",
+        maxUses: 5,
+        expiresInHours: 48,
+      }),
+    });
+    expect(challRes.status).toBe(200);
+    const chall = JSON.parse(challRes.text);
+    expect(chall.summary).toBe("BATCH_QTY=10 PREFIX=ARC MAX_USES=5 EXPIRES=48H");
+    const sig = await adminAccount.signMessage({ message: chall.message });
+
+    // 3. Tampering signed quantity (10 -> 20) fails with 401
+    const tamperRes = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "CREATE_PROMO_CODES_BATCH",
+        quantity: 20,
+        prefix: "ARC",
+        maxUses: 5,
+        expiresInHours: 48,
+        wallet: adminAccount.address,
+        nonce: chall.nonce,
+        signature: sig,
+      }),
+    });
+    expect(tamperRes.status).toBe(401);
+
+    // 4. Fresh challenge -> submit exact signed batch -> creates 10 unique random codes
+    const challRes2 = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes/challenge",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        wallet: adminAccount.address,
+        action: "CREATE_PROMO_CODES_BATCH",
+        quantity: 10,
+        prefix: "ARC",
+        maxUses: 5,
+        expiresInHours: 48,
+      }),
+    });
+    const chall2 = JSON.parse(challRes2.text);
+    const sig2 = await adminAccount.signMessage({ message: chall2.message });
+
+    const createRes = await loopbackRequest({
+      port,
+      path: "/api/admin/promo-codes",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "CREATE_PROMO_CODES_BATCH",
+        quantity: 10,
+        prefix: "ARC",
+        maxUses: 5,
+        expiresInHours: 48,
+        note: "Batch QA",
+        wallet: adminAccount.address,
+        nonce: chall2.nonce,
+        signature: sig2,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = JSON.parse(createRes.text);
+    expect(created.count).toBe(10);
+    expect(Array.isArray(created.plainCodes)).toBe(true);
+    expect(created.plainCodes).toHaveLength(10);
+    expect(created.promoCodes).toHaveLength(10);
+    expect(new Set(created.plainCodes).size).toBe(10);
+    for (const c of created.plainCodes as string[]) {
+      expect(c).toMatch(/^ARC-[A-Z2-9]{8}$/);
+    }
+
+    // 5. Generated code can be redeemed immediately into a Promo Pass session
+    const redeemRes = await loopbackRequest({
+      port,
+      path: "/api/auth/promo",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: created.plainCodes[4] }),
+    });
+    expect(redeemRes.status).toBe(200);
+    const redeemed = JSON.parse(redeemRes.text);
+    expect(redeemed.authMode).toBe("promo");
+    expect(redeemed.promoMaxUses).toBe(5);
   });
 });
