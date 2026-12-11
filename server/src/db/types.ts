@@ -2,6 +2,8 @@ import type { CardTemplate, RarityTier } from "../catalog/cards.js";
 import type { CollectionScoreBreakdown, LevelProgressInfo } from "../services/progression.js";
 import type { WalrusSealAnchor } from "../services/poolEngine.js";
 import type { PullRecord } from "../services/store.js";
+import type { PaginationMetaDTO } from "./pagination.js";
+export type { PaginationMetaDTO };
 
 export type OwnershipState =
   | "OWNED"
@@ -340,6 +342,39 @@ export interface LeaderboardResponseDTO {
   totalCollectors: number;
   entries: LeaderboardEntryDTO[];
   viewerEntry: LeaderboardEntryDTO | null;
+  viewerPage?: number | null;
+  pagination?: PaginationMetaDTO;
+}
+
+export type CollectionFilterStatus = "ALL" | "OWNED" | "BOUGHT_BACK";
+export type CollectionSetFilter = "all" | "spark" | "nova" | "sovereign" | "daily_capsule";
+export type CollectionSortBy = "newest" | "fmv-desc" | "fmv-asc";
+
+export interface CollectionSetCountsDTO {
+  all: number;
+  spark: number;
+  nova: number;
+  sovereign: number;
+  daily_capsule: number;
+}
+
+export interface CollectionStatusCountsDTO {
+  all: number;
+  owned: number;
+  boughtBack: number;
+}
+
+export interface BattleCountsDTO {
+  all: number;
+  open: number;
+  settled: number;
+}
+
+export interface DuelDailySummaryDTO {
+  playDayUtc: string;
+  rankedSettledToday: number;
+  dailyXpDuelsRemaining: number;
+  dailyRatingDuelsRemaining: number;
 }
 
 export type GiftStatus = "PENDING" | "CLAIMED" | "OPENED" | "CANCELLED" | "EXPIRED" | "REFUNDED";
@@ -615,6 +650,7 @@ export interface DuelDeckDTO {
 export interface DuelStandingDTO {
   seasonId: string;
   wallet: string;
+  rank?: number;
   rating: number;
   peakRating: number;
   tier: "BRONZE" | "SILVER" | "GOLD" | "OBSIDIAN" | "SOVEREIGN";

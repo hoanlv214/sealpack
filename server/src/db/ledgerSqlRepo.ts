@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { getAllCollectionCardSeeds, P0_COLLECTIONS, type RarityTier } from "../catalog/cards.js";
+import { getAllCollectionCardSeeds, P0_COLLECTIONS, type MachineId, type RarityTier } from "../catalog/cards.js";
 import { CONFIG, getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { computeCardIndividualScoreV1, computeCollectionScoreV1 } from "../services/progression.js";
-import { canonicalJson, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
+import { canonicalJson, roundUsdc, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
 import { resolvePullFundingSource } from "../services/provenance.js";
 import type { PullRecord } from "../services/store.js";
 import type {
@@ -12,6 +12,11 @@ import type {
   CardFundingSource,
   CardInstanceDetailDTO,
   CardProofDTO,
+  CollectionFilterStatus,
+  CollectionSetCountsDTO,
+  CollectionSetFilter,
+  CollectionSortBy,
+  CollectionStatusCountsDTO,
   MintStatus,
   OwnershipEventDTO,
   OwnershipState,
@@ -946,8 +951,13 @@ export async function getPayoutSummarySql(pool: Pool, payoutId: string): Promise
   };
 }
 
-export async function getBinderDataSql(pool: Pool, wallet: string): Promise<BinderResponseDTO> {
+export async function getBinderDataSql(
+  pool: Pool,
+  wallet: string,
+  opts: { includeHistorical?: boolean } = {},
+): Promise<BinderResponseDTO> {
   const walletLower = wallet.trim().toLowerCase();
+  const includeHistorical = opts.includeHistorical !== false;
   const [colsRes, cardsRes, instRes] = await Promise.all([
     pool.query<{
       collection_id: string;
@@ -984,7 +994,11 @@ export async function getBinderDataSql(pool: Pool, wallet: string): Promise<Bind
       SELECT card_instance_id, collection_id, card_definition_id, rarity, ownership_state,
              current_owner_wallet, initial_owner_wallet, revealed_at
       FROM sealpack_card_instances
-      WHERE current_owner_wallet = $1 OR initial_owner_wallet = $1
+      WHERE ${
+        includeHistorical
+          ? "current_owner_wallet = $1 OR initial_owner_wallet = $1"
+          : "current_owner_wallet = $1 AND ownership_state = 'OWNED'"
+      }
       ORDER BY revealed_at DESC
       `,
       [walletLower],
@@ -1023,7 +1037,7 @@ export async function getBinderDataSql(pool: Pool, wallet: string): Promise<Bind
     let uniqueHistorical = 0;
     const slots = colCards.map((c) => {
       const ownedIds = ownedByDef.get(c.card_definition_id) || [];
-      const histIds = historicalByDef.get(c.card_definition_id) || [];
+      const histIds = includeHistorical ? historicalByDef.get(c.card_definition_id) || [] : [];
       if (histIds.length > 0) uniqueHistorical += 1;
       const status: "OWNED" | "PREVIOUSLY_OWNED" | "MISSING" =
         ownedIds.length > 0 ? "OWNED" : histIds.length > 0 ? "PREVIOUSLY_OWNED" : "MISSING";
@@ -1282,27 +1296,52 @@ export async function getCardDetailSql(
   };
 }
 
+interface WalletCardJoinRow {
+  card_instance_id: string;
+  current_owner_wallet: string | null;
+  ownership_state: OwnershipState;
+  mint_status: MintStatus;
+  buyback_value_usdc: string;
+  is_demo_sponsored: boolean;
+  funding_source: CardFundingSource;
+  bought_back_at: Date | string | null;
+  legacy_record: PullRecord;
+}
+
+function mapWalletCardRow(r: WalletCardJoinRow): PullRecord {
+  const mappedStatus: PullRecord["status"] =
+    r.ownership_state === "OWNED"
+      ? "OWNED"
+      : r.ownership_state === "BOUGHT_BACK"
+        ? "BOUGHT_BACK"
+        : r.ownership_state;
+  return {
+    ...r.legacy_record,
+    pullId: r.card_instance_id,
+    ownerWallet: r.current_owner_wallet || r.legacy_record.ownerWallet,
+    status: mappedStatus,
+    ownershipState: r.ownership_state,
+    mintStatus: r.mint_status,
+    buybackValueUsdc: Number(r.buyback_value_usdc),
+    isDemoSponsored: r.is_demo_sponsored,
+    fundingSource: r.funding_source,
+    boughtBackAt: iso(r.bought_back_at) ?? r.legacy_record.boughtBackAt,
+  };
+}
+
 /**
  * Authoritative wallet collection reader from sealpack_card_instances (#13).
  * Never suffers from the 500-row in-memory startup truncation.
  */
 export async function getWalletCollectionSql(pool: Pool, wallet: string): Promise<PullRecord[]> {
   const walletLower = wallet.trim().toLowerCase();
-  const res = await pool.query<{
-    card_instance_id: string;
-    current_owner_wallet: string | null;
-    ownership_state: OwnershipState;
-    buyback_value_usdc: string;
-    is_demo_sponsored: boolean;
-    funding_source: CardFundingSource;
-    bought_back_at: Date | string | null;
-    legacy_record: PullRecord;
-  }>(
+  const res = await pool.query<WalletCardJoinRow>(
     `
     SELECT
       ci.card_instance_id,
       ci.current_owner_wallet,
       ci.ownership_state,
+      ci.mint_status,
       ci.buyback_value_usdc::text,
       COALESCE(ci.is_demo_sponsored, FALSE) AS is_demo_sponsored,
       ci.funding_source,
@@ -1312,32 +1351,239 @@ export async function getWalletCollectionSql(pool: Pool, wallet: string): Promis
     JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
     WHERE ci.current_owner_wallet = $1
        OR (ci.ownership_state = 'BOUGHT_BACK' AND LOWER(sp.owner_wallet) = $1)
-    ORDER BY ci.revealed_at DESC
+    ORDER BY ci.revealed_at DESC, ci.card_instance_id DESC
     LIMIT 1000
     `,
     [walletLower],
   );
 
-  return res.rows.map((r) => {
-    const mappedStatus: PullRecord["status"] =
-      r.ownership_state === "OWNED"
-        ? "OWNED"
-        : r.ownership_state === "BOUGHT_BACK"
-          ? "BOUGHT_BACK"
-          : r.ownership_state;
-    const rec: PullRecord = {
-      ...r.legacy_record,
-      pullId: r.card_instance_id,
-      ownerWallet: r.current_owner_wallet || r.legacy_record.ownerWallet,
-      status: mappedStatus,
-      ownershipState: r.ownership_state,
-      buybackValueUsdc: Number(r.buyback_value_usdc),
-      isDemoSponsored: r.is_demo_sponsored,
-      fundingSource: r.funding_source,
-      boughtBackAt: iso(r.bought_back_at) ?? r.legacy_record.boughtBackAt,
-    };
-    return rec;
-  });
+  return res.rows.map(mapWalletCardRow);
+}
+
+export async function getWalletCollectionPagedSql(
+  pool: Pool,
+  params: {
+    wallet: string;
+    includeHistorical: boolean;
+    status?: CollectionFilterStatus;
+    set?: CollectionSetFilter;
+    rarity?: "all" | RarityTier;
+    sortBy?: CollectionSortBy;
+    limit: number;
+    offset: number;
+  },
+): Promise<{
+  wallet: string;
+  totalOwned: number;
+  totalItems: number;
+  totalPortfolioFmvUsdc: number;
+  totalBuybackValueUsdc: number;
+  setCounts: CollectionSetCountsDTO;
+  statusCounts: CollectionStatusCountsDTO;
+  filteredTotal: number;
+  items: PullRecord[];
+}> {
+  const walletLower = params.wallet.trim().toLowerCase();
+  const includeHistorical = params.includeHistorical;
+  const effectiveStatus: CollectionFilterStatus = !includeHistorical
+    ? "OWNED"
+    : params.status === "OWNED" || params.status === "BOUGHT_BACK"
+      ? params.status
+      : "ALL";
+  const setFilter: CollectionSetFilter =
+    params.set && params.set !== "all" ? params.set : "all";
+  const rarityFilter: "all" | RarityTier =
+    params.rarity && params.rarity !== "all" ? params.rarity : "all";
+  const safeLimit = Math.min(1000, Math.max(1, Math.floor(params.limit || 12)));
+  const safeOffset = Math.max(0, Math.floor(params.offset || 0));
+
+  const baseScopeSql = includeHistorical
+    ? `(ci.current_owner_wallet = $1 OR (ci.ownership_state = 'BOUGHT_BACK' AND LOWER(sp.owner_wallet) = $1))`
+    : `(ci.current_owner_wallet = $1 AND ci.ownership_state = 'OWNED')`;
+
+  const filterConds: string[] = [baseScopeSql];
+  const filterArgs: unknown[] = [walletLower];
+
+  if (effectiveStatus === "OWNED") {
+    filterConds.push(`(ci.current_owner_wallet = $1 AND ci.ownership_state = 'OWNED')`);
+  } else if (effectiveStatus === "BOUGHT_BACK") {
+    filterConds.push(`ci.ownership_state = 'BOUGHT_BACK'`);
+  }
+  if (setFilter !== "all") {
+    filterArgs.push(setFilter);
+    filterConds.push(`ci.machine_id = $${filterArgs.length}`);
+  }
+  if (rarityFilter !== "all") {
+    filterArgs.push(rarityFilter);
+    filterConds.push(`ci.rarity = $${filterArgs.length}`);
+  }
+
+  const filterWhere = filterConds.join(" AND ");
+  const orderSql =
+    params.sortBy === "fmv-desc"
+      ? "ci.fmv_usdc DESC, ci.revealed_at DESC, ci.card_instance_id DESC"
+      : params.sortBy === "fmv-asc"
+        ? "ci.fmv_usdc ASC, ci.revealed_at DESC, ci.card_instance_id DESC"
+        : "ci.revealed_at DESC, ci.card_instance_id DESC";
+
+  const pageArgs = [...filterArgs, safeLimit, safeOffset];
+  const limitParam = `$${filterArgs.length + 1}`;
+  const offsetParam = `$${filterArgs.length + 2}`;
+
+  const [summaryRes, filteredCountRes, pageRes] = await Promise.all([
+    pool.query<{
+      total_items: number;
+      total_owned: number;
+      total_bought_back: number;
+      total_portfolio_fmv_usdc: string | null;
+      total_buyback_value_usdc: string | null;
+      count_spark: number;
+      count_nova: number;
+      count_sovereign: number;
+      count_daily_capsule: number;
+    }>(
+      `
+      SELECT
+        COUNT(*)::int AS total_items,
+        COUNT(*) FILTER (WHERE ci.current_owner_wallet = $1 AND ci.ownership_state = 'OWNED')::int AS total_owned,
+        COUNT(*) FILTER (WHERE ci.ownership_state = 'BOUGHT_BACK')::int AS total_bought_back,
+        COALESCE(SUM(ci.fmv_usdc) FILTER (WHERE ci.current_owner_wallet = $1 AND ci.ownership_state = 'OWNED'), 0)::text AS total_portfolio_fmv_usdc,
+        ${
+          includeHistorical
+            ? `COALESCE(SUM(ci.buyback_value_usdc) FILTER (
+                WHERE ci.current_owner_wallet = $1
+                  AND ci.ownership_state = 'OWNED'
+                  AND ci.funding_source = 'REAL_USDC'
+                  AND COALESCE(ci.is_demo_sponsored, FALSE) = FALSE
+                  AND ci.buyback_value_usdc > 0
+              ), 0)::text`
+            : `'0'::text`
+        } AS total_buyback_value_usdc,
+        COUNT(*) FILTER (WHERE ci.machine_id = 'spark')::int AS count_spark,
+        COUNT(*) FILTER (WHERE ci.machine_id = 'nova')::int AS count_nova,
+        COUNT(*) FILTER (WHERE ci.machine_id = 'sovereign')::int AS count_sovereign,
+        COUNT(*) FILTER (WHERE ci.machine_id = 'daily_capsule')::int AS count_daily_capsule
+      FROM sealpack_card_instances ci
+      JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
+      WHERE ${baseScopeSql}
+      `,
+      [walletLower],
+    ),
+    pool.query<{ cnt: number }>(
+      `
+      SELECT COUNT(*)::int AS cnt
+      FROM sealpack_card_instances ci
+      JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
+      WHERE ${filterWhere}
+      `,
+      filterArgs,
+    ),
+    pool.query<WalletCardJoinRow>(
+      `
+      SELECT
+        ci.card_instance_id,
+        ci.current_owner_wallet,
+        ci.ownership_state,
+        ci.mint_status,
+        ci.buyback_value_usdc::text,
+        COALESCE(ci.is_demo_sponsored, FALSE) AS is_demo_sponsored,
+        ci.funding_source,
+        ci.bought_back_at,
+        sp.record AS legacy_record
+      FROM sealpack_card_instances ci
+      JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
+      WHERE ${filterWhere}
+      ORDER BY ${orderSql}
+      LIMIT ${limitParam} OFFSET ${offsetParam}
+      `,
+      pageArgs,
+    ),
+  ]);
+
+  const s = summaryRes.rows[0];
+  const totalItems = Number(s?.total_items ?? 0);
+  const totalOwned = Number(s?.total_owned ?? 0);
+  const totalBoughtBack = includeHistorical ? Number(s?.total_bought_back ?? 0) : 0;
+
+  return {
+    wallet: walletLower,
+    totalOwned,
+    totalItems,
+    totalPortfolioFmvUsdc: roundUsdc(Number(s?.total_portfolio_fmv_usdc ?? 0), 4),
+    totalBuybackValueUsdc: includeHistorical
+      ? roundUsdc(Number(s?.total_buyback_value_usdc ?? 0), 4)
+      : 0,
+    setCounts: {
+      all: totalItems,
+      spark: Number(s?.count_spark ?? 0),
+      nova: Number(s?.count_nova ?? 0),
+      sovereign: Number(s?.count_sovereign ?? 0),
+      daily_capsule: Number(s?.count_daily_capsule ?? 0),
+    },
+    statusCounts: {
+      all: totalItems,
+      owned: totalOwned,
+      boughtBack: totalBoughtBack,
+    },
+    filteredTotal: Number(filteredCountRes.rows[0]?.cnt ?? 0),
+    items: pageRes.rows.map(mapWalletCardRow),
+  };
+}
+
+export async function listGlobalPullFeedSql(
+  pool: Pool,
+  params: { machineId?: MachineId; limit: number; offset: number },
+): Promise<{ items: PullRecord[]; total: number }> {
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(params.limit || 20)));
+  const safeOffset = Math.max(0, Math.floor(params.offset || 0));
+  const conds = [
+    `ci.funding_source <> 'FREE_DAILY'`,
+    `ci.collection_id <> 'daily_capsule'`,
+    `ci.machine_id <> 'daily_capsule'`,
+  ];
+  const args: unknown[] = [];
+  if (params.machineId) {
+    args.push(params.machineId);
+    conds.push(`ci.machine_id = $${args.length}`);
+  }
+  const where = conds.join(" AND ");
+  const pageArgs = [...args, safeLimit, safeOffset];
+
+  const [countRes, pageRes] = await Promise.all([
+    pool.query<{ cnt: number }>(
+      `
+      SELECT COUNT(*)::int AS cnt
+      FROM sealpack_card_instances ci
+      WHERE ${where}
+      `,
+      args,
+    ),
+    pool.query<WalletCardJoinRow>(
+      `
+      SELECT
+        ci.card_instance_id,
+        ci.current_owner_wallet,
+        ci.ownership_state,
+        ci.mint_status,
+        ci.buyback_value_usdc::text,
+        COALESCE(ci.is_demo_sponsored, FALSE) AS is_demo_sponsored,
+        ci.funding_source,
+        ci.bought_back_at,
+        sp.record AS legacy_record
+      FROM sealpack_card_instances ci
+      JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
+      WHERE ${where}
+      ORDER BY ci.revealed_at DESC, ci.card_instance_id DESC
+      LIMIT $${args.length + 1} OFFSET $${args.length + 2}
+      `,
+      pageArgs,
+    ),
+  ]);
+
+  return {
+    total: Number(countRes.rows[0]?.cnt ?? 0),
+    items: pageRes.rows.map(mapWalletCardRow),
+  };
 }
 
 export async function getVaultOrderIdsForCardsSql(pool: Pool, cardInstanceIds: string[]): Promise<string[]> {

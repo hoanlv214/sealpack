@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { SCHEMA_SQL } from "../schema.js";
-import { applyBaselineMigration } from "./001_baseline.js";
+import { applyBaselineMigration, MIGRATION_001_SQL } from "./001_baseline.js";
 import { applyP0SchemaMigration } from "./002_ledger_schema.js";
 import { applyP0Seed } from "./002_ledger_seed.js";
 import { applyP1BattlesSchemaMigration } from "./003_battles_schema.js";
@@ -15,6 +15,8 @@ import { applyAuditRound2HardeningMigration } from "./011_audit_round2_hardening
 import { applyRetentionFoundationMigration } from "./012_retention_foundation.js";
 import { applyRetentionHardeningMigration } from "./013_retention_hardening.js";
 import { applyDeckDuelMigration } from "./014_deck_duel.js";
+import { applyPhase3HardeningMigration } from "./015_phase3_hardening.js";
+import { applyPaginationIndexesMigration } from "./016_pagination_indexes.js";
 
 const DDL_ADVISORY_LOCK_KEY = 904200201;
 
@@ -48,9 +50,9 @@ export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promi
 export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
   try {
     const check = await pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010', '011', '012', '013', '013_seed', '014', '014_seed')`,
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010', '011', '012', '013', '013_seed', '014', '014_seed', '015', '016')`,
     );
-    if ((check.rows[0]?.cnt ?? 0) >= 19) {
+    if ((check.rows[0]?.cnt ?? 0) >= 21) {
       return;
     }
   } catch {
@@ -60,17 +62,14 @@ export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
 }
 
 export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
-  let applied = new Set<string>();
-  try {
-    const res = await pool.query<{ version: string }>(`SELECT version FROM sealpack_schema_migrations`);
-    applied = new Set(res.rows.map((r) => r.version));
-  } catch {
-    applied = new Set();
-  }
-
-  // Run DDL + cumulative seed atomically in one transaction so a mid-crash never leaves schema without seed
+  // Read applied versions AFTER acquiring DDL_ADVISORY_LOCK_KEY inside withDdlTx so concurrent
+  // cold boots never replay earlier DDL (e.g. 012) after another instance already applied 014.
   await withDdlTx(pool, async (client) => {
     await client.query(SCHEMA_SQL);
+    await client.query(MIGRATION_001_SQL);
+    const res = await client.query<{ version: string }>(`SELECT version FROM sealpack_schema_migrations`);
+    const applied = new Set(res.rows.map((r) => r.version));
+
     if (!applied.has("001")) await applyBaselineMigration(client);
     if (!applied.has("002")) await applyP0SchemaMigration(client);
     if (!applied.has("003")) await applyP1BattlesSchemaMigration(client);
@@ -85,6 +84,8 @@ export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
     if (!applied.has("012")) await applyRetentionFoundationMigration(client);
     if (!applied.has("013")) await applyRetentionHardeningMigration(client);
     if (!applied.has("014")) await applyDeckDuelMigration(client);
+    if (!applied.has("015")) await applyPhase3HardeningMigration(client);
+    if (!applied.has("016")) await applyPaginationIndexesMigration(client);
 
     await applyP0Seed(client);
     await client.query(

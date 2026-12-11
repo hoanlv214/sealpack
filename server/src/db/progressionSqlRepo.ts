@@ -166,7 +166,7 @@ export async function getProgressionDataSql(
   const walletLower = wallet.trim().toLowerCase();
 
   // Pure read-only path: never issue DB writes on GET; auto-unlocked defaults are computed in memory below.
-  const [xpRes, ownedRes, missionsRes, claimsRes, eventsRes, cosmeticsRes, streakRes] = await Promise.all([
+  const [xpRes, ownedRes, missionsRes, claimsRes, eventsRes, cosmeticsRes, streakRes, clockRes] = await Promise.all([
     pool.query<{ total_xp: number }>(`SELECT total_xp FROM sealpack_player_xp WHERE wallet = $1`, [walletLower]),
     pool.query<{
       collection_id: string;
@@ -231,12 +231,18 @@ export async function getProgressionDataSql(
       `SELECT current_streak, longest_streak FROM sealpack_daily_streaks WHERE wallet_address = $1`,
       [walletLower],
     ).catch(() => ({ rows: [] as Array<{ current_streak: number; longest_streak: number }> })),
+    pool.query<{ now_utc: Date | string; today_utc: string }>(
+      `SELECT NOW() AS now_utc, (NOW() AT TIME ZONE 'UTC')::date::text AS today_utc`,
+    ),
   ]);
 
   const maxDailyStreak = Math.max(
     Number(streakRes.rows[0]?.current_streak ?? 0),
     Number(streakRes.rows[0]?.longest_streak ?? 0),
   );
+  const clockNowRaw = clockRes.rows[0]?.now_utc;
+  const now = clockNowRaw instanceof Date ? clockNowRaw : clockNowRaw ? new Date(String(clockNowRaw)) : new Date();
+  const dbTodayUtc = clockRes.rows[0]?.today_utc ?? now.toISOString().slice(0, 10);
 
   const totalXp = xpRes.rows[0]?.total_xp ?? 0;
   const xp = computeLevelV1(totalXp);
@@ -251,7 +257,6 @@ export async function getProgressionDataSql(
   );
 
   const claimedSet = new Set(claimsRes.rows.map((c) => `${c.mission_id}:${c.period_key}`));
-  const now = new Date();
 
   const missions: MissionProgressDTO[] = missionsRes.rows.map((m) => {
     const periodKey = getPeriodKey(m.cadence, now);
@@ -306,7 +311,13 @@ export async function getProgressionDataSql(
       ).size;
     } else if (m.metric_type === "DAILY_CLAIMS") {
       progressValue = new Set(
-        eventsRes.rows.filter((e) => e.event_type === "DAILY_FREE_CLAIMED" && inPeriod(e.created_at)).map((e) => e.entity_id),
+        eventsRes.rows
+          .filter(
+            (e) =>
+              e.event_type === "DAILY_FREE_CLAIMED" &&
+              (m.cadence === "DAILY" ? e.entity_id === dbTodayUtc : inPeriod(e.created_at)),
+          )
+          .map((e) => e.entity_id),
       ).size;
     } else if (m.metric_type === "DAILY_STREAK") {
       progressValue = maxDailyStreak;

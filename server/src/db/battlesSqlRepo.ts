@@ -15,8 +15,11 @@ import {
   deriveVaultId,
   enqueueSlabMintJobTx,
 } from "./slabNftSqlRepo.js";
-import { consumeArcTxHashTx, iso } from "./sqlHelpers.js";
+import { consumeArcTxHashTx, HOUSE_BOT_WALLET, iso } from "./sqlHelpers.js";
+export { HOUSE_BOT_WALLET };
+import { buildPaginationMeta, parsePaginationParams } from "./pagination.js";
 import type {
+  BattleCountsDTO,
   BattleDetailDTO,
   BattleFundingMode,
   BattleMode,
@@ -29,8 +32,6 @@ import type {
   LeaderboardSortBy,
   OwnershipState,
 } from "./types.js";
-
-export const HOUSE_BOT_WALLET = "0x000000000000000000000000000000000000b075";
 
 export const MODE_MAX_PLAYERS: Record<BattleMode, number> = {
   "1V1": 2,
@@ -1080,8 +1081,62 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
 
 export async function listBattlesSql(pool: Pool, limit = 30): Promise<BattleDetailDTO[]> {
   const safeLimit = Math.min(100, Math.max(1, limit));
-  const res = await pool.query(`SELECT * FROM sealpack_battles ORDER BY created_at DESC LIMIT $1`, [safeLimit]);
+  const res = await pool.query(`SELECT * FROM sealpack_battles ORDER BY created_at DESC, battle_id DESC LIMIT $1`, [safeLimit]);
   return hydrateBattles(pool, res.rows);
+}
+
+export async function listBattlesPagedSql(
+  pool: Pool,
+  params: { status?: "ALL" | "OPEN" | "SETTLED"; limit: number; offset: number },
+): Promise<{
+  battles: BattleDetailDTO[];
+  total: number;
+  counts: BattleCountsDTO;
+}> {
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(params.limit || 10)));
+  const safeOffset = Math.max(0, Math.floor(params.offset || 0));
+  const statusFilter =
+    params.status === "OPEN" || params.status === "SETTLED" ? params.status : "ALL";
+  const whereSql = statusFilter === "ALL" ? "" : `WHERE status = $1`;
+  const pageArgs = statusFilter === "ALL" ? [safeLimit, safeOffset] : [statusFilter, safeLimit, safeOffset];
+  const limitParam = statusFilter === "ALL" ? "$1" : "$2";
+  const offsetParam = statusFilter === "ALL" ? "$2" : "$3";
+
+  const [countsRes, rowsRes] = await Promise.all([
+    pool.query<{ all_count: number; open_count: number; settled_count: number }>(
+      `
+      SELECT
+        COUNT(*)::int AS all_count,
+        COUNT(*) FILTER (WHERE status = 'OPEN')::int AS open_count,
+        COUNT(*) FILTER (WHERE status = 'SETTLED')::int AS settled_count
+      FROM sealpack_battles
+      `,
+    ),
+    pool.query(
+      `
+      SELECT * FROM sealpack_battles
+      ${whereSql}
+      ORDER BY created_at DESC, battle_id DESC
+      LIMIT ${limitParam} OFFSET ${offsetParam}
+      `,
+      pageArgs,
+    ),
+  ]);
+
+  const c = countsRes.rows[0];
+  const counts: BattleCountsDTO = {
+    all: Number(c?.all_count ?? 0),
+    open: Number(c?.open_count ?? 0),
+    settled: Number(c?.settled_count ?? 0),
+  };
+  const total =
+    statusFilter === "OPEN" ? counts.open : statusFilter === "SETTLED" ? counts.settled : counts.all;
+
+  return {
+    battles: await hydrateBattles(pool, rowsRes.rows),
+    total,
+    counts,
+  };
 }
 
 export async function getBattleDetailSql(pool: Pool, battleId: string): Promise<BattleDetailDTO | null> {
@@ -1093,10 +1148,25 @@ export async function getBattleDetailSql(pool: Pool, battleId: string): Promise<
 
 export async function getLeaderboardSql(
   pool: Pool,
-  params: { sortBy?: LeaderboardSortBy; limit?: number; viewerWallet?: string },
+  params: {
+    sortBy?: LeaderboardSortBy;
+    limit?: number;
+    page?: number;
+    pageSize?: number;
+    offset?: number;
+    viewerWallet?: string;
+  },
 ): Promise<LeaderboardResponseDTO> {
   const sortBy: LeaderboardSortBy = params.sortBy || "score";
-  const limit = Math.min(100, Math.max(1, params.limit || 50));
+  const parsed = parsePaginationParams(
+    {
+      page: params.page,
+      pageSize: params.pageSize,
+      limit: params.limit,
+      offset: params.offset,
+    },
+    { defaultPageSize: 20, legacyDefaultPageSize: 50, maxPageSize: 100 },
+  );
   const viewerLower = params.viewerWallet ? params.viewerWallet.trim().toLowerCase() : null;
 
   const [ownedRes, xpRes, battleStatsRes, cosRes, duelStatsRes] = await Promise.all([
@@ -1116,6 +1186,8 @@ export async function getLeaderboardSql(
       WHERE ownership_state = 'OWNED'
         AND current_owner_wallet IS NOT NULL
         AND current_owner_wallet <> $1
+        AND funding_source <> 'FREE_DAILY'
+        AND collection_id <> 'daily_capsule'
       `,
       [HOUSE_BOT_WALLET],
     ),
@@ -1148,7 +1220,9 @@ export async function getLeaderboardSql(
       `
       SELECT wallet_address, rating, wins, losses, draws
       FROM sealpack_duel_standings
-      WHERE season_id = 'S1' AND wallet_address <> $1
+      WHERE season_id = 'S1'
+        AND wallet_address <> $1
+        AND (wins + losses + draws + defenses_won) > 0
       `,
       [HOUSE_BOT_WALLET],
     ),
@@ -1268,11 +1342,14 @@ export async function getLeaderboardSql(
   }));
 
   const viewerEntry = viewerLower ? ranked.find((r) => r.wallet === viewerLower) || null : null;
+  const viewerPage = viewerEntry ? Math.ceil(viewerEntry.rank / parsed.pageSize) : null;
 
   return {
     sortBy,
     totalCollectors: ranked.length,
-    entries: ranked.slice(0, limit),
+    entries: ranked.slice(parsed.offset, parsed.offset + parsed.pageSize),
     viewerEntry,
+    viewerPage,
+    pagination: buildPaginationMeta(ranked.length, parsed.page, parsed.pageSize),
   };
 }

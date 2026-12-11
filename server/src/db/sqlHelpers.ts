@@ -1,6 +1,9 @@
 import type { PoolClient } from "pg";
 import type { CardMachineId, CardTemplate, RarityTier } from "../catalog/cards.js";
 
+/** Synthetic House Bot collector wallet shared across Battles, Duels, Leaderboard, and Analytics. */
+export const HOUSE_BOT_WALLET = "0x000000000000000000000000000000000000b075" as const;
+
 /** Normalize Postgres Date or ISO string values to string | null. */
 export function iso(d: Date | string | null | undefined): string | null {
   if (!d) return null;

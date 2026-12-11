@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { Pool, type PoolClient } from "pg";
-import type { MachineId } from "../catalog/cards.js";
+import type { MachineId, RarityTier } from "../catalog/cards.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { MachinePool, WalrusSealAnchor } from "../services/poolEngine.js";
 import type { GrailVaultState, PersistedState, PullRecord, VaultContribution } from "../services/store.js";
@@ -15,7 +15,9 @@ import {
   getCardDetailSql,
   getPayoutSummarySql,
   getVaultOrderIdsForCardsSql,
+  getWalletCollectionPagedSql,
   getWalletCollectionSql,
+  listGlobalPullFeedSql,
   markPayoutBroadcastSql,
   markPayoutUnknownSql,
   recordPayoutSignedSql,
@@ -43,9 +45,12 @@ import {
 } from "./retentionSqlRepo.js";
 import {
   getDuelDetailSql,
+  getDuelStandingForWalletSql,
+  getDuelStandingsPagedSql,
   getDuelStandingsSql,
   getMyDuelDeckSql,
   listDuelOpponentsSql,
+  listDuelsPagedSql,
   listDuelsSql,
   playDeckDuelSql,
   saveDuelDeckSql,
@@ -55,6 +60,7 @@ import {
 } from "./deckDuelSqlRepo.js";
 import type { ReplayVerificationResult } from "../services/deckDuelEngine.js";
 import {
+  listVaultsPagedSql,
   recordWalrusVaultRevealedSql,
   rotateVaultSql,
   saveVaultContributionSql,
@@ -66,18 +72,26 @@ import {
 import type {
   ActivityCategory,
   ActivityEventDTO,
+  BattleCountsDTO,
   BattleDetailDTO,
   BattleMode,
   BattleWinRule,
   BinderResponseDTO,
   CardInstanceDetailDTO,
+  CollectionFilterStatus,
+  CollectionSetCountsDTO,
+  CollectionSetFilter,
+  CollectionSortBy,
+  CollectionStatusCountsDTO,
   DailyClaimResultDTO,
   DailyStatusDTO,
+  DuelDailySummaryDTO,
   DuelDeckDTO,
   DuelOpponentOfferDTO,
   DuelRecordDTO,
   DuelStandingDTO,
   GiftPackDTO,
+  GiftStatus,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
   OutboxJobRecord,
@@ -98,6 +112,7 @@ import {
   getBattleDetailSql,
   getLeaderboardSql,
   joinBattleSql,
+  listBattlesPagedSql,
   listBattlesSql,
   recordWalrusBattleAnchoredSql,
 } from "./battlesSqlRepo.js";
@@ -110,8 +125,11 @@ import {
   createTradeOfferSql,
   getGiftDetailSql,
   getTradeDetailSql,
+  getUnifiedActivityFeedPagedSql,
   getUnifiedActivityFeedSql,
+  listGiftsPagedSql,
   listGiftsSql,
+  listTradesPagedSql,
   listTradesSql,
   recordWalrusGiftAnchoredSql,
   recordWalrusTradeAnchoredSql,
@@ -192,6 +210,10 @@ export interface IStateRepository {
     anchor: WalrusSealAnchor;
   }): Promise<{ updatedPulls: PullRecord[]; updatedVault: GrailVaultState | null }>;
   loadVaultsSnapshot?(): Promise<{ activeVault: GrailVaultState; archivedVaults: GrailVaultState[] } | null>;
+  loadVaultsPage?(params: {
+    archivedLimit: number;
+    archivedOffset: number;
+  }): Promise<{ activeVault: GrailVaultState; archivedVaults: GrailVaultState[]; archivedTotal: number } | null>;
   getHealth(): Promise<StorageHealth>;
   close(): Promise<void>;
 
@@ -252,7 +274,11 @@ export interface IStateRepository {
     viewerWallet?: string;
     stateSnapshot?: PersistedState;
   }): Promise<{ progressionUpdated: boolean }>;
-  getBinderData?(wallet: string, stateSnapshot?: PersistedState): Promise<BinderResponseDTO>;
+  getBinderData?(
+    wallet: string,
+    stateSnapshot?: PersistedState,
+    opts?: { includeHistorical?: boolean },
+  ): Promise<BinderResponseDTO>;
   getCardDetail?(cardInstanceId: string, stateSnapshot?: PersistedState): Promise<CardInstanceDetailDTO | null>;
   getProgressionData?(wallet: string, stateSnapshot?: PersistedState): Promise<ProgressionResponseDTO>;
   claimMission?(params: {
@@ -320,10 +346,18 @@ export interface IStateRepository {
     anchor: WalrusSealAnchor;
   }): Promise<PullRecord[]>;
   listBattles?(limit?: number): Promise<BattleDetailDTO[]>;
+  listBattlesPage?(params: {
+    status?: "ALL" | "OPEN" | "SETTLED";
+    limit: number;
+    offset: number;
+  }): Promise<{ battles: BattleDetailDTO[]; total: number; counts: BattleCountsDTO }>;
   getBattleDetail?(battleId: string): Promise<BattleDetailDTO | null>;
   getLeaderboard?(params: {
     sortBy?: LeaderboardSortBy;
     limit?: number;
+    page?: number;
+    pageSize?: number;
+    offset?: number;
     viewerWallet?: string;
   }): Promise<LeaderboardResponseDTO>;
   createGiftPack?(params: {
@@ -347,6 +381,31 @@ export interface IStateRepository {
   }>;
   cancelGiftPack?(params: { giftId: string; senderWallet: string }): Promise<{ orderId: string | null; sponsored: boolean } | void>;
   getWalletCollection?(wallet: string): Promise<PullRecord[]>;
+  getWalletCollectionPaged?(params: {
+    wallet: string;
+    includeHistorical: boolean;
+    status?: CollectionFilterStatus;
+    set?: CollectionSetFilter;
+    rarity?: "all" | RarityTier;
+    sortBy?: CollectionSortBy;
+    limit: number;
+    offset: number;
+  }): Promise<{
+    wallet: string;
+    totalOwned: number;
+    totalItems: number;
+    totalPortfolioFmvUsdc: number;
+    totalBuybackValueUsdc: number;
+    setCounts: CollectionSetCountsDTO;
+    statusCounts: CollectionStatusCountsDTO;
+    filteredTotal: number;
+    items: PullRecord[];
+  }>;
+  listGlobalPullFeed?(params: {
+    machineId?: MachineId;
+    limit: number;
+    offset: number;
+  }): Promise<{ items: PullRecord[]; total: number }>;
   getVaultOrderIdsForCards?(cardInstanceIds: string[]): Promise<string[]>;
   getPoolSnapshot?(machineId: MachineId): Promise<MachinePool | null>;
   enqueueGiftRefundJob?(params: { giftId: string; senderWallet: string; amountUsdc: number; orderId: string | null }): Promise<string>;
@@ -380,6 +439,12 @@ export interface IStateRepository {
   }): Promise<PullRecord[]>;
   getGiftDetail?(giftId: string): Promise<GiftPackDTO | null>;
   listGifts?(params: { wallet?: string; limit?: number }): Promise<GiftPackDTO[]>;
+  listGiftsPage?(params: {
+    wallet?: string;
+    status?: GiftStatus;
+    limit: number;
+    offset: number;
+  }): Promise<{ gifts: GiftPackDTO[]; total: number }>;
   createTradeOffer?(params: {
     tradeId: string;
     proposerWallet: string;
@@ -410,10 +475,21 @@ export interface IStateRepository {
     status?: TradeStatus;
     limit?: number;
   }): Promise<TradeOfferDTO[]>;
+  listTradesPage?(params: {
+    wallet?: string;
+    status?: TradeStatus;
+    limit: number;
+    offset: number;
+  }): Promise<{ trades: TradeOfferDTO[]; total: number }>;
   getActivityFeed?(params: {
     category?: ActivityCategory;
     limit?: number;
   }): Promise<ActivityEventDTO[]>;
+  getActivityFeedPage?(params: {
+    category?: ActivityCategory;
+    limit: number;
+    offset: number;
+  }): Promise<{ events: ActivityEventDTO[]; total: number }>;
   reserveSlabMint?(params: {
     cardInstanceId: string;
     chainId: number;
@@ -548,8 +624,21 @@ export interface IStateRepository {
   playDeckDuel?(params: PlayDeckDuelParams): Promise<PlayDeckDuelResultDTO>;
   getDuelDetail?(duelId: string): Promise<DuelRecordDTO | null>;
   listDuels?(params: { wallet?: string; limit?: number; includePractice?: boolean }): Promise<DuelRecordDTO[]>;
+  listDuelsPage?(params: {
+    wallet?: string;
+    mode?: "ALL" | "RANKED" | "PRACTICE";
+    includePractice?: boolean;
+    limit: number;
+    offset: number;
+  }): Promise<{ duels: DuelRecordDTO[]; total: number; dailySummary?: DuelDailySummaryDTO }>;
   verifyDuelById?(duelId: string): Promise<ReplayVerificationResult | null>;
   getDuelStandings?(params?: { seasonId?: string; limit?: number }): Promise<DuelStandingDTO[]>;
+  getDuelStandingsPage?(params: {
+    seasonId?: string;
+    limit: number;
+    offset: number;
+  }): Promise<{ standings: DuelStandingDTO[]; total: number }>;
+  getDuelStandingForWallet?(params: { seasonId?: string; wallet: string }): Promise<DuelStandingDTO | null>;
 }
 
 export function extractMaskedDbHost(connectionString: string): string | null {
@@ -564,11 +653,13 @@ export function extractMaskedDbHost(connectionString: string): string | null {
 export class JsonFileRepository implements IStateRepository {
   readonly kind = "json_file" as const;
   private readonly filePath: string;
+  private readonly netCfg: NetworkRuntimeConfig;
   private readonly p0: JsonP0StoreHelper;
   private lastState: PersistedState | null = null;
 
   constructor(filePath: string, netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
     this.filePath = filePath;
+    this.netCfg = netCfg;
     this.p0 = new JsonP0StoreHelper(netCfg);
   }
 
@@ -585,6 +676,7 @@ export class JsonFileRepository implements IStateRepository {
       const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as PersistedState;
       if (parsed && parsed.pools && parsed.pools.spark && parsed.pools.nova && parsed.pools.sovereign) {
         this.lastState = parsed;
+        this.p0.hydrateRetentionSnapshot(parsed);
         return parsed;
       }
       return null;
@@ -602,7 +694,11 @@ export class JsonFileRepository implements IStateRepository {
       mkdirSync(dir, { recursive: true });
     }
     const tmp = `${this.filePath}.tmp`;
-    writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+    const fullSnapshot: PersistedState = {
+      ...state,
+      ...this.p0.exportRetentionSnapshot(),
+    };
+    writeFileSync(tmp, JSON.stringify(fullSnapshot, null, 2), "utf8");
     renameSync(tmp, this.filePath);
   }
 
@@ -775,8 +871,12 @@ export class JsonFileRepository implements IStateRepository {
     return this.p0.recordVerificationResult(params.stateSnapshot || this.lastState, params);
   }
 
-  async getBinderData(wallet: string, stateSnapshot?: PersistedState) {
-    return this.p0.getBinderData(stateSnapshot || this.lastState, wallet);
+  async getBinderData(
+    wallet: string,
+    stateSnapshot?: PersistedState,
+    opts?: { includeHistorical?: boolean },
+  ) {
+    return this.p0.getBinderData(stateSnapshot || this.lastState, wallet, opts);
   }
 
   async getCardDetail(cardInstanceId: string, stateSnapshot?: PersistedState) {
@@ -827,7 +927,10 @@ export class JsonFileRepository implements IStateRepository {
     featuredCardIds?: string[];
     stateSnapshot?: PersistedState;
   }): Promise<ShowcaseSettingsDTO> {
-    return this.p0.updateMyShowcaseSettings(params.stateSnapshot || this.lastState, params);
+    const snap = params.stateSnapshot || this.lastState;
+    const res = this.p0.updateMyShowcaseSettings(snap, params);
+    this.writeSnapshot(snap || undefined);
+    return res;
   }
 
   async getPublicShowcase(params: {
@@ -841,6 +944,9 @@ export class JsonFileRepository implements IStateRepository {
   async getLeaderboard(params: {
     sortBy?: LeaderboardSortBy;
     limit?: number;
+    page?: number;
+    pageSize?: number;
+    offset?: number;
     viewerWallet?: string;
   }): Promise<LeaderboardResponseDTO> {
     return this.p0.getLeaderboard(this.lastState, params);
@@ -851,6 +957,14 @@ export class JsonFileRepository implements IStateRepository {
     limit?: number;
   }): Promise<ActivityEventDTO[]> {
     return this.p0.getActivityFeed(this.lastState, params);
+  }
+
+  async getActivityFeedPage(params: {
+    category?: ActivityCategory;
+    limit: number;
+    offset: number;
+  }): Promise<{ events: ActivityEventDTO[]; total: number }> {
+    return this.p0.getActivityFeedPage(this.lastState, params);
   }
 
   async getRetentionMetrics(stateSnapshot?: PersistedState): Promise<RetentionMetricsDTO> {
@@ -879,11 +993,17 @@ export class JsonFileRepository implements IStateRepository {
     nowOverride?: Date;
     offerSecretOverride?: string;
   }): Promise<DuelOpponentOfferDTO[]> {
-    return this.p0.listDuelOpponents(this.lastState, params);
+    return this.p0.listDuelOpponents(this.lastState, {
+      ...params,
+      networkId: this.netCfg.id,
+    });
   }
 
   async playDeckDuel(params: PlayDeckDuelParams): Promise<PlayDeckDuelResultDTO> {
-    return this.p0.playDeckDuel(this.lastState, params);
+    return this.p0.playDeckDuel(this.lastState, {
+      ...params,
+      networkId: this.netCfg.id,
+    });
   }
 
   async getDuelDetail(duelId: string): Promise<DuelRecordDTO | null> {
@@ -898,12 +1018,34 @@ export class JsonFileRepository implements IStateRepository {
     return this.p0.listDuels(params);
   }
 
+  async listDuelsPage(params: {
+    wallet?: string;
+    mode?: "ALL" | "RANKED" | "PRACTICE";
+    includePractice?: boolean;
+    limit: number;
+    offset: number;
+  }): Promise<{ duels: DuelRecordDTO[]; total: number; dailySummary?: DuelDailySummaryDTO }> {
+    return this.p0.listDuelsPage(params);
+  }
+
   async verifyDuelById(duelId: string): Promise<ReplayVerificationResult | null> {
     return this.p0.verifyDuelById(duelId);
   }
 
   async getDuelStandings(params?: { seasonId?: string; limit?: number }): Promise<DuelStandingDTO[]> {
     return this.p0.getDuelStandings(params);
+  }
+
+  async getDuelStandingsPage(params: {
+    seasonId?: string;
+    limit: number;
+    offset: number;
+  }): Promise<{ standings: DuelStandingDTO[]; total: number }> {
+    return this.p0.getDuelStandingsPage(params);
+  }
+
+  async getDuelStandingForWallet(params: { seasonId?: string; wallet: string }): Promise<DuelStandingDTO | null> {
+    return this.p0.getDuelStandingForWallet(params);
   }
 
   async close(): Promise<void> {
@@ -1457,6 +1599,14 @@ export class PostgresRepository implements IStateRepository {
     return activeVault ? { activeVault, archivedVaults } : null;
   }
 
+  async loadVaultsPage(params: {
+    archivedLimit: number;
+    archivedOffset: number;
+  }): Promise<{ activeVault: GrailVaultState; archivedVaults: GrailVaultState[]; archivedTotal: number } | null> {
+    await this.init();
+    return listVaultsPagedSql(this.pool, params);
+  }
+
   async getHealth(): Promise<StorageHealth> {
     const branch = process.env.NEON_BRANCH || null;
     try {
@@ -1581,9 +1731,13 @@ export class PostgresRepository implements IStateRepository {
     return recordVerificationResultSql(this.pool, this.withTxBound, params);
   }
 
-  async getBinderData(wallet: string): Promise<BinderResponseDTO> {
+  async getBinderData(
+    wallet: string,
+    _stateSnapshot?: PersistedState,
+    opts?: { includeHistorical?: boolean },
+  ): Promise<BinderResponseDTO> {
     await this.init();
-    return getBinderDataSql(this.pool, wallet);
+    return getBinderDataSql(this.pool, wallet, opts);
   }
 
   async getCardDetail(cardInstanceId: string): Promise<CardInstanceDetailDTO | null> {
@@ -1656,6 +1810,15 @@ export class PostgresRepository implements IStateRepository {
     return listBattlesSql(this.pool, limit);
   }
 
+  async listBattlesPage(params: {
+    status?: "ALL" | "OPEN" | "SETTLED";
+    limit: number;
+    offset: number;
+  }): Promise<{ battles: BattleDetailDTO[]; total: number; counts: BattleCountsDTO }> {
+    await this.init();
+    return listBattlesPagedSql(this.pool, params);
+  }
+
   async getBattleDetail(battleId: string): Promise<BattleDetailDTO | null> {
     await this.init();
     return getBattleDetailSql(this.pool, battleId);
@@ -1664,6 +1827,9 @@ export class PostgresRepository implements IStateRepository {
   async getLeaderboard(params: {
     sortBy?: LeaderboardSortBy;
     limit?: number;
+    page?: number;
+    pageSize?: number;
+    offset?: number;
     viewerWallet?: string;
   }): Promise<LeaderboardResponseDTO> {
     await this.init();
@@ -1708,6 +1874,29 @@ export class PostgresRepository implements IStateRepository {
   async getWalletCollection(wallet: string): Promise<PullRecord[]> {
     await this.init();
     return getWalletCollectionSql(this.pool, wallet);
+  }
+
+  async getWalletCollectionPaged(params: {
+    wallet: string;
+    includeHistorical: boolean;
+    status?: CollectionFilterStatus;
+    set?: CollectionSetFilter;
+    rarity?: "all" | RarityTier;
+    sortBy?: CollectionSortBy;
+    limit: number;
+    offset: number;
+  }) {
+    await this.init();
+    return getWalletCollectionPagedSql(this.pool, params);
+  }
+
+  async listGlobalPullFeed(params: {
+    machineId?: MachineId;
+    limit: number;
+    offset: number;
+  }): Promise<{ items: PullRecord[]; total: number }> {
+    await this.init();
+    return listGlobalPullFeedSql(this.pool, params);
   }
 
   async getVaultOrderIdsForCards(cardInstanceIds: string[]): Promise<string[]> {
@@ -1881,6 +2070,16 @@ export class PostgresRepository implements IStateRepository {
     return listGiftsSql(this.pool, params);
   }
 
+  async listGiftsPage(params: {
+    wallet?: string;
+    status?: GiftStatus;
+    limit: number;
+    offset: number;
+  }): Promise<{ gifts: GiftPackDTO[]; total: number }> {
+    await this.init();
+    return listGiftsPagedSql(this.pool, params);
+  }
+
   async createTradeOffer(params: {
     tradeId: string;
     proposerWallet: string;
@@ -1935,12 +2134,31 @@ export class PostgresRepository implements IStateRepository {
     return listTradesSql(this.pool, params);
   }
 
+  async listTradesPage(params: {
+    wallet?: string;
+    status?: TradeStatus;
+    limit: number;
+    offset: number;
+  }): Promise<{ trades: TradeOfferDTO[]; total: number }> {
+    await this.init();
+    return listTradesPagedSql(this.pool, params);
+  }
+
   async getActivityFeed(params: {
     category?: ActivityCategory;
     limit?: number;
   }): Promise<ActivityEventDTO[]> {
     await this.init();
     return getUnifiedActivityFeedSql(this.pool, params);
+  }
+
+  async getActivityFeedPage(params: {
+    category?: ActivityCategory;
+    limit: number;
+    offset: number;
+  }): Promise<{ events: ActivityEventDTO[]; total: number }> {
+    await this.init();
+    return getUnifiedActivityFeedPagedSql(this.pool, params);
   }
 
   async reserveSlabMint(params: {
@@ -2164,12 +2382,20 @@ export class PostgresRepository implements IStateRepository {
     offerSecretOverride?: string;
   }): Promise<DuelOpponentOfferDTO[]> {
     await this.init();
-    return listDuelOpponentsSql(this.pool, params);
+    return listDuelOpponentsSql(this.pool, {
+      ...params,
+      networkId: this.netCfg.id,
+    });
   }
 
   async playDeckDuel(params: PlayDeckDuelParams): Promise<PlayDeckDuelResultDTO> {
     await this.init();
-    return this.withTx((client) => playDeckDuelSql(client, params));
+    return this.withTx((client) =>
+      playDeckDuelSql(client, {
+        ...params,
+        networkId: this.netCfg.id,
+      }),
+    );
   }
 
   async getDuelDetail(duelId: string): Promise<DuelRecordDTO | null> {
@@ -2186,6 +2412,17 @@ export class PostgresRepository implements IStateRepository {
     return listDuelsSql(this.pool, params);
   }
 
+  async listDuelsPage(params: {
+    wallet?: string;
+    mode?: "ALL" | "RANKED" | "PRACTICE";
+    includePractice?: boolean;
+    limit: number;
+    offset: number;
+  }): Promise<{ duels: DuelRecordDTO[]; total: number; dailySummary?: DuelDailySummaryDTO }> {
+    await this.init();
+    return listDuelsPagedSql(this.pool, params);
+  }
+
   async verifyDuelById(duelId: string): Promise<ReplayVerificationResult | null> {
     await this.init();
     return verifyDuelByIdSql(this.pool, duelId);
@@ -2194,6 +2431,20 @@ export class PostgresRepository implements IStateRepository {
   async getDuelStandings(params?: { seasonId?: string; limit?: number }): Promise<DuelStandingDTO[]> {
     await this.init();
     return getDuelStandingsSql(this.pool, params);
+  }
+
+  async getDuelStandingsPage(params: {
+    seasonId?: string;
+    limit: number;
+    offset: number;
+  }): Promise<{ standings: DuelStandingDTO[]; total: number }> {
+    await this.init();
+    return getDuelStandingsPagedSql(this.pool, params);
+  }
+
+  async getDuelStandingForWallet(params: { seasonId?: string; wallet: string }): Promise<DuelStandingDTO | null> {
+    await this.init();
+    return getDuelStandingForWalletSql(this.pool, params);
   }
 
   async close(): Promise<void> {

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { RarityTier } from "../catalog/cards.js";
+import type { NetworkId } from "../config.js";
 import {
   buildCardSnapshotFromCatalog,
   buildDeckAdvisorHint,
@@ -8,9 +9,9 @@ import {
   buildPartialIntelPreview,
   buildStarterLoanerDeck,
   computeBinderMasteryBonus,
-  computeDeckSynergy,
   computeDuelMatchXp,
   computeDuelTier,
+  computeRankedPairCooldownKey,
   computeSeasonalChallengerRating,
   DAILY_DUEL_MATCH_XP_CAP,
   DAILY_RANKED_RATING_DUEL_CAP,
@@ -33,10 +34,12 @@ import {
 import { resolvePullFundingSource } from "../services/provenance.js";
 import type { PersistedState, PullRecord } from "../services/store.js";
 import {
+  assertActiveDuelSeason,
   computeDeckHash,
   computeSnapshotDeckHash,
   DeckDuelError,
   DEFAULT_DUEL_SEASON_ID,
+  deriveBotOfferId,
   HOUSE_BOT_WALLET,
   normalizeIdempotencyKey,
   OFFER_TOKEN_TTL_MS,
@@ -50,6 +53,7 @@ import { formatUtcDay } from "./retentionSqlRepo.js";
 import type {
   ActivityEventDTO,
   CardFundingSource,
+  DuelDailySummaryDTO,
   DuelDeckDTO,
   DuelDeckSlotDTO,
   DuelOpponentOfferDTO,
@@ -231,11 +235,6 @@ export class JsonDeckDuelHelper {
     }
 
     const check = validateDeckComposition(valInputs, { mode: "RANKED_PVP" });
-    const synergy = computeDeckSynergy([
-      slots[0].combatFaction,
-      slots[1].combatFaction,
-      slots[2].combatFaction,
-    ]);
 
     return {
       wallet: walletLower,
@@ -245,7 +244,7 @@ export class JsonDeckDuelHelper {
       isDeckValid: check.valid,
       validationErrors: check.errors,
       totalStars,
-      synergyKind: check.valid ? synergy.kind : check.synergy?.kind ?? null,
+      synergyKind: check.synergy?.kind ?? null,
       synergyBonusPerLane: check.synergy?.bonusPerLane ?? 0,
       slots,
       updatedAt: deck.updatedAt,
@@ -383,12 +382,21 @@ export class JsonDeckDuelHelper {
         "Save a valid 3-Slab Deck before changing Defense PvP consent.",
       );
     }
-    existing.isDefenseEligible = params.enabled;
-    existing.updatedAt = this.ctx.getNow().toISOString();
-
     const cardMap = this.resolveCardMap(state);
     const masteryCounts = this.computeMasteryMap(state, walletLower);
-    return this.hydrateDeck(existing, cardMap, masteryCounts);
+    const hydrated = this.hydrateDeck(existing, cardMap, masteryCounts);
+    if (params.enabled && !hydrated.isDeckValid) {
+      throw new DeckDuelError(
+        "CHALLENGER_DECK_INVALIDATED",
+        409,
+        "Your saved deck contains an ineligible or unowned Slab. Save a legal 3-Slab Deck before enabling Defense PvP.",
+      );
+    }
+    existing.isDefenseEligible = params.enabled;
+    existing.updatedAt = this.ctx.getNow().toISOString();
+    hydrated.isDefenseEligible = params.enabled;
+    hydrated.updatedAt = existing.updatedAt;
+    return hydrated;
   }
 
   listDuelOpponents(
@@ -396,12 +404,14 @@ export class JsonDeckDuelHelper {
     params: {
       challengerWallet: string;
       seasonId?: string;
+      networkId?: NetworkId;
       nowOverride?: Date;
       offerSecretOverride?: string;
     },
   ): DuelOpponentOfferDTO[] {
     const challengerLower = params.challengerWallet.trim().toLowerCase();
-    const seasonId = String(params.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
+    const seasonId = assertActiveDuelSeason(params.seasonId);
+    const netId: NetworkId = params.networkId ?? "testnet";
     const nowDate = params.nowOverride || this.ctx.getNow();
     const nowMs = nowDate.getTime();
     const todayUtc = formatUtcDay(nowDate);
@@ -409,8 +419,11 @@ export class JsonDeckDuelHelper {
 
     const chalStanding = this.standings.get(`${seasonId}:${challengerLower}`);
     const challengerRating = chalStanding?.rating ?? STARTING_RATING;
-    const totalPlayed = this.duels.filter(
-      (d) => d.duel.seasonId === seasonId && d.duel.challengerWallet === challengerLower,
+    const totalBotPlayed = this.duels.filter(
+      (d) =>
+        d.duel.seasonId === seasonId &&
+        d.duel.challengerWallet === challengerLower &&
+        d.duel.mode === "RANKED_BOT",
     ).length;
 
     const cooldownDefenders = new Set(
@@ -467,11 +480,12 @@ export class JsonDeckDuelHelper {
           ? showcaseInfo.displayName
           : shortWalletLabel(c.deck.wallet);
 
-      const offerId = `offer_pvp_${randomBytes(6).toString("hex")}`;
+      const offerId = `doff_${randomBytes(8).toString("hex")}`;
       const matchOfferToken = signMatchOfferToken(
         {
           offerId,
           seasonId,
+          networkId: netId,
           mode: "RANKED_PVP",
           challengerWallet: challengerLower,
           defenderWallet: c.deck.wallet,
@@ -479,7 +493,7 @@ export class JsonDeckDuelHelper {
           defenderIsBot: false,
           exp: expiresAtMs,
         },
-        { secretOverride: params.offerSecretOverride },
+        { secretOverride: params.offerSecretOverride, networkId: netId },
       );
 
       offers.push({
@@ -497,15 +511,16 @@ export class JsonDeckDuelHelper {
       });
     }
 
-    const botSeed = `${seasonId}:${challengerLower}:${todayUtc}:${totalPlayed}`;
+    const botSeed = `${seasonId}:${challengerLower}:${todayUtc}:bot:${totalBotPlayed}`;
     const botDeck = buildHouseBotDeck(challengerRating, botSeed);
     const botDeckHash = computeSnapshotDeckHash(botDeck);
     const botRating = Math.min(1250, Math.max(950, challengerRating));
-    const botOfferId = `offer_bot_${randomBytes(6).toString("hex")}`;
+    const botOfferId = deriveBotOfferId(botSeed, netId);
     const botToken = signMatchOfferToken(
       {
         offerId: botOfferId,
         seasonId,
+        networkId: netId,
         mode: "RANKED_BOT",
         challengerWallet: challengerLower,
         defenderWallet: HOUSE_BOT_WALLET,
@@ -515,7 +530,7 @@ export class JsonDeckDuelHelper {
         botBandRating: challengerRating,
         exp: expiresAtMs,
       },
-      { secretOverride: params.offerSecretOverride },
+      { secretOverride: params.offerSecretOverride, networkId: netId },
     );
 
     offers.push({
@@ -541,13 +556,14 @@ export class JsonDeckDuelHelper {
       throw new DeckDuelError("INVALID_DECK", 400, "Valid challengerWallet address is required.");
     }
 
+    const netId: NetworkId = params.networkId ?? "testnet";
     const cleanIdemKey = normalizeIdempotencyKey(params.idempotencyKey);
     const usesLoaner = Boolean(params.usesLoaner);
     const nowDate = params.nowOverride || this.ctx.getNow();
     const nowMs = nowDate.getTime();
     const todayUtc = formatUtcDay(nowDate);
 
-    let seasonId = String(params.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
+    let seasonId = assertActiveDuelSeason(params.seasonId);
     let resolvedMode: DuelMode;
     let defenderLower: string;
     let defenderIsBot = false;
@@ -574,6 +590,7 @@ export class JsonDeckDuelHelper {
       const verifiedOffer = verifyMatchOfferToken(params.matchOfferToken, challengerLower, {
         secretOverride: params.offerSecretOverride,
         nowMs,
+        networkId: netId,
       });
       seasonId = verifiedOffer.seasonId;
       resolvedMode = verifiedOffer.mode;
@@ -647,21 +664,31 @@ export class JsonDeckDuelHelper {
       );
     }
 
-    // 3. Ranked PvP daily pair cooldown (strictly independent of deck hashes)
-    if (resolvedMode === "RANKED_PVP") {
+    // 3. Ranked PvP daily pair cooldown & Practice-after-Ranked guard
+    if (resolvedMode === "RANKED_PVP" || (resolvedMode === "PRACTICE" && !defenderIsBot)) {
+      const pairKey = computeRankedPairCooldownKey(seasonId, challengerLower, defenderLower, todayUtc);
       const hasCooldown = this.duels.some(
         (d) =>
-          d.duel.seasonId === seasonId &&
-          d.duel.challengerWallet === challengerLower &&
-          d.duel.defenderWallet === defenderLower &&
-          d.duel.playDayUtc === todayUtc &&
-          d.duel.mode === "RANKED_PVP",
+          d.duel.mode === "RANKED_PVP" &&
+          computeRankedPairCooldownKey(
+            d.duel.seasonId,
+            d.duel.challengerWallet,
+            d.duel.defenderWallet,
+            d.duel.playDayUtc,
+          ) === pairKey,
       );
-      if (hasCooldown) {
+      if (resolvedMode === "RANKED_PVP" && hasCooldown) {
         throw new DeckDuelError(
           "OPPONENT_DAILY_COOLDOWN",
           409,
           `Ranked daily cooldown active for (${challengerLower} vs ${defenderLower}) on ${todayUtc}. Practice mode remains available.`,
+        );
+      }
+      if (resolvedMode === "PRACTICE" && !defenderIsBot && !hasCooldown) {
+        throw new DeckDuelError(
+          "PRACTICE_REQUIRES_RANKED_FIRST",
+          403,
+          "Complete a Ranked duel against this opponent today before practicing against their deck, or practice against Sentinel Bot.",
         );
       }
     }
@@ -678,10 +705,17 @@ export class JsonDeckDuelHelper {
 
     const defenderDeck = !defenderIsBot ? this.decks.get(defenderLower) : undefined;
     if (!defenderIsBot) {
-      if (!defenderDeck) {
-        throw new DeckDuelError("DEFENDER_DECK_STALE", 409, "Defender no longer has an active deck.");
-      }
-      if (!defenderDeck.isDefenseEligible) {
+      if (!defenderDeck || !defenderDeck.isDefenseEligible) {
+        if (resolvedMode === "PRACTICE") {
+          throw new DeckDuelError(
+            "DEFENDER_DEFENSE_DISABLED",
+            409,
+            "Opponent has no active Defense PvP deck.",
+          );
+        }
+        if (!defenderDeck) {
+          throw new DeckDuelError("DEFENDER_DECK_STALE", 409, "Defender no longer has an active deck.");
+        }
         throw new DeckDuelError(
           "DEFENDER_DEFENSE_DISABLED",
           409,
@@ -778,22 +812,38 @@ export class JsonDeckDuelHelper {
       challengerDeckHash = challengerDeck!.deckHash;
     }
 
-    // 5. Standing before match & defender deck
-    const chalStanding = this.getOrCreateStanding(seasonId, challengerLower);
-    const ratingBefore = chalStanding.rating;
+    // 5. Standing before match & defender deck (never materialize standing on Practice/Loaner!)
+    const isRankedCounted = (resolvedMode === "RANKED_PVP" || resolvedMode === "RANKED_BOT") && !usesLoaner;
+    const chalStandingExisting = this.standings.get(`${seasonId}:${challengerLower}`);
+    const ratingBefore = chalStandingExisting?.rating ?? STARTING_RATING;
 
     let defenderCards: [DuelDeckCardSnapshot, DuelDeckCardSnapshot, DuelDeckCardSnapshot];
     let defenderDeckHash: string;
     let defenderRating: number;
 
     if (defenderIsBot) {
+      const currentBotCount = this.duels.filter(
+        (d) =>
+          d.duel.seasonId === seasonId &&
+          d.duel.challengerWallet === challengerLower &&
+          d.duel.mode === "RANKED_BOT",
+      ).length;
+      const expectedCurrentBotSeed = `${seasonId}:${challengerLower}:${todayUtc}:bot:${currentBotCount}`;
+
       let botSeed = offeredBotSeed;
       let botBand = offeredBotBandRating ?? ratingBefore;
+      if (resolvedMode === "RANKED_BOT" && botSeed !== expectedCurrentBotSeed) {
+        throw new DeckDuelError(
+          "DEFENDER_DECK_STALE",
+          409,
+          "Bot match offer has rotated; refresh opponents.",
+        );
+      }
       if (!botSeed) {
         const cnt = this.duels.filter(
           (d) => d.duel.seasonId === seasonId && d.duel.challengerWallet === challengerLower,
         ).length;
-        botSeed = `${seasonId}:${challengerLower}:${todayUtc}:${cnt}`;
+        botSeed = `${seasonId}:${challengerLower}:${todayUtc}:prac:${cnt}`;
         botBand = ratingBefore;
       }
       defenderCards = buildHouseBotDeck(botBand, botSeed);
@@ -852,7 +902,7 @@ export class JsonDeckDuelHelper {
       }
       defenderCards = [defSnaps[0], defSnaps[1], defSnaps[2]];
       defenderDeckHash = defenderDeck!.deckHash;
-      defenderRating = this.getOrCreateStanding(seasonId, defenderLower).rating;
+      defenderRating = this.standings.get(`${seasonId}:${defenderLower}`)?.rating ?? STARTING_RATING;
     }
 
     const rankedSettledToday = this.countRankedSettledToday(challengerLower, todayUtc);
@@ -932,8 +982,25 @@ export class JsonDeckDuelHelper {
     if (cleanIdemKey) this.idemIndex.set(`${challengerLower}:${cleanIdemKey}`, duel);
     if (offerId) this.consumedOffers.add(offerId);
 
-    const isRankedCounted = (resolvedMode === "RANKED_PVP" || resolvedMode === "RANKED_BOT") && !usesLoaner;
+    let finalChalStanding = chalStandingExisting
+      ? this.toStandingDto(chalStandingExisting)
+      : {
+          seasonId,
+          wallet: challengerLower,
+          rating: STARTING_RATING,
+          peakRating: STARTING_RATING,
+          tier: computeDuelTier(STARTING_RATING),
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          defensesWon: 0,
+          winStreak: 0,
+          bestWinStreak: 0,
+          lastDuelAt: null,
+        };
+
     if (isRankedCounted) {
+      const chalStanding = this.getOrCreateStanding(seasonId, challengerLower);
       chalStanding.rating = ratingCalc.ratingAfter;
       chalStanding.peakRating = Math.max(chalStanding.peakRating, ratingCalc.ratingAfter);
       if (resolution.outcome === "CHALLENGER_WIN") {
@@ -948,6 +1015,7 @@ export class JsonDeckDuelHelper {
         chalStanding.winStreak = 0;
       }
       chalStanding.lastDuelAt = nowIso;
+      finalChalStanding = this.toStandingDto(chalStanding);
 
       if (resolvedMode === "RANKED_PVP" && resolution.outcome === "DEFENDER_WIN") {
         const defStanding = this.getOrCreateStanding(seasonId, defenderLower);
@@ -986,7 +1054,7 @@ export class JsonDeckDuelHelper {
     return {
       duel,
       idempotentReplay: false,
-      standing: this.toStandingDto(chalStanding),
+      standing: finalChalStanding,
       dailyXpDuelsRemaining: Math.max(0, DAILY_DUEL_MATCH_XP_CAP - nextSettled),
       dailyRatingDuelsRemaining: Math.max(0, DAILY_RANKED_RATING_DUEL_CAP - nextSettled),
       deckAdvisorHint: buildDeckAdvisorHint(resolution),
@@ -1007,18 +1075,60 @@ export class JsonDeckDuelHelper {
   }
 
   listDuels(params: { wallet?: string; limit?: number; includePractice?: boolean }): DuelRecordDTO[] {
-    const safeLimit = Math.min(Math.max(1, Number(params.limit) || 20), 50);
+    const res = this.listDuelsPage({
+      wallet: params.wallet,
+      limit: Math.min(Math.max(1, Number(params.limit) || 20), 50),
+      offset: 0,
+      includePractice: params.includePractice,
+    });
+    return res.duels;
+  }
+
+  listDuelsPage(params: {
+    wallet?: string;
+    mode?: "ALL" | "RANKED" | "PRACTICE";
+    includePractice?: boolean;
+    limit: number;
+    offset: number;
+  }): {
+    duels: DuelRecordDTO[];
+    total: number;
+    dailySummary?: DuelDailySummaryDTO;
+  } {
+    const safeLimit = Math.min(Math.max(1, Math.floor(params.limit || 10)), 50);
+    const safeOffset = Math.max(0, Math.floor(params.offset || 0));
     const cleanWallet = params.wallet ? params.wallet.trim().toLowerCase() : null;
     const includePractice = Boolean(params.includePractice);
-    const filtered: DuelRecordDTO[] = [];
+    const modeFilter = params.mode === "RANKED" || params.mode === "PRACTICE" ? params.mode : "ALL";
+    const matching: DuelRecordDTO[] = [];
     for (const entry of this.duels) {
       const d = entry.duel;
       if (cleanWallet && d.challengerWallet !== cleanWallet && d.defenderWallet !== cleanWallet) continue;
-      if (!includePractice && d.mode === "PRACTICE") continue;
-      filtered.push(d);
-      if (filtered.length >= safeLimit) break;
+      if (!includePractice || modeFilter === "RANKED") {
+        if (d.mode !== "RANKED_PVP" && d.mode !== "RANKED_BOT") continue;
+      } else if (modeFilter === "PRACTICE") {
+        if (d.mode !== "PRACTICE") continue;
+      }
+      matching.push(d);
     }
-    return filtered;
+
+    let dailySummary: DuelDailySummaryDTO | undefined;
+    if (cleanWallet && includePractice) {
+      const todayUtc = formatUtcDay(this.ctx.getNow());
+      const rankedSettledToday = this.countRankedSettledToday(cleanWallet, todayUtc);
+      dailySummary = {
+        playDayUtc: todayUtc,
+        rankedSettledToday,
+        dailyXpDuelsRemaining: Math.max(0, DAILY_DUEL_MATCH_XP_CAP - rankedSettledToday),
+        dailyRatingDuelsRemaining: Math.max(0, DAILY_RANKED_RATING_DUEL_CAP - rankedSettledToday),
+      };
+    }
+
+    return {
+      duels: matching.slice(safeOffset, safeOffset + safeLimit),
+      total: matching.length,
+      ...(dailySummary ? { dailySummary } : {}),
+    };
   }
 
   verifyDuelById(duelId: string): ReplayVerificationResult | null {
@@ -1034,19 +1144,59 @@ export class JsonDeckDuelHelper {
     });
   }
 
-  getDuelStandings(params?: { seasonId?: string; limit?: number }): DuelStandingDTO[] {
-    const seasonId = String(params?.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
-    const safeLimit = Math.min(Math.max(1, Number(params?.limit) || 50), 100);
-    const rows = Array.from(this.standings.values())
-      .filter((s) => s.seasonId === seasonId)
+  private getSortedStandingsForSeason(seasonId: string): StoredStandingRecord[] {
+    return Array.from(this.standings.values())
+      .filter((s) => s.seasonId === seasonId && s.wins + s.losses + s.draws + s.defensesWon > 0)
       .sort((a, b) => b.rating - a.rating || b.wins - a.wins || a.wallet.localeCompare(b.wallet));
-    return rows.slice(0, safeLimit).map((r) => this.toStandingDto(r));
+  }
+
+  getDuelStandings(params?: { seasonId?: string; limit?: number }): DuelStandingDTO[] {
+    const res = this.getDuelStandingsPage({
+      seasonId: params?.seasonId,
+      limit: Math.min(Math.max(1, Number(params?.limit) || 50), 100),
+      offset: 0,
+    });
+    return res.standings;
+  }
+
+  getDuelStandingsPage(params: {
+    seasonId?: string;
+    limit: number;
+    offset: number;
+  }): { standings: DuelStandingDTO[]; total: number } {
+    const seasonId = String(params.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
+    const safeLimit = Math.min(Math.max(1, Math.floor(params.limit || 10)), 100);
+    const safeOffset = Math.max(0, Math.floor(params.offset || 0));
+    const rows = this.getSortedStandingsForSeason(seasonId);
+    return {
+      total: rows.length,
+      standings: rows.slice(safeOffset, safeOffset + safeLimit).map((r, idx) => ({
+        ...this.toStandingDto(r),
+        rank: safeOffset + idx + 1,
+      })),
+    };
+  }
+
+  getDuelStandingForWallet(params: { seasonId?: string; wallet: string }): DuelStandingDTO | null {
+    const seasonId = String(params.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
+    const walletLower = params.wallet.trim().toLowerCase();
+    const rows = this.getSortedStandingsForSeason(seasonId);
+    const idx = rows.findIndex((r) => r.wallet === walletLower);
+    if (idx < 0) return null;
+    return {
+      ...this.toStandingDto(rows[idx]),
+      rank: idx + 1,
+    };
   }
 
   getAllSeasonStandingWallets(seasonId = DEFAULT_DUEL_SEASON_ID): Map<string, StoredStandingRecord> {
     const map = new Map<string, StoredStandingRecord>();
     for (const row of this.standings.values()) {
-      if (row.seasonId === seasonId && row.wallet !== HOUSE_BOT_WALLET) {
+      if (
+        row.seasonId === seasonId &&
+        row.wallet !== HOUSE_BOT_WALLET &&
+        row.wins + row.losses + row.draws + row.defensesWon > 0
+      ) {
         map.set(row.wallet, row);
       }
     }

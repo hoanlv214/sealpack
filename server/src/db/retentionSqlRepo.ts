@@ -3,17 +3,18 @@ import type { Pool, PoolClient } from "pg";
 import { DAILY_CAPSULE_CARDS, type CardTemplate, type RarityTier } from "../catalog/cards.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { computeDuelTier } from "../services/deckDuelEngine.js";
+import { computeLevelV1 } from "../services/progression.js";
 import type { PullRecord } from "../services/store.js";
 import { getBinderDataSql } from "./ledgerSqlRepo.js";
 import {
-  getProgressionDataSql,
   recordProgressionEventTx,
   syncAutoUnlockedCosmeticsTx,
 } from "./progressionSqlRepo.js";
 import { deriveGenericGrade, deriveGradingId, deriveParallelLabel, deriveVaultId } from "./slabNftSqlRepo.js";
-import { buildCardTemplateFromRow, iso } from "./sqlHelpers.js";
+import { buildCardTemplateFromRow, HOUSE_BOT_WALLET, iso } from "./sqlHelpers.js";
 import type {
   CardFundingSource,
+  CosmeticItemDTO,
   DailyClaimResultDTO,
   DailyStatusDTO,
   PublicShowcaseCardDTO,
@@ -24,7 +25,6 @@ import type {
 } from "./types.js";
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
-const HOUSE_BOT_WALLET = "0x000000000000000000000000000000000000b075";
 
 export class DailyAlreadyClaimedError extends Error {
   readonly code = "ALREADY_CLAIMED_TODAY";
@@ -110,11 +110,11 @@ export function drawDailyCapsuleCard(): CardTemplate {
 
 export function sanitizeShowcaseText(raw: unknown, maxLen: number): string {
   if (typeof raw !== "string") return "";
-  return raw
+  const cleaned = raw
     .replace(/[\u0000-\u001F\u007F<>]/g, "")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxLen);
+    .trim();
+  return Array.from(cleaned).slice(0, maxLen).join("").trim();
 }
 
 export function normalizeFeaturedCardIds(raw: unknown): string[] {
@@ -287,38 +287,42 @@ export async function getDailyStatusSql(
   };
 }
 
-async function resolveExistingDailyClaimTx(
+type DailyClaimRow = {
+  claim_id: string;
+  claim_day_utc: string;
+  card_instance_id: string;
+  streak_day: number;
+  xp_awarded: number;
+  idempotency_key: string | null;
+  created_at: Date | string;
+  card_definition_id: string;
+  machine_id: string;
+  name: string;
+  set_name: string;
+  rarity: RarityTier;
+  grade: string;
+  fmv_usdc: string;
+  edition: string;
+  tagline: string;
+  artwork_id: string;
+  pool_copies: number;
+  legacy_record: PullRecord;
+  current_streak: number | null;
+  longest_streak: number | null;
+  total_claims: number | null;
+};
+
+async function fetchDailyClaimRowTx(
   client: PoolClient,
   walletLower: string,
-  todayUtc: string,
-  nextResetUtcIso: string,
-): Promise<{ result: DailyClaimResultDTO; idempotencyKey: string | null } | null> {
-  const res = await client.query<{
-    claim_id: string;
-    card_instance_id: string;
-    streak_day: number;
-    xp_awarded: number;
-    idempotency_key: string | null;
-    created_at: Date | string;
-    card_definition_id: string;
-    machine_id: string;
-    name: string;
-    set_name: string;
-    rarity: RarityTier;
-    grade: string;
-    fmv_usdc: string;
-    edition: string;
-    tagline: string;
-    artwork_id: string;
-    pool_copies: number;
-    legacy_record: PullRecord;
-    current_streak: number | null;
-    longest_streak: number | null;
-    total_claims: number | null;
-  }>(
+  filter: { todayUtc: string } | { idempotencyKey: string },
+): Promise<DailyClaimRow | null> {
+  const byIdem = "idempotencyKey" in filter;
+  const res = await client.query<DailyClaimRow>(
     `
     SELECT
-      dc.claim_id, dc.card_instance_id, dc.streak_day, dc.xp_awarded, dc.idempotency_key, dc.created_at,
+      dc.claim_id, to_char(dc.claim_day_utc, 'YYYY-MM-DD') AS claim_day_utc,
+      dc.card_instance_id, dc.streak_day, dc.xp_awarded, dc.idempotency_key, dc.created_at,
       ci.card_definition_id, ci.machine_id,
       cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies,
       sp.record AS legacy_record,
@@ -328,44 +332,56 @@ async function resolveExistingDailyClaimTx(
     JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
     JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
     LEFT JOIN sealpack_daily_streaks ds ON ds.wallet_address = dc.wallet_address
-    WHERE dc.wallet_address = $1 AND dc.claim_day_utc = $2::date
+    WHERE dc.wallet_address = $1 AND ${byIdem ? "dc.idempotency_key = $2" : "dc.claim_day_utc = $2::date"}
     LIMIT 1
     `,
-    [walletLower, todayUtc],
+    [walletLower, byIdem ? filter.idempotencyKey : filter.todayUtc],
   );
-  const row = res.rows[0];
-  if (!row) return null;
+  return res.rows[0] ?? null;
+}
 
+function buildExistingClaimResult(
+  walletLower: string,
+  row: DailyClaimRow,
+  todayUtc: string,
+  nextResetUtcIso: string,
+  todayRow: DailyClaimRow | null,
+): { result: DailyClaimResultDTO; idempotencyKey: string | null } {
   const streakDay = Number(row.streak_day);
-  const currentStreak = Math.max(streakDay, Number(row.current_streak ?? streakDay));
+  const currentStreak = Math.max(
+    todayRow ? Number(todayRow.streak_day) : streakDay,
+    Number(row.current_streak ?? streakDay),
+  );
   const longestStreak = Math.max(currentStreak, Number(row.longest_streak ?? streakDay));
   const totalClaims = Math.max(1, Number(row.total_claims ?? 1));
-  const claimedAt = iso(row.created_at)!;
-  const card = buildCardTemplateFromRow(row);
+  const todayStatusSource = row.claim_day_utc === todayUtc ? row : todayRow;
+
   const status: DailyStatusDTO = {
     wallet: walletLower,
     todayUtc,
     nextResetUtcIso,
-    claimedToday: true,
+    claimedToday: Boolean(todayStatusSource),
     currentStreak,
     longestStreak,
     totalClaims,
     nextStreakMilestone: computeNextStreakMilestone(currentStreak),
-    todayClaim: {
-      claimId: row.claim_id,
-      cardInstanceId: row.card_instance_id,
-      streakDay,
-      xpAwarded: Number(row.xp_awarded),
-      claimedAt,
-      card,
-    },
+    todayClaim: todayStatusSource
+      ? {
+          claimId: todayStatusSource.claim_id,
+          cardInstanceId: todayStatusSource.card_instance_id,
+          streakDay: Number(todayStatusSource.streak_day),
+          xpAwarded: Number(todayStatusSource.xp_awarded),
+          claimedAt: iso(todayStatusSource.created_at)!,
+          card: buildCardTemplateFromRow(todayStatusSource),
+        }
+      : null,
   };
 
   return {
     idempotencyKey: row.idempotency_key ?? null,
     result: {
       claimId: row.claim_id,
-      claimDayUtc: todayUtc,
+      claimDayUtc: row.claim_day_utc,
       streakDay,
       longestStreak,
       totalClaims,
@@ -374,6 +390,35 @@ async function resolveExistingDailyClaimTx(
       pull: row.legacy_record,
       status,
     },
+  };
+}
+
+async function resolveExistingDailyClaimTx(
+  client: PoolClient,
+  walletLower: string,
+  todayUtc: string,
+  nextResetUtcIso: string,
+  cleanIdemKey: string | null,
+): Promise<{ result: DailyClaimResultDTO; idempotencyKey: string | null; matchedByIdem: boolean } | null> {
+  if (cleanIdemKey) {
+    const byIdemRow = await fetchDailyClaimRowTx(client, walletLower, { idempotencyKey: cleanIdemKey });
+    if (byIdemRow) {
+      const todayRow =
+        byIdemRow.claim_day_utc === todayUtc
+          ? byIdemRow
+          : await fetchDailyClaimRowTx(client, walletLower, { todayUtc });
+      return {
+        ...buildExistingClaimResult(walletLower, byIdemRow, todayUtc, nextResetUtcIso, todayRow),
+        matchedByIdem: true,
+      };
+    }
+  }
+
+  const todayRow = await fetchDailyClaimRowTx(client, walletLower, { todayUtc });
+  if (!todayRow) return null;
+  return {
+    ...buildExistingClaimResult(walletLower, todayRow, todayUtc, nextResetUtcIso, todayRow),
+    matchedByIdem: false,
   };
 }
 
@@ -404,9 +449,9 @@ export async function claimDailyFreePackSql(
   const nowIso = timeRes.rows[0].now_iso;
   const nextResetUtcIso = getNextResetUtcIso(todayUtc);
 
-  const existing = await resolveExistingDailyClaimTx(client, walletLower, todayUtc, nextResetUtcIso);
+  const existing = await resolveExistingDailyClaimTx(client, walletLower, todayUtc, nextResetUtcIso, cleanIdemKey);
   if (existing) {
-    if (cleanIdemKey && existing.idempotencyKey === cleanIdemKey) {
+    if (existing.matchedByIdem && cleanIdemKey && existing.idempotencyKey === cleanIdemKey) {
       return existing.result;
     }
     throw new DailyAlreadyClaimedError(todayUtc, nextResetUtcIso, existing.result.status);
@@ -732,7 +777,7 @@ export async function updateMyShowcaseSettingsSql(
 
 export async function getPublicShowcaseSql(
   pool: Pool,
-  withTx: <T>(fn: (c: PoolClient) => Promise<T>) => Promise<T>,
+  _withTx: <T>(fn: (c: PoolClient) => Promise<T>) => Promise<T>,
   params: { targetWallet: string; viewerWallet?: string | null },
 ): Promise<PublicShowcaseDTO | null> {
   const targetLower = params.targetWallet.trim().toLowerCase();
@@ -761,9 +806,34 @@ export async function getPublicShowcaseSql(
 
   const pinnedIds = Array.isArray(profile?.featured_card_ids) ? profile.featured_card_ids.map(String) : [];
 
-  const [prog, binder, dailyStatus, featuredRows, duelStandingRes, recentDuelsRes] = await Promise.all([
-    getProgressionDataSql(pool, withTx, targetLower),
-    getBinderDataSql(pool, targetLower),
+  const [xpRes, cosmeticsRes, binder, dailyStatus, featuredRows, duelStandingRes, recentDuelsRes] = await Promise.all([
+    pool.query<{ total_xp: number }>(`SELECT total_xp FROM sealpack_player_xp WHERE wallet = $1`, [targetLower]),
+    pool.query<{
+      cosmetic_id: string;
+      kind: "FRAME" | "BADGE";
+      name: string;
+      description: string;
+      css_class: string;
+      unlock_rule_type: string;
+      unlock_threshold: number;
+      unlock_ref: string | null;
+      unlocked: boolean;
+      equipped: boolean;
+    }>(
+      `
+      SELECT
+        c.cosmetic_id, c.kind, c.name, c.description, c.css_class,
+        c.unlock_rule_type, c.unlock_threshold, c.unlock_ref,
+        (pc.cosmetic_id IS NOT NULL) AS unlocked,
+        COALESCE(pc.equipped, FALSE) AS equipped
+      FROM sealpack_cosmetics c
+      LEFT JOIN sealpack_player_cosmetics pc
+        ON pc.cosmetic_id = c.cosmetic_id AND pc.wallet = $1
+      ORDER BY c.sort_order ASC
+      `,
+      [targetLower],
+    ),
+    getBinderDataSql(pool, targetLower, { includeHistorical: isOwner }),
     getDailyStatusSql(pool, targetLower),
     pinnedIds.length > 0
       ? pool.query<{
@@ -813,7 +883,9 @@ export async function getPublicShowcaseSql(
       `
       SELECT season_id, rating, peak_rating, wins, losses, draws, defenses_won, win_streak, best_win_streak
       FROM sealpack_duel_standings
-      WHERE season_id = 'S1' AND wallet_address = $1
+      WHERE season_id = 'S1'
+        AND wallet_address = $1
+        AND (wins + losses + draws + defenses_won) > 0
       `,
       [targetLower],
     ),
@@ -842,6 +914,32 @@ export async function getPublicShowcaseSql(
       [targetLower],
     ),
   ]);
+
+  const xp = computeLevelV1(xpRes.rows[0]?.total_xp ?? 0);
+  const score = binder.score;
+  const hasEquippedFrame = cosmeticsRes.rows.some((c) => c.kind === "FRAME" && c.equipped);
+  const hasEquippedBadge = cosmeticsRes.rows.some((c) => c.kind === "BADGE" && c.equipped);
+  const cosmetics: CosmeticItemDTO[] = cosmeticsRes.rows.map((c) => ({
+    cosmeticId: c.cosmetic_id,
+    kind: c.kind,
+    name: c.name,
+    description: c.description,
+    cssClass: c.css_class,
+    unlockRuleType: c.unlock_rule_type,
+    unlockThreshold: c.unlock_threshold,
+    unlockRef: c.unlock_ref,
+    unlocked:
+      c.unlocked ||
+      c.unlock_rule_type === "DEFAULT" ||
+      (c.unlock_rule_type === "LEVEL" && xp.level >= c.unlock_threshold) ||
+      (c.unlock_rule_type === "COLLECTION_SCORE" && score.totalScore >= c.unlock_threshold),
+    equipped:
+      c.equipped ||
+      (!hasEquippedFrame && c.cosmetic_id === "frame_default") ||
+      (!hasEquippedBadge && c.cosmetic_id === "badge_genesis_collector"),
+  }));
+  const equippedFrame = cosmetics.find((c) => c.kind === "FRAME" && c.equipped) || null;
+  const equippedBadge = cosmetics.find((c) => c.kind === "BADGE" && c.equipped) || null;
 
   const rowMap = new Map(featuredRows.rows.map((r) => [r.card_instance_id, r]));
   const featuredCards: PublicShowcaseCardDTO[] = [];
@@ -906,18 +1004,18 @@ export async function getPublicShowcaseSql(
     isOwnerPreview: !isPublic && isOwner,
     updatedAt: iso(profile?.updated_at) ?? null,
     stats: {
-      level: prog.xp.level,
-      totalXp: prog.xp.totalXp,
-      collectionScoreV1: prog.score.totalScore,
-      ownedSlabsCount: prog.score.ownedTotalCount,
-      uniqueCardsOwned: prog.score.ownedUniqueCount,
+      level: xp.level,
+      totalXp: xp.totalXp,
+      collectionScoreV1: score.totalScore,
+      ownedSlabsCount: score.ownedTotalCount,
+      uniqueCardsOwned: score.ownedUniqueCount,
       binderCompletionPct,
       completedBindersCount,
       currentStreak: dailyStatus.currentStreak,
       longestStreak: dailyStatus.longestStreak,
     },
-    equippedFrame: prog.equippedFrame,
-    equippedBadge: prog.equippedBadge,
+    equippedFrame,
+    equippedBadge,
     featuredCards,
     duelProfile,
   };
@@ -935,26 +1033,40 @@ export async function getRetentionMetricsSql(pool: Pool): Promise<RetentionMetri
       returning_no_spend_wallets: number;
     }>(
       `
-      WITH activity_days AS (
+      WITH promo_only_wallets AS (
+        SELECT DISTINCT wallet
+        FROM sealpack_wallet_sessions
+        WHERE auth_mode = 'promo'
+          AND wallet NOT IN (
+            SELECT wallet FROM sealpack_wallet_sessions WHERE auth_mode = 'wallet'
+          )
+      ),
+      activity_days AS (
         SELECT initial_owner_wallet AS wallet, (revealed_at AT TIME ZONE 'UTC')::date AS day_utc
         FROM sealpack_card_instances
         WHERE initial_owner_wallet <> $1
+          AND initial_owner_wallet NOT IN (SELECT wallet FROM promo_only_wallets)
         UNION
         SELECT wallet_address AS wallet, claim_day_utc AS day_utc
         FROM sealpack_daily_claims
         WHERE wallet_address <> $1
+          AND wallet_address NOT IN (SELECT wallet FROM promo_only_wallets)
         UNION
         SELECT wallet, (created_at AT TIME ZONE 'UTC')::date AS day_utc
         FROM sealpack_progression_events
         WHERE wallet <> $1
+          AND wallet NOT IN (SELECT wallet FROM promo_only_wallets)
         UNION
         SELECT proposer_wallet AS wallet, (created_at AT TIME ZONE 'UTC')::date AS day_utc
         FROM sealpack_trades
         WHERE proposer_wallet <> $1
+          AND proposer_wallet NOT IN (SELECT wallet FROM promo_only_wallets)
         UNION
         SELECT counterparty_wallet AS wallet, (COALESCE(settled_at, created_at) AT TIME ZONE 'UTC')::date AS day_utc
         FROM sealpack_trades
-        WHERE status = 'ACCEPTED' AND counterparty_wallet <> $1
+        WHERE status = 'ACCEPTED'
+          AND counterparty_wallet <> $1
+          AND counterparty_wallet NOT IN (SELECT wallet FROM promo_only_wallets)
       ),
       paid_wallets AS (
         SELECT DISTINCT LOWER(sp.payer_wallet) AS wallet
@@ -978,31 +1090,40 @@ export async function getRetentionMetricsSql(pool: Pool): Promise<RetentionMetri
           AND status NOT IN ('CANCELLED', 'EXPIRED', 'REFUNDED')
           AND sender_wallet <> $1
       ),
-      wallet_first AS (
+      wallet_span AS (
         SELECT
           ad.wallet,
-          MIN(ad.day_utc) AS first_day,
-          MAX(ad.day_utc) AS last_day,
-          COUNT(DISTINCT ad.day_utc)::int AS active_days,
-          (pw.wallet IS NOT NULL) AS has_real_spend
+          ad.day_utc,
+          MIN(ad.day_utc) OVER (PARTITION BY ad.wallet) AS first_day
         FROM activity_days ad
-        LEFT JOIN paid_wallets pw ON pw.wallet = ad.wallet
-        GROUP BY ad.wallet, pw.wallet
+      ),
+      wallet_first AS (
+        SELECT
+          ws.wallet,
+          MIN(ws.first_day) AS first_day,
+          MAX(ws.day_utc) AS last_day,
+          COUNT(DISTINCT ws.day_utc)::int AS active_days,
+          BOOL_OR(ws.day_utc = ws.first_day + 1) AS hit_d1,
+          BOOL_OR(ws.day_utc = ws.first_day + 7) AS hit_d7,
+          (pw.wallet IS NOT NULL) AS has_real_spend
+        FROM wallet_span ws
+        LEFT JOIN paid_wallets pw ON pw.wallet = ws.wallet
+        GROUP BY ws.wallet, pw.wallet
       )
       SELECT
         COUNT(*)::int AS active_wallets_total,
-        COUNT(*) FILTER (WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 1)::int AS d1_eligible,
+        COUNT(*) FILTER (WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 2)::int AS d1_eligible,
         COUNT(*) FILTER (
-          WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 1
-            AND EXISTS (SELECT 1 FROM activity_days ad1 WHERE ad1.wallet = wf.wallet AND ad1.day_utc = wf.first_day + 1)
+          WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 2
+            AND wf.hit_d1
         )::int AS d1_retained,
-        COUNT(*) FILTER (WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 7)::int AS d7_eligible,
+        COUNT(*) FILTER (WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 8)::int AS d7_eligible,
         COUNT(*) FILTER (
-          WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 7
-            AND EXISTS (SELECT 1 FROM activity_days ad7 WHERE ad7.wallet = wf.wallet AND ad7.day_utc = wf.first_day + 7)
+          WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 8
+            AND wf.hit_d7
         )::int AS d7_retained,
         COUNT(*) FILTER (
-          WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 1
+          WHERE ((NOW() AT TIME ZONE 'UTC')::date - wf.first_day) >= 2
             AND wf.last_day > wf.first_day
         )::int AS returning_any_day,
         COUNT(*) FILTER (WHERE wf.active_days >= 2 AND wf.has_real_spend = FALSE)::int AS returning_no_spend_wallets
@@ -1038,7 +1159,9 @@ export async function getRetentionMetricsSql(pool: Pool): Promise<RetentionMetri
         COUNT(*) FILTER (WHERE buyback_expires_at < NOW() AND ownership_state IN ('BOUGHT_BACK', 'BUYBACK_PENDING'))::int AS matured_bb_count
       FROM sealpack_card_instances
       WHERE funding_source = 'REAL_USDC'
+        AND COALESCE(current_owner_wallet, '') <> $1
       `,
+      [HOUSE_BOT_WALLET],
     ),
     pool.query<{ completed_binders: number }>(
       `
@@ -1049,11 +1172,13 @@ export async function getRetentionMetricsSql(pool: Pool): Promise<RetentionMetri
         JOIN sealpack_collections c ON c.collection_id = ci.collection_id
         WHERE ci.ownership_state = 'OWNED'
           AND ci.current_owner_wallet IS NOT NULL
+          AND ci.current_owner_wallet <> $1
           AND c.counts_toward_set_milestones = TRUE
         GROUP BY ci.current_owner_wallet, ci.collection_id, c.total_cards
         HAVING COUNT(DISTINCT ci.card_definition_id) >= c.total_cards
       ) completed
       `,
+      [HOUSE_BOT_WALLET],
     ),
     pool.query<{ accepted_trades: number }>(
       `SELECT COUNT(*)::int AS accepted_trades FROM sealpack_trades WHERE status = 'ACCEPTED'`,

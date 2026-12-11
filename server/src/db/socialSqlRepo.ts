@@ -769,8 +769,8 @@ export async function listGiftsSql(pool: Pool, params: { wallet?: string; limit?
   const cleanWallet = params.wallet ? params.wallet.trim().toLowerCase() : null;
   const rowsRes = await pool.query<GiftDbRow>(
     cleanWallet
-      ? `SELECT * FROM sealpack_gifts WHERE sender_wallet = $1 OR recipient_wallet = $1 ORDER BY created_at DESC LIMIT $2`
-      : `SELECT * FROM sealpack_gifts ORDER BY created_at DESC LIMIT $1`,
+      ? `SELECT * FROM sealpack_gifts WHERE sender_wallet = $1 OR recipient_wallet = $1 ORDER BY created_at DESC, gift_id DESC LIMIT $2`
+      : `SELECT * FROM sealpack_gifts ORDER BY created_at DESC, gift_id DESC LIMIT $1`,
     cleanWallet ? [cleanWallet, safeLimit] : [safeLimit],
   );
   if (rowsRes.rows.length === 0) return [];
@@ -785,6 +785,51 @@ export async function listGiftsSql(pool: Pool, params: { wallet?: string; limit?
   }
   const revealedCardsMap = await fetchRevealedGiftCardsMap(pool, allCardIds);
   return rowsRes.rows.map((g) => mapGiftRowToDto(g, revealedCardsMap));
+}
+
+export async function listGiftsPagedSql(
+  pool: Pool,
+  params: { wallet?: string; status?: GiftStatus; limit: number; offset: number },
+): Promise<{ gifts: GiftPackDTO[]; total: number }> {
+  const safeLimit = Math.min(Math.max(1, Math.floor(params.limit || 8)), 100);
+  const safeOffset = Math.max(0, Math.floor(params.offset || 0));
+  const cleanWallet = params.wallet ? params.wallet.trim().toLowerCase() : null;
+  const conditions: string[] = [];
+  const args: unknown[] = [];
+  if (cleanWallet) {
+    args.push(cleanWallet);
+    conditions.push(`(sender_wallet = $${args.length} OR recipient_wallet = $${args.length})`);
+  }
+  if (params.status) {
+    args.push(params.status);
+    conditions.push(`status = $${args.length}`);
+  }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const pageArgs = [...args, safeLimit, safeOffset];
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM sealpack_gifts ${where}`, args),
+    pool.query<GiftDbRow>(
+      `SELECT * FROM sealpack_gifts ${where} ORDER BY created_at DESC, gift_id DESC LIMIT $${args.length + 1} OFFSET $${args.length + 2}`,
+      pageArgs,
+    ),
+  ]);
+  const total = Number(countRes.rows[0]?.cnt ?? 0);
+  if (rowsRes.rows.length === 0) return { gifts: [], total };
+
+  const allCardIds: string[] = [];
+  for (const g of rowsRes.rows) {
+    if (Array.isArray(g.revealed_card_instance_ids)) {
+      for (const id of g.revealed_card_instance_ids) {
+        allCardIds.push(String(id));
+      }
+    }
+  }
+  const revealedCardsMap = await fetchRevealedGiftCardsMap(pool, allCardIds);
+  return {
+    gifts: rowsRes.rows.map((g) => mapGiftRowToDto(g, revealedCardsMap)),
+    total,
+  };
 }
 
 // ============================================================================
@@ -970,13 +1015,15 @@ export async function acceptTradeOfferSql(
 
   const cardsRes = await client.query<{
     card_instance_id: string;
+    collection_id: string;
+    funding_source: CardFundingSource;
     ownership_state: OwnershipState;
     mint_status: string;
     current_owner_wallet: string | null;
     legacy_record: PullRecord;
   }>(
     `
-    SELECT ci.card_instance_id, ci.ownership_state, ci.mint_status, ci.current_owner_wallet, sp.record AS legacy_record
+    SELECT ci.card_instance_id, ci.collection_id, ci.funding_source, ci.ownership_state, ci.mint_status, ci.current_owner_wallet, sp.record AS legacy_record
     FROM sealpack_card_instances ci
     JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
     WHERE ci.card_instance_id = ANY($1::text[])
@@ -989,13 +1036,27 @@ export async function acceptTradeOfferSql(
 
   for (const id of offeredIds) {
     const c = byId.get(id);
-    if (!c || c.ownership_state !== "TRADE_PENDING" || c.mint_status !== "NONE" || c.current_owner_wallet !== trade.proposer_wallet) {
+    if (
+      !c ||
+      c.ownership_state !== "TRADE_PENDING" ||
+      c.mint_status !== "NONE" ||
+      c.current_owner_wallet !== trade.proposer_wallet ||
+      c.funding_source === "FREE_DAILY" ||
+      c.collection_id === "daily_capsule"
+    ) {
       throw new Error(`Offered card ${id} failed lock verification for trade settlement.`);
     }
   }
   for (const id of requestedIds) {
     const c = byId.get(id);
-    if (!c || c.ownership_state !== "OWNED" || c.mint_status !== "NONE" || c.current_owner_wallet !== trade.counterparty_wallet) {
+    if (
+      !c ||
+      c.ownership_state !== "OWNED" ||
+      c.mint_status !== "NONE" ||
+      c.current_owner_wallet !== trade.counterparty_wallet ||
+      c.funding_source === "FREE_DAILY" ||
+      c.collection_id === "daily_capsule"
+    ) {
       throw new Error(`Requested card ${id} is no longer available from counterparty (${c?.ownership_state ?? "missing"}).`);
     }
   }
@@ -1350,7 +1411,21 @@ export async function listTradesSql(
   pool: Pool,
   params: { wallet?: string; status?: TradeStatus; limit?: number },
 ): Promise<TradeOfferDTO[]> {
-  const safeLimit = Math.min(Math.max(1, Number(params.limit) || 30), 100);
+  const paged = await listTradesPagedSql(pool, {
+    wallet: params.wallet,
+    status: params.status,
+    limit: Math.min(Math.max(1, Number(params.limit) || 30), 100),
+    offset: 0,
+  });
+  return paged.trades;
+}
+
+export async function listTradesPagedSql(
+  pool: Pool,
+  params: { wallet?: string; status?: TradeStatus; limit: number; offset: number },
+): Promise<{ trades: TradeOfferDTO[]; total: number }> {
+  const safeLimit = Math.min(Math.max(1, Math.floor(params.limit || 6)), 100);
+  const safeOffset = Math.max(0, Math.floor(params.offset || 0));
   const cleanWallet = params.wallet ? params.wallet.trim().toLowerCase() : null;
   const conditions: string[] = [];
   const args: unknown[] = [];
@@ -1362,18 +1437,109 @@ export async function listTradesSql(
     args.push(params.status);
     conditions.push(`status = $${args.length}`);
   }
-  args.push(safeLimit);
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const rowsRes = await pool.query<{ trade_id: string }>(
-    `SELECT trade_id FROM sealpack_trades ${where} ORDER BY created_at DESC LIMIT $${args.length}`,
-    args,
+  const pageArgs = [...args, safeLimit, safeOffset];
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM sealpack_trades ${where}`, args),
+    pool.query<{
+      trade_id: string;
+      proposer_wallet: string;
+      counterparty_wallet: string;
+      status: TradeStatus;
+      note: string | null;
+      expires_at: Date | string;
+      receipt_content_sha256: string | null;
+      walrus_blob_id: string | null;
+      walrus_blob_sha256: string | null;
+      walrus_url: string | null;
+      created_at: Date | string;
+      settled_at: Date | string | null;
+    }>(
+      `SELECT * FROM sealpack_trades ${where} ORDER BY created_at DESC, trade_id DESC LIMIT $${args.length + 1} OFFSET $${args.length + 2}`,
+      pageArgs,
+    ),
+  ]);
+  const total = Number(countRes.rows[0]?.cnt ?? 0);
+  if (rowsRes.rows.length === 0) return { trades: [], total };
+
+  const tradeIds = rowsRes.rows.map((t) => t.trade_id);
+  const itemsRes = await pool.query<{
+    trade_id: string;
+    card_instance_id: string;
+    side: "OFFERED" | "REQUESTED";
+    is_active: boolean;
+    ownership_state: OwnershipState;
+    current_owner_wallet: string | null;
+    pool_id: string;
+    slot_index: number;
+    card_definition_id: string;
+    machine_id: MachineId;
+    name: string;
+    set_name: string;
+    rarity: RarityTier;
+    grade: string;
+    fmv_usdc: string;
+    edition: string;
+    tagline: string;
+    artwork_id: string;
+    pool_copies: number;
+  }>(
+    `
+    SELECT ti.trade_id, ti.card_instance_id, ti.side, ti.is_active, ci.ownership_state, ci.current_owner_wallet,
+           ci.pool_id, ci.slot_index, ci.card_definition_id, ci.machine_id,
+           cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
+    FROM sealpack_trade_items ti
+    JOIN sealpack_card_instances ci ON ci.card_instance_id = ti.card_instance_id
+    JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
+    WHERE ti.trade_id = ANY($1::text[])
+    ORDER BY ti.trade_id ASC, ti.side ASC, ci.fmv_usdc DESC
+    `,
+    [tradeIds],
   );
-  const out: TradeOfferDTO[] = [];
-  for (const r of rowsRes.rows) {
-    const det = await getTradeDetailSql(pool, r.trade_id);
-    if (det) out.push(det);
+
+  const itemsByTrade = new Map<string, typeof itemsRes.rows>();
+  for (const item of itemsRes.rows) {
+    let list = itemsByTrade.get(item.trade_id);
+    if (!list) {
+      list = [];
+      itemsByTrade.set(item.trade_id, list);
+    }
+    list.push(item);
   }
-  return out;
+
+  return {
+    total,
+    trades: rowsRes.rows.map((t): TradeOfferDTO => {
+      const tradeItems = itemsByTrade.get(t.trade_id) || [];
+      const mapItem = (r: (typeof itemsRes.rows)[number]): TradeItemDTO => ({
+        cardInstanceId: r.card_instance_id,
+        side: r.side,
+        isActive: r.is_active,
+        ownershipState: r.ownership_state,
+        currentOwnerWallet: r.current_owner_wallet,
+        card: buildCardTemplateFromRow(r),
+        slotIndex: Number(r.slot_index),
+        poolId: r.pool_id,
+      });
+      return {
+        tradeId: t.trade_id,
+        proposerWallet: t.proposer_wallet,
+        counterpartyWallet: t.counterparty_wallet,
+        status: t.status,
+        note: t.note,
+        expiresAt: iso(t.expires_at)!,
+        receiptContentSha256: t.receipt_content_sha256,
+        walrusBlobId: t.walrus_blob_id,
+        walrusBlobSha256: t.walrus_blob_sha256,
+        walrusUrl: t.walrus_url,
+        createdAt: iso(t.created_at)!,
+        settledAt: iso(t.settled_at),
+        offeredItems: tradeItems.filter((r) => r.side === "OFFERED").map(mapItem),
+        requestedItems: tradeItems.filter((r) => r.side === "REQUESTED").map(mapItem),
+      };
+    }),
+  };
 }
 
 // ============================================================================
@@ -1384,143 +1550,216 @@ export async function getUnifiedActivityFeedSql(
   pool: Pool,
   params: { category?: ActivityCategory; limit?: number },
 ): Promise<ActivityEventDTO[]> {
-  const category = params.category || "all";
-  const safeLimit = Math.min(Math.max(1, Number(params.limit) || 40), 100);
+  const res = await getUnifiedActivityFeedPagedSql(pool, {
+    category: params.category,
+    limit: Math.min(Math.max(1, Number(params.limit) || 40), 100),
+    offset: 0,
+  });
+  return res.events;
+}
 
-  const res = await pool.query<{
-    activity_id: string;
-    kind: ActivityEventDTO["kind"];
-    category: ActivityEventDTO["category"];
-    actor_wallet: string;
-    counterparty_wallet: string | null;
-    title: string;
-    subtitle: string;
-    amount_usdc: string | null;
-    primary_card_instance_id: string | null;
-    reference_id: string;
-    walrus_blob_id: string | null;
-    created_at: Date | string;
-  }>(
-    `
-    SELECT * FROM (
-      SELECT
-        'act_pull_' || ci.card_instance_id AS activity_id,
-        CASE WHEN ci.origin_type = 'VAULT_GRAIL' THEN 'VAULT_GRAIL' ELSE 'PACK_PULL' END AS kind,
-        'pulls' AS category,
-        ci.initial_owner_wallet AS actor_wallet,
-        NULL::text AS counterparty_wallet,
-        cc.name AS title,
-        UPPER(ci.machine_id) || ' · ' || UPPER(ci.rarity) || ' · Slot #' || (ci.slot_index + 1)::text AS subtitle,
-        ci.fmv_usdc::text AS amount_usdc,
-        ci.card_instance_id AS primary_card_instance_id,
-        ci.card_instance_id AS reference_id,
-        ci.walrus_blob_id,
-        ci.revealed_at AS created_at
-      FROM sealpack_card_instances ci
-      JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
-      WHERE ci.origin_type IN ('PACK_PULL', 'VAULT_GRAIL')
+export async function getUnifiedActivityFeedPagedSql(
+  pool: Pool,
+  params: { category?: ActivityCategory; limit: number; offset: number },
+): Promise<{ events: ActivityEventDTO[]; total: number }> {
+  const category: ActivityCategory = params.category || "all";
+  const safeLimit = Math.min(Math.max(1, Math.floor(params.limit || 20)), 100);
+  const safeOffset = Math.min(Math.max(0, Math.floor(params.offset || 0)), 2000);
+  const branchLimit = safeOffset + safeLimit;
 
-      UNION ALL
+  const [countRes, res] = await Promise.all([
+    pool.query<{ total: number }>(
+      `
+      SELECT (
+        CASE WHEN ($1 = 'all' OR $1 = 'pulls') THEN (
+          SELECT COUNT(*)::int FROM sealpack_card_instances ci
+          WHERE ci.origin_type IN ('PACK_PULL', 'VAULT_GRAIL')
+        ) ELSE 0 END
+        +
+        CASE WHEN ($1 = 'all' OR $1 = 'battles') THEN (
+          SELECT COUNT(*)::int FROM sealpack_battles b
+          WHERE b.status = 'SETTLED' AND b.winner_wallet IS NOT NULL
+        ) ELSE 0 END
+        +
+        CASE WHEN ($1 = 'all' OR $1 = 'gifts') THEN (
+          SELECT COUNT(*)::int FROM sealpack_gifts
+        ) ELSE 0 END
+        +
+        CASE WHEN ($1 = 'all' OR $1 = 'trades') THEN (
+          SELECT COUNT(*)::int FROM sealpack_trades t
+          WHERE t.status = 'ACCEPTED'
+        ) ELSE 0 END
+        +
+        CASE WHEN ($1 = 'all' OR $1 = 'duels') THEN (
+          SELECT COUNT(*)::int FROM sealpack_duels d
+          WHERE d.mode IN ('RANKED_PVP', 'RANKED_BOT')
+        ) ELSE 0 END
+      )::int AS total
+      `,
+      [category],
+    ),
+    pool.query<{
+      activity_id: string;
+      kind: ActivityEventDTO["kind"];
+      category: ActivityEventDTO["category"];
+      actor_wallet: string;
+      counterparty_wallet: string | null;
+      title: string;
+      subtitle: string;
+      amount_usdc: string | null;
+      primary_card_instance_id: string | null;
+      reference_id: string;
+      walrus_blob_id: string | null;
+      created_at: Date | string;
+    }>(
+      `
+      SELECT * FROM (
+        SELECT * FROM (
+          SELECT
+            'act_pull_' || ci.card_instance_id AS activity_id,
+            CASE WHEN ci.origin_type = 'VAULT_GRAIL' THEN 'VAULT_GRAIL' ELSE 'PACK_PULL' END AS kind,
+            'pulls' AS category,
+            ci.initial_owner_wallet AS actor_wallet,
+            NULL::text AS counterparty_wallet,
+            cc.name AS title,
+            UPPER(ci.machine_id) || ' · ' || UPPER(ci.rarity) || ' · Slot #' || (ci.slot_index + 1)::text AS subtitle,
+            ci.fmv_usdc::text AS amount_usdc,
+            ci.card_instance_id AS primary_card_instance_id,
+            ci.card_instance_id AS reference_id,
+            ci.walrus_blob_id,
+            ci.revealed_at AS created_at
+          FROM sealpack_card_instances ci
+          JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
+          WHERE ($1 = 'all' OR $1 = 'pulls')
+            AND ci.origin_type IN ('PACK_PULL', 'VAULT_GRAIL')
+          ORDER BY ci.revealed_at DESC, ci.card_instance_id DESC
+          LIMIT $2
+        ) p_branch
 
-      SELECT
-        'act_bat_' || b.battle_id AS activity_id,
-        'BATTLE_SETTLED' AS kind,
-        'battles' AS category,
-        b.winner_wallet AS actor_wallet,
-        b.creator_wallet AS counterparty_wallet,
-        UPPER(b.machine_id) || ' ' || b.mode || ' Battle Won' AS title,
-        b.win_rule || ' · ' || b.packs_per_player::text || 'x pack · ' || b.max_players::text || ' seats' AS subtitle,
-        b.total_pot_fmv_usdc::text AS amount_usdc,
-        (SELECT br.card_instance_id FROM sealpack_battle_rounds br WHERE br.battle_id = b.battle_id ORDER BY br.card_fmv_usdc DESC LIMIT 1) AS primary_card_instance_id,
-        b.battle_id AS reference_id,
-        b.walrus_blob_id,
-        COALESCE(b.settled_at, b.created_at) AS created_at
-      FROM sealpack_battles b
-      WHERE b.status = 'SETTLED' AND b.winner_wallet IS NOT NULL
+        UNION ALL
 
-      UNION ALL
+        SELECT * FROM (
+          SELECT
+            'act_bat_' || b.battle_id AS activity_id,
+            'BATTLE_SETTLED' AS kind,
+            'battles' AS category,
+            b.winner_wallet AS actor_wallet,
+            b.creator_wallet AS counterparty_wallet,
+            UPPER(b.machine_id) || ' ' || b.mode || ' Battle Won' AS title,
+            b.win_rule || ' · ' || b.packs_per_player::text || 'x pack · ' || b.max_players::text || ' seats' AS subtitle,
+            b.total_pot_fmv_usdc::text AS amount_usdc,
+            (SELECT br.card_instance_id FROM sealpack_battle_rounds br WHERE br.battle_id = b.battle_id ORDER BY br.card_fmv_usdc DESC LIMIT 1) AS primary_card_instance_id,
+            b.battle_id AS reference_id,
+            b.walrus_blob_id,
+            COALESCE(b.settled_at, b.created_at) AS created_at
+          FROM sealpack_battles b
+          WHERE ($1 = 'all' OR $1 = 'battles')
+            AND b.status = 'SETTLED' AND b.winner_wallet IS NOT NULL
+          ORDER BY COALESCE(b.settled_at, b.created_at) DESC, b.battle_id DESC
+          LIMIT $2
+        ) b_branch
 
-      SELECT
-        'act_gift_' || g.gift_id AS activity_id,
-        CASE WHEN g.status = 'OPENED' THEN 'GIFT_OPENED' ELSE 'GIFT_SENT' END AS kind,
-        'gifts' AS category,
-        CASE WHEN g.status = 'OPENED' THEN g.recipient_wallet ELSE g.sender_wallet END AS actor_wallet,
-        CASE WHEN g.status = 'OPENED' THEN g.sender_wallet ELSE g.recipient_wallet END AS counterparty_wallet,
-        UPPER(g.machine_id) || ' ' || g.quantity::text || 'x Gift Pack (' || g.status || ')' AS title,
-        COALESCE(NULLIF(g.message, ''), 'Arc USDC Sealed Gift') AS subtitle,
-        g.total_cost_usdc::text AS amount_usdc,
-        CASE WHEN jsonb_array_length(g.revealed_card_instance_ids) > 0 THEN g.revealed_card_instance_ids->>0 ELSE NULL END AS primary_card_instance_id,
-        g.gift_id AS reference_id,
-        g.walrus_blob_id,
-        COALESCE(g.opened_at, g.created_at) AS created_at
-      FROM sealpack_gifts g
+        UNION ALL
 
-      UNION ALL
+        SELECT * FROM (
+          SELECT
+            'act_gift_' || g.gift_id AS activity_id,
+            CASE WHEN g.status = 'OPENED' THEN 'GIFT_OPENED' ELSE 'GIFT_SENT' END AS kind,
+            'gifts' AS category,
+            CASE WHEN g.status = 'OPENED' THEN g.recipient_wallet ELSE g.sender_wallet END AS actor_wallet,
+            CASE WHEN g.status = 'OPENED' THEN g.sender_wallet ELSE g.recipient_wallet END AS counterparty_wallet,
+            UPPER(g.machine_id) || ' ' || g.quantity::text || 'x Gift Pack (' || g.status || ')' AS title,
+            'Arc USDC Sealed Gift' AS subtitle,
+            g.total_cost_usdc::text AS amount_usdc,
+            CASE WHEN jsonb_array_length(g.revealed_card_instance_ids) > 0 THEN g.revealed_card_instance_ids->>0 ELSE NULL END AS primary_card_instance_id,
+            g.gift_id AS reference_id,
+            g.walrus_blob_id,
+            COALESCE(g.opened_at, g.created_at) AS created_at
+          FROM sealpack_gifts g
+          WHERE ($1 = 'all' OR $1 = 'gifts')
+          ORDER BY COALESCE(g.opened_at, g.created_at) DESC, g.gift_id DESC
+          LIMIT $2
+        ) g_branch
 
-      SELECT
-        'act_trade_' || t.trade_id AS activity_id,
-        'TRADE_SETTLED' AS kind,
-        'trades' AS category,
-        t.proposer_wallet AS actor_wallet,
-        t.counterparty_wallet AS counterparty_wallet,
-        'Atomic P2P Card Swap Settled' AS title,
-        (SELECT COUNT(*)::text FROM sealpack_trade_items ti WHERE ti.trade_id = t.trade_id AND ti.side = 'OFFERED')
-          || ' offered ↔ '
-          || (SELECT COUNT(*)::text FROM sealpack_trade_items ti WHERE ti.trade_id = t.trade_id AND ti.side = 'REQUESTED')
-          || ' requested' AS subtitle,
-        NULL::text AS amount_usdc,
-        (SELECT ti.card_instance_id FROM sealpack_trade_items ti WHERE ti.trade_id = t.trade_id ORDER BY ti.side ASC, ti.card_instance_id ASC LIMIT 1) AS primary_card_instance_id,
-        t.trade_id AS reference_id,
-        t.walrus_blob_id,
-        COALESCE(t.settled_at, t.created_at) AS created_at
-      FROM sealpack_trades t
-      WHERE t.status = 'ACCEPTED'
+        UNION ALL
 
-      UNION ALL
+        SELECT * FROM (
+          SELECT
+            'act_trade_' || t.trade_id AS activity_id,
+            'TRADE_SETTLED' AS kind,
+            'trades' AS category,
+            t.proposer_wallet AS actor_wallet,
+            t.counterparty_wallet AS counterparty_wallet,
+            'Atomic P2P Card Swap Settled' AS title,
+            (SELECT COUNT(*)::text FROM sealpack_trade_items ti WHERE ti.trade_id = t.trade_id AND ti.side = 'OFFERED')
+              || ' offered ↔ '
+              || (SELECT COUNT(*)::text FROM sealpack_trade_items ti WHERE ti.trade_id = t.trade_id AND ti.side = 'REQUESTED')
+              || ' requested' AS subtitle,
+            NULL::text AS amount_usdc,
+            (SELECT ti.card_instance_id FROM sealpack_trade_items ti WHERE ti.trade_id = t.trade_id ORDER BY ti.side ASC, ti.card_instance_id ASC LIMIT 1) AS primary_card_instance_id,
+            t.trade_id AS reference_id,
+            t.walrus_blob_id,
+            COALESCE(t.settled_at, t.created_at) AS created_at
+          FROM sealpack_trades t
+          WHERE ($1 = 'all' OR $1 = 'trades')
+            AND t.status = 'ACCEPTED'
+          ORDER BY COALESCE(t.settled_at, t.created_at) DESC, t.trade_id DESC
+          LIMIT $2
+        ) t_branch
 
-      SELECT
-        'act_duel_' || d.duel_id AS activity_id,
-        'DUEL_SETTLED' AS kind,
-        'duels' AS category,
-        d.challenger_wallet AS actor_wallet,
-        d.defender_wallet AS counterparty_wallet,
-        CASE
-          WHEN d.outcome = 'CHALLENGER_WIN' THEN 'Won 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
-          WHEN d.outcome = 'DEFENDER_WIN' THEN 'Lost 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
-          ELSE 'Drew 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
-        END AS title,
-        CASE WHEN d.defender_is_bot THEN 'Ranked vs House Bot' ELSE 'Ranked PvP' END
-          || ' • Rating '
-          || CASE WHEN d.rating_delta > 0 THEN '+' || d.rating_delta::text ELSE d.rating_delta::text END
-          || ' • ' || d.rules_version AS subtitle,
-        NULL::text AS amount_usdc,
-        NULL::text AS primary_card_instance_id,
-        d.duel_id AS reference_id,
-        NULL::text AS walrus_blob_id,
-        d.created_at AS created_at
-      FROM sealpack_duels d
-      WHERE d.mode IN ('RANKED_PVP', 'RANKED_BOT')
-    ) feed
-    WHERE ($1 = 'all' OR category = $1)
-    ORDER BY created_at DESC
-    LIMIT $2
-    `,
-    [category, safeLimit],
-  );
+        UNION ALL
 
-  return res.rows.map((r) => ({
-    activityId: r.activity_id,
-    kind: r.kind,
-    category: r.category,
-    actorWallet: r.actor_wallet,
-    counterpartyWallet: r.counterparty_wallet,
-    title: r.title,
-    subtitle: r.subtitle,
-    amountUsdc: r.amount_usdc !== null ? Number(r.amount_usdc) : null,
-    primaryCardInstanceId: r.primary_card_instance_id,
-    referenceId: r.reference_id,
-    walrusBlobId: r.walrus_blob_id,
-    createdAt: iso(r.created_at)!,
-  }));
+        SELECT * FROM (
+          SELECT
+            'act_duel_' || d.duel_id AS activity_id,
+            'DUEL_SETTLED' AS kind,
+            'duels' AS category,
+            d.challenger_wallet AS actor_wallet,
+            d.defender_wallet AS counterparty_wallet,
+            CASE
+              WHEN d.outcome = 'CHALLENGER_WIN' THEN 'Won 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
+              WHEN d.outcome = 'DEFENDER_WIN' THEN 'Lost 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
+              ELSE 'Drew 3-Slab Deck Duel (' || d.challenger_lane_wins::text || '–' || d.defender_lane_wins::text || ')'
+            END AS title,
+            CASE WHEN d.defender_is_bot THEN 'Ranked vs House Bot' ELSE 'Ranked PvP' END
+              || ' • Rating '
+              || CASE WHEN d.rating_delta > 0 THEN '+' || d.rating_delta::text ELSE d.rating_delta::text END
+              || ' • ' || d.rules_version AS subtitle,
+            NULL::text AS amount_usdc,
+            NULL::text AS primary_card_instance_id,
+            d.duel_id AS reference_id,
+            NULL::text AS walrus_blob_id,
+            d.created_at AS created_at
+          FROM sealpack_duels d
+          WHERE ($1 = 'all' OR $1 = 'duels')
+            AND d.mode IN ('RANKED_PVP', 'RANKED_BOT')
+          ORDER BY d.created_at DESC, d.duel_id DESC
+          LIMIT $2
+        ) d_branch
+      ) feed
+      ORDER BY created_at DESC, activity_id DESC
+      LIMIT $3 OFFSET $4
+      `,
+      [category, branchLimit, safeLimit, safeOffset],
+    ),
+  ]);
+
+  return {
+    total: Number(countRes.rows[0]?.total ?? 0),
+    events: res.rows.map((r) => ({
+      activityId: r.activity_id,
+      kind: r.kind,
+      category: r.category,
+      actorWallet: r.actor_wallet,
+      counterpartyWallet: r.counterparty_wallet,
+      title: r.title,
+      subtitle: r.subtitle,
+      amountUsdc: r.amount_usdc !== null ? Number(r.amount_usdc) : null,
+      primaryCardInstanceId: r.primary_card_instance_id,
+      referenceId: r.reference_id,
+      walrusBlobId: r.walrus_blob_id,
+      createdAt: iso(r.created_at)!,
+    })),
+  };
 }
 

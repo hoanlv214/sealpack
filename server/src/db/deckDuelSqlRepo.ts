@@ -9,7 +9,6 @@ import {
   buildPartialIntelPreview,
   buildStarterLoanerDeck,
   computeBinderMasteryBonus,
-  computeDeckSynergy,
   computeDuelMatchXp,
   computeDuelTier,
   computeSeasonalChallengerRating,
@@ -34,9 +33,11 @@ import {
   type ReplayVerificationResult,
 } from "../services/deckDuelEngine.js";
 import { recordProgressionEventTx, syncAutoUnlockedCosmeticsTx } from "./progressionSqlRepo.js";
-import { iso } from "./sqlHelpers.js";
+import { HOUSE_BOT_WALLET, iso } from "./sqlHelpers.js";
+import type { NetworkId } from "../config.js";
 import type {
   CardFundingSource,
+  DuelDailySummaryDTO,
   DuelDeckDTO,
   DuelDeckSlotDTO,
   DuelOpponentOfferDTO,
@@ -47,8 +48,9 @@ import type {
   PlayDeckDuelResultDTO,
 } from "./types.js";
 
+export { HOUSE_BOT_WALLET };
 export const DEFAULT_DUEL_SEASON_ID = "S1" as const;
-export const HOUSE_BOT_WALLET = "0x000000000000000000000000000000000000b075" as const;
+export const ACTIVE_DUEL_SEASONS: ReadonlySet<string> = new Set([DEFAULT_DUEL_SEASON_ID]);
 export const OFFER_TOKEN_TTL_MS = 5 * 60 * 1000;
 const OFFER_DOMAIN_LABEL = "sealpack:deck_duel_offer_v1" as const;
 
@@ -64,7 +66,8 @@ export type DeckDuelErrorCode =
   | "OPPONENT_DAILY_COOLDOWN"
   | "CHALLENGER_DECK_INVALIDATED"
   | "DEFENDER_DECK_STALE"
-  | "DEFENDER_DEFENSE_DISABLED";
+  | "DEFENDER_DEFENSE_DISABLED"
+  | "PRACTICE_REQUIRES_RANKED_FIRST";
 
 export class DeckDuelError extends Error {
   readonly code: DeckDuelErrorCode;
@@ -78,9 +81,31 @@ export class DeckDuelError extends Error {
   }
 }
 
+export function assertActiveDuelSeason(raw?: string): string {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  const season = clean || DEFAULT_DUEL_SEASON_ID;
+  if (!ACTIVE_DUEL_SEASONS.has(season)) {
+    throw new DeckDuelError(
+      "INVALID_DECK",
+      400,
+      `Season "${season}" is not active. Only "${DEFAULT_DUEL_SEASON_ID}" is currently enabled.`,
+    );
+  }
+  return season;
+}
+
+export function deriveBotOfferId(botSeed: string, networkId: NetworkId = "testnet"): string {
+  const hex = createHash("sha256")
+    .update(Buffer.from(`${networkId}:${botSeed}`, "utf8"))
+    .digest("hex")
+    .slice(0, 16);
+  return `doff_bot_${hex}`;
+}
+
 export interface MatchOfferPayload {
   offerId: string;
   seasonId: string;
+  networkId?: NetworkId;
   mode: "RANKED_PVP" | "RANKED_BOT";
   challengerWallet: string;
   defenderWallet: string;
@@ -91,12 +116,14 @@ export interface MatchOfferPayload {
   exp: number;
 }
 
-function deriveOfferHmacKey(secretOverride?: string): Buffer {
+function deriveOfferHmacKey(secretOverride?: string, networkId: NetworkId = "testnet"): Buffer {
   const rawSecret = secretOverride ?? process.env.DECK_DUEL_OFFER_SECRET ?? "";
   const clean = String(rawSecret).trim();
+  const domainLabel = `${OFFER_DOMAIN_LABEL}:${networkId}`;
+  const isProd = String(process.env.NODE_ENV || "").toLowerCase() === "production";
 
   if (!clean) {
-    if (String(process.env.NODE_ENV || "").toLowerCase() === "production") {
+    if (isProd) {
       throw new Error(
         "DECK_DUEL_OFFER_SECRET must be set in production (minimum 32 chars); refusing insecure fallback.",
       );
@@ -110,21 +137,29 @@ function deriveOfferHmacKey(secretOverride?: string): Buffer {
         "[DeckDuel] DECK_DUEL_OFFER_SECRET not configured; using ephemeral per-process dev secret.",
       );
     }
-    return createHmac("sha256", processEphemeralOfferSecret).update(OFFER_DOMAIN_LABEL, "utf8").digest();
+    return createHmac("sha256", processEphemeralOfferSecret).update(domainLabel, "utf8").digest();
+  }
+
+  if (isProd && !secretOverride && clean.length < 32) {
+    throw new Error(
+      "DECK_DUEL_OFFER_SECRET must be at least 32 characters in production.",
+    );
   }
 
   return createHmac("sha256", Buffer.from(clean, "utf8"))
-    .update(OFFER_DOMAIN_LABEL, "utf8")
+    .update(domainLabel, "utf8")
     .digest();
 }
 
 export function signMatchOfferToken(
   payload: MatchOfferPayload,
-  opts?: { secretOverride?: string },
+  opts?: { secretOverride?: string; networkId?: NetworkId },
 ): string {
+  const netId: NetworkId = opts?.networkId ?? payload.networkId ?? "testnet";
   const normalized: MatchOfferPayload = {
     offerId: String(payload.offerId || "").trim(),
-    seasonId: String(payload.seasonId || DEFAULT_DUEL_SEASON_ID).trim(),
+    seasonId: assertActiveDuelSeason(payload.seasonId),
+    networkId: netId,
     mode: payload.mode,
     challengerWallet: payload.challengerWallet.trim().toLowerCase(),
     defenderWallet: payload.defenderWallet.trim().toLowerCase(),
@@ -137,7 +172,7 @@ export function signMatchOfferToken(
     exp: Math.floor(payload.exp),
   };
   const bodyB64 = Buffer.from(JSON.stringify(normalized), "utf8").toString("base64url");
-  const sigB64 = createHmac("sha256", deriveOfferHmacKey(opts?.secretOverride))
+  const sigB64 = createHmac("sha256", deriveOfferHmacKey(opts?.secretOverride, netId))
     .update(bodyB64, "utf8")
     .digest("base64url");
   return `${bodyB64}.${sigB64}`;
@@ -146,8 +181,9 @@ export function signMatchOfferToken(
 export function verifyMatchOfferToken(
   token: string,
   expectedChallengerWallet: string,
-  opts?: { secretOverride?: string; nowMs?: number },
+  opts?: { secretOverride?: string; nowMs?: number; networkId?: NetworkId },
 ): MatchOfferPayload {
+  const netId: NetworkId = opts?.networkId ?? "testnet";
   const cleanToken = String(token || "").trim();
   const dotIdx = cleanToken.indexOf(".");
   if (dotIdx <= 0 || dotIdx === cleanToken.length - 1) {
@@ -160,7 +196,7 @@ export function verifyMatchOfferToken(
     throw new DeckDuelError("INVALID_OR_EXPIRED_OFFER", 400, "Malformed matchOfferToken signature.");
   }
 
-  const expectedSigBuf = createHmac("sha256", deriveOfferHmacKey(opts?.secretOverride))
+  const expectedSigBuf = createHmac("sha256", deriveOfferHmacKey(opts?.secretOverride, netId))
     .update(bodyB64, "utf8")
     .digest();
 
@@ -186,10 +222,25 @@ export function verifyMatchOfferToken(
   }
 
   const nowMs = opts?.nowMs ?? Date.now();
-  if (!parsed || typeof parsed !== "object" || typeof parsed.exp !== "number" || nowMs > parsed.exp) {
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    typeof parsed.exp !== "number" ||
+    !Number.isFinite(parsed.exp) ||
+    nowMs > parsed.exp
+  ) {
     throw new DeckDuelError("INVALID_OR_EXPIRED_OFFER", 400, "Match offer token has expired.");
   }
 
+  if ((parsed.networkId ?? "testnet") !== netId) {
+    throw new DeckDuelError(
+      "INVALID_OR_EXPIRED_OFFER",
+      400,
+      "Match offer token belongs to a different SealPack network.",
+    );
+  }
+
+  const seasonId = assertActiveDuelSeason(parsed.seasonId);
   const cleanExpectedChallenger = expectedChallengerWallet.trim().toLowerCase();
   if (
     String(parsed.challengerWallet || "").trim().toLowerCase() !== cleanExpectedChallenger ||
@@ -207,7 +258,8 @@ export function verifyMatchOfferToken(
 
   return {
     offerId: String(parsed.offerId),
-    seasonId: String(parsed.seasonId || DEFAULT_DUEL_SEASON_ID),
+    seasonId,
+    networkId: netId,
     mode: parsed.mode,
     challengerWallet: cleanExpectedChallenger,
     defenderWallet: String(parsed.defenderWallet).trim().toLowerCase(),
@@ -298,6 +350,7 @@ interface StandingRow {
   win_streak: number;
   best_win_streak: number;
   last_duel_at: Date | string | null;
+  updated_at?: Date | string;
 }
 
 interface DuelDbRow {
@@ -473,11 +526,6 @@ function hydrateDeckDto(params: {
   }
 
   const check = validateDeckComposition(valInputs, { mode: "RANKED_PVP" });
-  const synergy = computeDeckSynergy([
-    slots[0].combatFaction,
-    slots[1].combatFaction,
-    slots[2].combatFaction,
-  ]);
 
   return {
     wallet: walletLower,
@@ -487,7 +535,7 @@ function hydrateDeckDto(params: {
     isDeckValid: check.valid,
     validationErrors: check.errors,
     totalStars,
-    synergyKind: check.valid ? synergy.kind : check.synergy?.kind ?? null,
+    synergyKind: check.synergy?.kind ?? null,
     synergyBonusPerLane: check.synergy?.bonusPerLane ?? 0,
     slots,
     updatedAt: iso(params.deck.updated_at)!,
@@ -677,6 +725,48 @@ export async function setDefenseConsentSql(
 
   await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`duel_play:${walletLower}`]);
 
+  const deckRes = await client.query<DeckRow>(
+    `
+    SELECT wallet_address, deck_name, slot_1_card_id, slot_2_card_id, slot_3_card_id,
+           deck_hash, is_defense_eligible, updated_at
+    FROM sealpack_duel_decks
+    WHERE wallet_address = $1
+    FOR UPDATE
+    `,
+    [walletLower],
+  );
+  const existing = deckRes.rows[0];
+  if (!existing) {
+    throw new DeckDuelError(
+      "INVALID_DECK",
+      400,
+      "Save a valid 3-Slab Deck before changing Defense PvP consent.",
+    );
+  }
+
+  const [cardMap, masteryAll] = await Promise.all([
+    fetchDeckCardRows(
+      client,
+      [existing.slot_1_card_id, existing.slot_2_card_id, existing.slot_3_card_id],
+      { forShare: true },
+    ),
+    fetchUniqueSetCountsByWallet(client, [walletLower]),
+  ]);
+
+  const currentDto = hydrateDeckDto({
+    deck: existing,
+    cardMap,
+    masteryCounts: masteryAll.get(walletLower) ?? new Map(),
+  });
+
+  if (params.enabled && !currentDto.isDeckValid) {
+    throw new DeckDuelError(
+      "CHALLENGER_DECK_INVALIDATED",
+      409,
+      "Your saved deck contains an ineligible or unowned Slab. Save a legal 3-Slab Deck before enabling Defense PvP.",
+    );
+  }
+
   const updRes = await client.query<DeckRow>(
     `
     UPDATE sealpack_duel_decks
@@ -687,27 +777,12 @@ export async function setDefenseConsentSql(
     `,
     [walletLower, params.enabled],
   );
-  const deck = updRes.rows[0];
-  if (!deck) {
-    throw new DeckDuelError(
-      "INVALID_DECK",
-      400,
-      "Save a valid 3-Slab Deck before changing Defense PvP consent.",
-    );
-  }
 
-  const [cardMap, masteryAll] = await Promise.all([
-    fetchDeckCardRows(client, [deck.slot_1_card_id, deck.slot_2_card_id, deck.slot_3_card_id], {
-      forShare: true,
-    }),
-    fetchUniqueSetCountsByWallet(client, [walletLower]),
-  ]);
-
-  return hydrateDeckDto({
-    deck,
-    cardMap,
-    masteryCounts: masteryAll.get(walletLower) ?? new Map(),
-  });
+  return {
+    ...currentDto,
+    isDefenseEligible: Boolean(updRes.rows[0].is_defense_eligible),
+    updatedAt: iso(updRes.rows[0].updated_at)!,
+  };
 }
 
 export function shortWalletLabel(wallet: string): string {
@@ -719,12 +794,14 @@ export async function listDuelOpponentsSql(
   params: {
     challengerWallet: string;
     seasonId?: string;
+    networkId?: NetworkId;
     nowOverride?: Date;
     offerSecretOverride?: string;
   },
 ): Promise<DuelOpponentOfferDTO[]> {
   const challengerLower = params.challengerWallet.trim().toLowerCase();
-  const seasonId = String(params.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
+  const seasonId = assertActiveDuelSeason(params.seasonId);
+  const netId: NetworkId = params.networkId ?? "testnet";
   const nowMs = params.nowOverride ? params.nowOverride.getTime() : Date.now();
   const todayUtc = params.nowOverride
     ? params.nowOverride.toISOString().slice(0, 10)
@@ -735,18 +812,24 @@ export async function listDuelOpponentsSql(
       `SELECT rating FROM sealpack_duel_standings WHERE season_id = $1 AND wallet_address = $2`,
       [seasonId, challengerLower],
     ),
-    pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sealpack_duels WHERE season_id = $1 AND challenger_wallet = $2`,
+    pool.query<{ ranked_cnt: number; bot_cnt: number }>(
+      `
+      SELECT
+        COUNT(*) FILTER (WHERE mode IN ('RANKED_PVP', 'RANKED_BOT'))::int AS ranked_cnt,
+        COUNT(*) FILTER (WHERE mode = 'RANKED_BOT')::int AS bot_cnt
+      FROM sealpack_duels
+      WHERE season_id = $1 AND challenger_wallet = $2
+      `,
       [seasonId, challengerLower],
     ),
   ]);
 
   const challengerRating = Number(standingRes.rows[0]?.rating ?? STARTING_RATING);
-  const totalPlayed = Number(countRes.rows[0]?.cnt ?? 0);
+  const totalRankedPlayed = Number(countRes.rows[0]?.ranked_cnt ?? 0);
+  const totalBotPlayed = Number(countRes.rows[0]?.bot_cnt ?? 0);
 
-  // Candidate PvP defenders: strictly opted-in (is_defense_eligible = TRUE),
-  // not challenger, not on daily Ranked cooldown, and with all 3 slots currently OWNED & valid.
-  // Never expose private Showcase displayName/bio or FMV/salt metadata!
+  // Bounded candidate pre-filter + inline c1/c2/c3 join (eliminates redundant fetchDeckCardRows round-trip
+  // and keeps candidate scanning bounded at high table scale). Never expose private Showcase displayName/bio or FMV/salt metadata!
   const pvpCandidates = await pool.query<{
     wallet_address: string;
     slot_1_card_id: string;
@@ -755,83 +838,95 @@ export async function listDuelOpponentsSql(
     deck_hash: string;
     defender_rating: number;
     public_display_name: string | null;
+    c1_def: string;
+    c1_fs: CardFundingSource;
+    c2_def: string;
+    c2_fs: CardFundingSource;
+    c3_def: string;
+    c3_fs: CardFundingSource;
   }>(
     `
+    WITH candidate_pool AS (
+      SELECT
+        dd.wallet_address,
+        dd.slot_1_card_id,
+        dd.slot_2_card_id,
+        dd.slot_3_card_id,
+        dd.deck_hash
+      FROM sealpack_duel_decks dd
+      WHERE dd.is_defense_eligible = TRUE
+        AND dd.wallet_address <> $2
+        AND NOT EXISTS (
+          SELECT 1 FROM sealpack_duels d
+          WHERE d.season_id = $1
+            AND d.challenger_wallet = $2
+            AND d.defender_wallet = dd.wallet_address
+            AND d.play_day_utc = $3::date
+            AND d.mode = 'RANKED_PVP'
+        )
+      ORDER BY md5($2 || ':' || dd.wallet_address || ':' || $5::text) ASC
+      LIMIT 120
+    )
     SELECT
-      dd.wallet_address,
-      dd.slot_1_card_id,
-      dd.slot_2_card_id,
-      dd.slot_3_card_id,
-      dd.deck_hash,
+      cp_pool.wallet_address,
+      cp_pool.slot_1_card_id,
+      cp_pool.slot_2_card_id,
+      cp_pool.slot_3_card_id,
+      cp_pool.deck_hash,
       COALESCE(ds.rating, 1000) AS defender_rating,
-      CASE WHEN cp.is_public = TRUE THEN NULLIF(cp.display_name, '') ELSE NULL END AS public_display_name
-    FROM sealpack_duel_decks dd
-    JOIN sealpack_card_instances c1 ON c1.card_instance_id = dd.slot_1_card_id
-    JOIN sealpack_card_instances c2 ON c2.card_instance_id = dd.slot_2_card_id
-    JOIN sealpack_card_instances c3 ON c3.card_instance_id = dd.slot_3_card_id
+      CASE WHEN cp.is_public = TRUE THEN NULLIF(cp.display_name, '') ELSE NULL END AS public_display_name,
+      c1.card_definition_id AS c1_def,
+      c1.funding_source AS c1_fs,
+      c2.card_definition_id AS c2_def,
+      c2.funding_source AS c2_fs,
+      c3.card_definition_id AS c3_def,
+      c3.funding_source AS c3_fs
+    FROM candidate_pool cp_pool
+    JOIN sealpack_card_instances c1 ON c1.card_instance_id = cp_pool.slot_1_card_id
+    JOIN sealpack_card_instances c2 ON c2.card_instance_id = cp_pool.slot_2_card_id
+    JOIN sealpack_card_instances c3 ON c3.card_instance_id = cp_pool.slot_3_card_id
     LEFT JOIN sealpack_duel_standings ds
-      ON ds.season_id = $1 AND ds.wallet_address = dd.wallet_address
+      ON ds.season_id = $1 AND ds.wallet_address = cp_pool.wallet_address
     LEFT JOIN sealpack_collector_profiles cp
-      ON cp.wallet_address = dd.wallet_address
-    WHERE dd.is_defense_eligible = TRUE
-      AND dd.wallet_address <> $2
-      AND c1.current_owner_wallet = dd.wallet_address AND c1.ownership_state = 'OWNED'
-      AND c2.current_owner_wallet = dd.wallet_address AND c2.ownership_state = 'OWNED'
-      AND c3.current_owner_wallet = dd.wallet_address AND c3.ownership_state = 'OWNED'
+      ON cp.wallet_address = cp_pool.wallet_address
+    WHERE c1.current_owner_wallet = cp_pool.wallet_address AND c1.ownership_state = 'OWNED'
+      AND c2.current_owner_wallet = cp_pool.wallet_address AND c2.ownership_state = 'OWNED'
+      AND c3.current_owner_wallet = cp_pool.wallet_address AND c3.ownership_state = 'OWNED'
       AND c1.funding_source NOT IN ('SPONSORED_DEMO', 'HOUSE_BOT')
       AND c2.funding_source NOT IN ('SPONSORED_DEMO', 'HOUSE_BOT')
       AND c3.funding_source NOT IN ('SPONSORED_DEMO', 'HOUSE_BOT')
-      AND NOT EXISTS (
-        SELECT 1 FROM sealpack_duels d
-        WHERE d.season_id = $1
-          AND d.challenger_wallet = $2
-          AND d.defender_wallet = dd.wallet_address
-          AND d.play_day_utc = $3::date
-          AND d.mode = 'RANKED_PVP'
-      )
     ORDER BY
       (ABS(COALESCE(ds.rating, 1000) - $4) > 250) ASC,
       (ABS(COALESCE(ds.rating, 1000) - $4) > 400) ASC,
-      md5($2 || ':' || dd.wallet_address || ':' || $5::text) ASC
+      md5($2 || ':' || cp_pool.wallet_address || ':' || $5::text) ASC
     LIMIT 2
     `,
-    [seasonId, challengerLower, todayUtc, challengerRating, totalPlayed],
+    [seasonId, challengerLower, todayUtc, challengerRating, totalRankedPlayed],
   );
 
-  const allCardIds = pvpCandidates.rows.flatMap((r) => [
-    r.slot_1_card_id,
-    r.slot_2_card_id,
-    r.slot_3_card_id,
-  ]);
-  const cardMap = await fetchDeckCardRows(pool, allCardIds);
   const expiresAtMs = nowMs + OFFER_TOKEN_TTL_MS;
   const expiresAtIso = new Date(expiresAtMs).toISOString();
   const offers: DuelOpponentOfferDTO[] = [];
 
   for (const row of pvpCandidates.rows) {
-    const c1 = cardMap.get(row.slot_1_card_id);
-    const c2 = cardMap.get(row.slot_2_card_id);
-    const c3 = cardMap.get(row.slot_3_card_id);
-    if (!c1 || !c2 || !c3) continue;
-
     const snapshots: [DuelDeckCardSnapshot, DuelDeckCardSnapshot, DuelDeckCardSnapshot] = [
       buildCardSnapshotFromCatalog({
-        cardInstanceId: c1.card_instance_id,
-        cardDefinitionId: c1.card_definition_id,
+        cardInstanceId: row.slot_1_card_id,
+        cardDefinitionId: row.c1_def,
         binderMasteryBonus: 0,
-        fundingSource: c1.funding_source as DeckCardFundingSource,
+        fundingSource: row.c1_fs as DeckCardFundingSource,
       }),
       buildCardSnapshotFromCatalog({
-        cardInstanceId: c2.card_instance_id,
-        cardDefinitionId: c2.card_definition_id,
+        cardInstanceId: row.slot_2_card_id,
+        cardDefinitionId: row.c2_def,
         binderMasteryBonus: 0,
-        fundingSource: c2.funding_source as DeckCardFundingSource,
+        fundingSource: row.c2_fs as DeckCardFundingSource,
       }),
       buildCardSnapshotFromCatalog({
-        cardInstanceId: c3.card_instance_id,
-        cardDefinitionId: c3.card_definition_id,
+        cardInstanceId: row.slot_3_card_id,
+        cardDefinitionId: row.c3_def,
         binderMasteryBonus: 0,
-        fundingSource: c3.funding_source as DeckCardFundingSource,
+        fundingSource: row.c3_fs as DeckCardFundingSource,
       }),
     ];
 
@@ -841,6 +936,7 @@ export async function listDuelOpponentsSql(
       {
         offerId,
         seasonId,
+        networkId: netId,
         mode: "RANKED_PVP",
         challengerWallet: challengerLower,
         defenderWallet: row.wallet_address,
@@ -848,7 +944,7 @@ export async function listDuelOpponentsSql(
         defenderIsBot: false,
         exp: expiresAtMs,
       },
-      { secretOverride: params.offerSecretOverride },
+      { secretOverride: params.offerSecretOverride, networkId: netId },
     );
 
     offers.push({
@@ -866,16 +962,18 @@ export async function listDuelOpponentsSql(
     });
   }
 
-  // Always offer at least 1 deterministic House Bot opponent
-  const botSeed = `${seasonId}:${challengerLower}:${todayUtc}:${totalPlayed}`;
+  // Always offer at least 1 deterministic House Bot opponent.
+  // Deterministic offerId + current botCount binding blocks multi-offer Bot scouting/stacking.
+  const botSeed = `${seasonId}:${challengerLower}:${todayUtc}:bot:${totalBotPlayed}`;
   const botDeck = buildHouseBotDeck(challengerRating, botSeed);
   const botDeckHash = computeSnapshotDeckHash(botDeck);
-  const botOfferId = `doff_${randomBytes(8).toString("hex")}`;
+  const botOfferId = deriveBotOfferId(botSeed, netId);
   const botRating = Math.min(1250, Math.max(950, challengerRating));
   const botToken = signMatchOfferToken(
     {
       offerId: botOfferId,
       seasonId,
+      networkId: netId,
       mode: "RANKED_BOT",
       challengerWallet: challengerLower,
       defenderWallet: HOUSE_BOT_WALLET,
@@ -885,7 +983,7 @@ export async function listDuelOpponentsSql(
       botBandRating: challengerRating,
       exp: expiresAtMs,
     },
-    { secretOverride: params.offerSecretOverride },
+    { secretOverride: params.offerSecretOverride, networkId: netId },
   );
 
   offers.push({
@@ -912,6 +1010,7 @@ export interface PlayDeckDuelParams {
   defenderWallet?: string;
   usesLoaner?: boolean;
   seasonId?: string;
+  networkId?: NetworkId;
   idempotencyKey?: string | null;
   nowOverride?: Date;
   offerSecretOverride?: string;
@@ -926,11 +1025,12 @@ export async function playDeckDuelSql(
     throw new DeckDuelError("INVALID_DECK", 400, "Valid challengerWallet address is required.");
   }
 
+  const netId: NetworkId = params.networkId ?? "testnet";
   const cleanIdemKey = normalizeIdempotencyKey(params.idempotencyKey);
   const usesLoaner = Boolean(params.usesLoaner);
   const nowMs = params.nowOverride ? params.nowOverride.getTime() : Date.now();
 
-  let seasonId = String(params.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
+  let seasonId = assertActiveDuelSeason(params.seasonId);
   let resolvedMode: DuelMode;
   let defenderLower: string;
   let defenderIsBot = false;
@@ -956,6 +1056,7 @@ export async function playDeckDuelSql(
     }
     const verifiedOffer = verifyMatchOfferToken(params.matchOfferToken, challengerLower, {
       secretOverride: params.offerSecretOverride,
+      networkId: netId,
       nowMs,
     });
     seasonId = verifiedOffer.seasonId;
@@ -1635,30 +1736,93 @@ export async function listDuelsSql(
   pool: Pool,
   params: { wallet?: string; limit?: number; includePractice?: boolean },
 ): Promise<DuelRecordDTO[]> {
-  const safeLimit = Math.min(Math.max(1, Number(params.limit) || 20), 50);
+  const res = await listDuelsPagedSql(pool, {
+    wallet: params.wallet,
+    limit: Math.min(Math.max(1, Number(params.limit) || 20), 50),
+    offset: 0,
+    includePractice: params.includePractice,
+  });
+  return res.duels;
+}
+
+export async function listDuelsPagedSql(
+  pool: Pool,
+  params: {
+    wallet?: string;
+    mode?: "ALL" | "RANKED" | "PRACTICE";
+    includePractice?: boolean;
+    limit: number;
+    offset: number;
+  },
+): Promise<{
+  duels: DuelRecordDTO[];
+  total: number;
+  dailySummary?: DuelDailySummaryDTO;
+}> {
+  const safeLimit = Math.min(Math.max(1, Math.floor(params.limit || 10)), 50);
+  const safeOffset = Math.max(0, Math.floor(params.offset || 0));
   const cleanWallet = params.wallet ? params.wallet.trim().toLowerCase() : null;
   const includePractice = Boolean(params.includePractice);
-  const res = cleanWallet
-    ? await pool.query<DuelDbRow>(
-        `
-        SELECT * FROM sealpack_duels
-        WHERE (challenger_wallet = $1 OR defender_wallet = $1)
-          AND ($3::boolean = TRUE OR mode IN ('RANKED_PVP', 'RANKED_BOT'))
-        ORDER BY created_at DESC
-        LIMIT $2
-        `,
-        [cleanWallet, safeLimit, includePractice],
-      )
-    : await pool.query<DuelDbRow>(
-        `
-        SELECT * FROM sealpack_duels
-        WHERE ($2::boolean = TRUE OR mode IN ('RANKED_PVP', 'RANKED_BOT'))
-        ORDER BY created_at DESC
-        LIMIT $1
-        `,
-        [safeLimit, includePractice],
-      );
-  return res.rows.map(mapDuelRow);
+  const modeFilter = params.mode === "RANKED" || params.mode === "PRACTICE" ? params.mode : "ALL";
+
+  const conds: string[] = [];
+  const args: unknown[] = [];
+  if (cleanWallet) {
+    args.push(cleanWallet);
+    conds.push(`(challenger_wallet = $${args.length} OR defender_wallet = $${args.length})`);
+  }
+  if (!includePractice || modeFilter === "RANKED") {
+    conds.push(`mode IN ('RANKED_PVP', 'RANKED_BOT')`);
+  } else if (modeFilter === "PRACTICE") {
+    conds.push(`mode = 'PRACTICE'`);
+  }
+  const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+  const pageArgs = [...args, safeLimit, safeOffset];
+
+  const [countRes, rowsRes, dailyRes] = await Promise.all([
+    pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM sealpack_duels ${where}`, args),
+    pool.query<DuelDbRow>(
+      `
+      SELECT * FROM sealpack_duels
+      ${where}
+      ORDER BY created_at DESC, duel_id DESC
+      LIMIT $${args.length + 1} OFFSET $${args.length + 2}
+      `,
+      pageArgs,
+    ),
+    cleanWallet && includePractice
+      ? pool.query<{ play_day_utc: string; ranked_settled_today: number }>(
+          `
+          SELECT
+            (NOW() AT TIME ZONE 'UTC')::date::text AS play_day_utc,
+            COUNT(*)::int AS ranked_settled_today
+          FROM sealpack_duels
+          WHERE challenger_wallet = $1
+            AND play_day_utc = (NOW() AT TIME ZONE 'UTC')::date
+            AND mode IN ('RANKED_PVP', 'RANKED_BOT')
+          `,
+          [cleanWallet],
+        )
+      : Promise.resolve(null),
+  ]);
+
+  let dailySummary: DuelDailySummaryDTO | undefined;
+  if (dailyRes) {
+    const dRow = dailyRes.rows[0];
+    const rankedSettledToday = Number(dRow?.ranked_settled_today ?? 0);
+    dailySummary = {
+      playDayUtc: dRow?.play_day_utc || new Date().toISOString().slice(0, 10),
+      rankedSettledToday,
+      dailyXpDuelsRemaining: Math.max(0, DAILY_DUEL_MATCH_XP_CAP - rankedSettledToday),
+      dailyRatingDuelsRemaining: Math.max(0, DAILY_RANKED_RATING_DUEL_CAP - rankedSettledToday),
+    };
+  }
+
+  return {
+    duels: rowsRes.rows.map(mapDuelRow),
+    total: Number(countRes.rows[0]?.cnt ?? 0),
+    ...(dailySummary ? { dailySummary } : {}),
+  };
 }
 
 export async function verifyDuelByIdSql(
@@ -1681,16 +1845,91 @@ export async function getDuelStandingsSql(
   pool: Pool,
   params?: { seasonId?: string; limit?: number },
 ): Promise<DuelStandingDTO[]> {
-  const seasonId = String(params?.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
-  const safeLimit = Math.min(Math.max(1, Number(params?.limit) || 50), 100);
-  const res = await pool.query<StandingRow>(
+  const res = await getDuelStandingsPagedSql(pool, {
+    seasonId: params?.seasonId,
+    limit: Math.min(Math.max(1, Number(params?.limit) || 50), 100),
+    offset: 0,
+  });
+  return res.standings;
+}
+
+export async function getDuelStandingsPagedSql(
+  pool: Pool,
+  params: { seasonId?: string; limit: number; offset: number },
+): Promise<{ standings: DuelStandingDTO[]; total: number }> {
+  const seasonId = String(params.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
+  const safeLimit = Math.min(Math.max(1, Math.floor(params.limit || 10)), 100);
+  const safeOffset = Math.max(0, Math.floor(params.offset || 0));
+
+  const [countRes, res] = await Promise.all([
+    pool.query<{ cnt: number }>(
+      `
+      SELECT COUNT(*)::int AS cnt
+      FROM sealpack_duel_standings
+      WHERE season_id = $1
+        AND (wins + losses + draws + defenses_won) > 0
+      `,
+      [seasonId],
+    ),
+    pool.query<StandingRow>(
+      `
+      SELECT * FROM sealpack_duel_standings
+      WHERE season_id = $1
+        AND (wins + losses + draws + defenses_won) > 0
+      ORDER BY rating DESC, wins DESC, updated_at ASC, wallet_address ASC
+      LIMIT $2 OFFSET $3
+      `,
+      [seasonId, safeLimit, safeOffset],
+    ),
+  ]);
+
+  return {
+    total: Number(countRes.rows[0]?.cnt ?? 0),
+    standings: res.rows.map((r, idx) => ({
+      ...mapStandingRow(r, r.season_id, r.wallet_address),
+      rank: safeOffset + idx + 1,
+    })),
+  };
+}
+
+export async function getDuelStandingForWalletSql(
+  pool: Pool,
+  params: { seasonId?: string; wallet: string },
+): Promise<DuelStandingDTO | null> {
+  const seasonId = String(params.seasonId || DEFAULT_DUEL_SEASON_ID).trim() || DEFAULT_DUEL_SEASON_ID;
+  const walletLower = params.wallet.trim().toLowerCase();
+  const res = await pool.query<StandingRow & { global_rank: number }>(
     `
-    SELECT * FROM sealpack_duel_standings
-    WHERE season_id = $1
-    ORDER BY rating DESC, wins DESC, updated_at ASC
-    LIMIT $2
+    WITH me AS (
+      SELECT *
+      FROM sealpack_duel_standings
+      WHERE season_id = $1
+        AND wallet_address = $2
+        AND (wins + losses + draws + defenses_won) > 0
+      LIMIT 1
+    )
+    SELECT
+      me.*,
+      (
+        SELECT (COUNT(*) + 1)::int
+        FROM sealpack_duel_standings s
+        WHERE s.season_id = $1
+          AND (s.wins + s.losses + s.draws + s.defenses_won) > 0
+          AND (
+            s.rating > me.rating
+            OR (s.rating = me.rating AND s.wins > me.wins)
+            OR (s.rating = me.rating AND s.wins = me.wins AND s.updated_at < me.updated_at)
+            OR (s.rating = me.rating AND s.wins = me.wins AND s.updated_at = me.updated_at AND s.wallet_address < me.wallet_address)
+          )
+      ) AS global_rank
+    FROM me
     `,
-    [seasonId, safeLimit],
+    [seasonId, walletLower],
   );
-  return res.rows.map((r) => mapStandingRow(r, r.season_id, r.wallet_address));
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    ...mapStandingRow(row, row.season_id, row.wallet_address),
+    rank: Number(row.global_rank ?? 1),
+  };
 }

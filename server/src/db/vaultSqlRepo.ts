@@ -467,3 +467,54 @@ export async function rotateVaultSql(
 
   return { rotated: true, activeVault: nextVault, archivedVault: archived };
 }
+
+export async function listVaultsPagedSql(
+  pool: Pool,
+  params: { archivedLimit: number; archivedOffset: number },
+): Promise<{
+  activeVault: GrailVaultState;
+  archivedVaults: GrailVaultState[];
+  archivedTotal: number;
+} | null> {
+  const safeLimit = Math.min(24, Math.max(1, Math.floor(params.archivedLimit || 6)));
+  const safeOffset = Math.max(0, Math.floor(params.archivedOffset || 0));
+
+  const [activeRes, countRes, archivedRes] = await Promise.all([
+    pool.query<{ crate_number: number; record: GrailVaultState }>(
+      `
+      SELECT COALESCE(crate_number, 1) AS crate_number, record
+      FROM sealpack_vaults
+      WHERE is_active = TRUE
+      ORDER BY created_at DESC
+      LIMIT 1
+      `,
+    ),
+    pool.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_vaults WHERE is_active = FALSE`,
+    ),
+    pool.query<{ crate_number: number; record: GrailVaultState }>(
+      `
+      SELECT COALESCE(crate_number, 1) AS crate_number, record
+      FROM sealpack_vaults
+      WHERE is_active = FALSE
+      ORDER BY created_at DESC, vault_id DESC
+      LIMIT $1 OFFSET $2
+      `,
+      [safeLimit, safeOffset],
+    ),
+  ]);
+
+  const activeRow = activeRes.rows[0];
+  if (!activeRow) return null;
+
+  const hydrate = (r: { crate_number: number; record: GrailVaultState }): GrailVaultState => ({
+    ...r.record,
+    crateNumber: r.record.crateNumber || r.crate_number || 1,
+  });
+
+  return {
+    activeVault: hydrate(activeRow),
+    archivedVaults: archivedRes.rows.map(hydrate),
+    archivedTotal: Number(countRes.rows[0]?.cnt ?? 0),
+  };
+}

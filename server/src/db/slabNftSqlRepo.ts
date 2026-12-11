@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import type { RarityTier } from "../catalog/cards.js";
 import { CONFIG, getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { PullRecord } from "../services/store.js";
-import type { MintStatus, OwnershipState } from "./types.js";
+import type { CardFundingSource, MintStatus, OwnershipState } from "./types.js";
 
 export type NoncePurpose =
   | "PAYOUT"
@@ -765,6 +765,8 @@ export async function getTokenMetadataJsonSql(
 
   const res = await pool.query<{
     card_instance_id: string;
+    collection_id: string;
+    funding_source: CardFundingSource;
     serial_number: number;
     rarity: RarityTier;
     fmv_usdc: string;
@@ -792,7 +794,7 @@ export async function getTokenMetadataJsonSql(
   }>(
     `
     SELECT
-      ci.card_instance_id, ci.serial_number, ci.rarity, ci.fmv_usdc::text,
+      ci.card_instance_id, ci.collection_id, ci.funding_source, ci.serial_number, ci.rarity, ci.fmv_usdc::text,
       ci.ownership_state, ci.mint_status, ci.erc721_contract, ci.erc721_token_id,
       ci.vault_id, ci.grading_company, ci.grading_id, ci.generic_grade,
       ci.parallel_label, ci.release_year, ci.nft_standard, ci.current_owner_wallet,
@@ -819,6 +821,9 @@ export async function getTokenMetadataJsonSql(
   );
   const row = res.rows[0];
   if (!row) return null;
+  if (row.funding_source === "FREE_DAILY" || row.collection_id === "daily_capsule") {
+    return null;
+  }
 
   const vaultId = row.vault_id || deriveVaultId(row.card_instance_id);
   const gradingId = row.grading_id || deriveGradingId(row.card_instance_id);

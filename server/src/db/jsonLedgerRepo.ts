@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { P0_COLLECTIONS, getAllCollectionCardSeeds, type RarityTier } from "../catalog/cards.js";
-import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
+import { getNetworkConfig, type NetworkId, type NetworkRuntimeConfig } from "../config.js";
 import {
   computeCardIndividualScoreV1,
   computeCollectionScoreV1,
@@ -16,6 +16,8 @@ import { resolvePullFundingSource } from "../services/provenance.js";
 import type { PersistedState, PullRecord } from "../services/store.js";
 import type { PlayDeckDuelParams } from "./deckDuelSqlRepo.js";
 import { JsonDeckDuelHelper } from "./jsonDeckDuelHelper.js";
+import { HOUSE_BOT_WALLET } from "./sqlHelpers.js";
+import { buildPaginationMeta, parsePaginationParams } from "./pagination.js";
 import {
   buildDailyPullRecord,
   computeDailyClaimXp,
@@ -41,6 +43,7 @@ import type {
   CosmeticItemDTO,
   DailyClaimResultDTO,
   DailyStatusDTO,
+  DuelDailySummaryDTO,
   DuelDeckDTO,
   DuelOpponentOfferDTO,
   DuelRecordDTO,
@@ -131,6 +134,52 @@ export class JsonP0StoreHelper {
 
   setClock(nowFn: () => Date) {
     this.nowFn = nowFn;
+  }
+
+  exportRetentionSnapshot(): {
+    dailyClaims: Record<
+      string,
+      {
+        claimId: string;
+        wallet: string;
+        claimDayUtc: string;
+        cardInstanceId: string;
+        streakDay: number;
+        xpAwarded: number;
+        idempotencyKey: string | null;
+        pull: PullRecord;
+        createdAt: string;
+        card: ReturnType<typeof drawDailyCapsuleCard>;
+      }
+    >;
+    dailyStreaks: Record<
+      string,
+      { currentStreak: number; longestStreak: number; totalClaims: number; lastClaimDayUtc: string | null }
+    >;
+    collectorProfiles: Record<string, ShowcaseSettingsDTO>;
+  } {
+    return {
+      dailyClaims: Object.fromEntries(this.dailyClaims.entries()),
+      dailyStreaks: Object.fromEntries(this.dailyStreaks.entries()),
+      collectorProfiles: Object.fromEntries(this.collectorProfiles.entries()),
+    };
+  }
+
+  hydrateRetentionSnapshot(state?: PersistedState | null): void {
+    if (!state) return;
+    if (state.dailyClaims && typeof state.dailyClaims === "object") {
+      this.dailyClaims = new Map(
+        Object.entries(state.dailyClaims as Record<string, ReturnType<typeof this.exportRetentionSnapshot>["dailyClaims"][string]>),
+      );
+    }
+    if (state.dailyStreaks && typeof state.dailyStreaks === "object") {
+      this.dailyStreaks = new Map(
+        Object.entries(state.dailyStreaks as Record<string, { currentStreak: number; longestStreak: number; totalClaims: number; lastClaimDayUtc: string | null }>),
+      );
+    }
+    if (state.collectorProfiles && typeof state.collectorProfiles === "object") {
+      this.collectorProfiles = new Map(Object.entries(state.collectorProfiles));
+    }
   }
 
   recordPullsRevealed(pulls: PullRecord[], originType: "PACK_PULL" | "VAULT_GRAIL", isCombo: boolean) {
@@ -546,9 +595,18 @@ export class JsonP0StoreHelper {
     return pull.ownershipState ?? "OWNED";
   }
 
-  getBinderData(state: PersistedState | null, wallet: string): BinderResponseDTO {
+  getBinderData(
+    state: PersistedState | null,
+    wallet: string,
+    opts: { includeHistorical?: boolean } = {},
+  ): BinderResponseDTO {
     const walletLower = wallet.trim().toLowerCase();
-    const pulls = (state?.pulls || []).filter((p) => p.ownerWallet.toLowerCase() === walletLower);
+    const includeHistorical = opts.includeHistorical !== false;
+    const pulls = (state?.pulls || []).filter(
+      (p) =>
+        p.ownerWallet.toLowerCase() === walletLower &&
+        (includeHistorical || this.getEffectiveOwnershipState(p) === "OWNED"),
+    );
     const forScore = pulls.map((p) => ({
       collectionId: p.poolId.startsWith("vault_") ? "grail_vault" : p.machineId,
       cardDefinitionId: p.card.id,
@@ -613,8 +671,8 @@ export class JsonP0StoreHelper {
     const ownState = this.getEffectiveOwnershipState(pull);
     const colId = pull.poolId.startsWith("vault_") ? "grail_vault" : pull.machineId;
     const fundingSource = resolveJsonPullFundingSource(pull);
-    const scoreEligible =
-      ownState === "OWNED" && fundingSource !== "FREE_DAILY" && colId !== "daily_capsule";
+    const isFreeDaily = fundingSource === "FREE_DAILY" || colId === "daily_capsule";
+    const scoreEligible = ownState === "OWNED" && !isFreeDaily;
     const receiptSha = pull.walrusPullProof?.contentSha256 || sha256Hex(canonicalJson(pull));
     const events = this.ownershipEvents.get(pull.pullId) || [
       {
@@ -634,14 +692,14 @@ export class JsonP0StoreHelper {
     return {
       cardInstanceId: pull.pullId,
       legacyPullId: pull.pullId,
-      originType: pull.poolId.startsWith("vault_") ? "VAULT_GRAIL" : "PACK_PULL",
+      originType: isFreeDaily ? "DAILY_FREE" : pull.poolId.startsWith("vault_") ? "VAULT_GRAIL" : "PACK_PULL",
       collectionId: colId,
       cardDefinitionId: pull.card.id,
       machineId: pull.machineId,
       poolId: pull.poolId,
       batchNumber: pull.batchNumber,
       slotIndex: pull.slotIndex,
-      serialNumber: 1,
+      serialNumber: pull.slotIndex || 1,
       card: pull.card,
       buybackRate: pull.buybackRate,
       buybackValueUsdc: pull.buybackValueUsdc,
@@ -943,6 +1001,25 @@ export class JsonP0StoreHelper {
     const nextResetUtcIso = getNextResetUtcIso(todayUtc);
     const claimKey = `${walletLower}:${todayUtc}`;
 
+    if (cleanIdemKey) {
+      for (const prevClaim of this.dailyClaims.values()) {
+        if (prevClaim.wallet === walletLower && prevClaim.idempotencyKey === cleanIdemKey) {
+          const currentStatus = this.getDailyStatus(walletLower, now);
+          return {
+            claimId: prevClaim.claimId,
+            claimDayUtc: prevClaim.claimDayUtc,
+            streakDay: prevClaim.streakDay,
+            longestStreak: currentStatus.longestStreak,
+            totalClaims: currentStatus.totalClaims,
+            xpAwarded: prevClaim.xpAwarded,
+            idempotentReplay: true,
+            pull: prevClaim.pull,
+            status: currentStatus,
+          };
+        }
+      }
+    }
+
     const existing = this.dailyClaims.get(claimKey);
     if (existing) {
       const existingStatus = this.getDailyStatus(walletLower, now);
@@ -1114,7 +1191,7 @@ export class JsonP0StoreHelper {
     }
 
     const prog = this.getProgressionData(state, targetLower);
-    const binder = this.getBinderData(state, targetLower);
+    const binder = this.getBinderData(state, targetLower, { includeHistorical: isOwner });
     const daily = this.getDailyStatus(targetLower);
     const pinnedIds = profile?.featuredCardIds || [];
     const pulls = state?.pulls || [];
@@ -1133,7 +1210,7 @@ export class JsonP0StoreHelper {
         cardInstanceId: pull.pullId,
         collectionId: pull.poolId.startsWith("vault_") ? "grail_vault" : pull.machineId,
         card: pull.card,
-        serialNumber: 1,
+        serialNumber: pull.slotIndex || 1,
         fundingSource: resolveJsonPullFundingSource(pull),
         revealedAt: pull.createdAt,
         walrusBlobId: pull.walrusPullProof?.blobId || null,
@@ -1195,6 +1272,7 @@ export class JsonP0StoreHelper {
     params: {
       challengerWallet: string;
       seasonId?: string;
+      networkId?: NetworkId;
       nowOverride?: Date;
       offerSecretOverride?: string;
     },
@@ -1214,6 +1292,16 @@ export class JsonP0StoreHelper {
     return this.deckDuel.listDuels(params);
   }
 
+  listDuelsPage(params: {
+    wallet?: string;
+    mode?: "ALL" | "RANKED" | "PRACTICE";
+    includePractice?: boolean;
+    limit: number;
+    offset: number;
+  }): { duels: DuelRecordDTO[]; total: number; dailySummary?: DuelDailySummaryDTO } {
+    return this.deckDuel.listDuelsPage(params);
+  }
+
   verifyDuelById(duelId: string): ReplayVerificationResult | null {
     return this.deckDuel.verifyDuelById(duelId);
   }
@@ -1222,14 +1310,41 @@ export class JsonP0StoreHelper {
     return this.deckDuel.getDuelStandings(params);
   }
 
+  getDuelStandingsPage(params: {
+    seasonId?: string;
+    limit: number;
+    offset: number;
+  }): { standings: DuelStandingDTO[]; total: number } {
+    return this.deckDuel.getDuelStandingsPage(params);
+  }
+
+  getDuelStandingForWallet(params: { seasonId?: string; wallet: string }): DuelStandingDTO | null {
+    return this.deckDuel.getDuelStandingForWallet(params);
+  }
+
   getLeaderboard(
     state: PersistedState | null,
-    params: { sortBy?: LeaderboardSortBy; limit?: number; viewerWallet?: string },
+    params: {
+      sortBy?: LeaderboardSortBy;
+      limit?: number;
+      page?: number;
+      pageSize?: number;
+      offset?: number;
+      viewerWallet?: string;
+    },
   ): LeaderboardResponseDTO {
     const sortBy: LeaderboardSortBy = params.sortBy || "score";
-    const limit = Math.min(100, Math.max(1, params.limit || 50));
+    const parsed = parsePaginationParams(
+      {
+        page: params.page,
+        pageSize: params.pageSize,
+        limit: params.limit,
+        offset: params.offset,
+      },
+      { defaultPageSize: 20, legacyDefaultPageSize: 50, maxPageSize: 100 },
+    );
     const viewerLower = params.viewerWallet ? params.viewerWallet.trim().toLowerCase() : null;
-    const botLower = "0x000000000000000000000000000000000000b075";
+    const botLower = HOUSE_BOT_WALLET;
 
     const cardsByWallet = new Map<
       string,
@@ -1331,12 +1446,15 @@ export class JsonP0StoreHelper {
       rank: idx + 1,
     }));
     const viewerEntry = viewerLower ? ranked.find((r) => r.wallet === viewerLower) || null : null;
+    const viewerPage = viewerEntry ? Math.ceil(viewerEntry.rank / parsed.pageSize) : null;
 
     return {
       sortBy,
       totalCollectors: ranked.length,
-      entries: ranked.slice(0, limit),
+      entries: ranked.slice(parsed.offset, parsed.offset + parsed.pageSize),
       viewerEntry,
+      viewerPage,
+      pagination: buildPaginationMeta(ranked.length, parsed.page, parsed.pageSize),
     };
   }
 
@@ -1344,8 +1462,22 @@ export class JsonP0StoreHelper {
     state: PersistedState | null,
     params: { category?: ActivityCategory; limit?: number },
   ): ActivityEventDTO[] {
+    const res = this.getActivityFeedPage(state, {
+      category: params.category,
+      limit: Math.min(Math.max(1, Number(params.limit) || 40), 100),
+      offset: 0,
+    });
+    return res.events;
+  }
+
+  getActivityFeedPage(
+    state: PersistedState | null,
+    params: { category?: ActivityCategory; limit: number; offset: number },
+  ): { events: ActivityEventDTO[]; total: number } {
     const category = params.category || "all";
-    const safeLimit = Math.min(Math.max(1, Number(params.limit) || 40), 100);
+    const safeLimit = Math.min(Math.max(1, Math.floor(params.limit || 20)), 100);
+    const safeOffset = Math.min(Math.max(0, Math.floor(params.offset || 0)), 2000);
+    const branchLimit = safeOffset + safeLimit;
     const events: ActivityEventDTO[] = [];
 
     if (category === "all" || category === "pulls") {
@@ -1372,11 +1504,16 @@ export class JsonP0StoreHelper {
     }
 
     if (category === "all" || category === "duels") {
-      events.push(...this.deckDuel.getRankedDuelActivityEvents(safeLimit));
+      events.push(...this.deckDuel.getRankedDuelActivityEvents(branchLimit));
     }
 
-    events.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-    return events.slice(0, safeLimit);
+    events.sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.activityId.localeCompare(a.activityId),
+    );
+    return {
+      events: events.slice(safeOffset, safeOffset + safeLimit),
+      total: events.length,
+    };
   }
 
   getRetentionMetrics(state: PersistedState | null): RetentionMetricsDTO {
@@ -1389,13 +1526,14 @@ export class JsonP0StoreHelper {
     const pulls = state?.pulls || [];
     const addDay = (wallet: string, day: string) => {
       const clean = wallet.toLowerCase();
+      if (!clean || clean === HOUSE_BOT_WALLET) return;
       if (!dayMap.has(clean)) dayMap.set(clean, new Set());
       dayMap.get(clean)!.add(day);
     };
 
     for (const p of pulls) {
       addDay(p.ownerWallet, p.createdAt.slice(0, 10));
-      if (resolveJsonPullFundingSource(p) === "REAL_USDC") {
+      if (resolveJsonPullFundingSource(p) === "REAL_USDC" && p.payerWallet.toLowerCase() !== HOUSE_BOT_WALLET) {
         paidWallets.add(p.payerWallet.toLowerCase());
       }
     }
@@ -1418,12 +1556,12 @@ export class JsonP0StoreHelper {
       const firstMs = Date.parse(`${firstDay}T00:00:00.000Z`);
       const lastMs = Date.parse(`${sorted[sorted.length - 1]}T00:00:00.000Z`);
       const ageDays = Math.floor((todayMs - firstMs) / 86400000);
-      if (ageDays >= 1) {
+      if (ageDays >= 2) {
         d1Elig += 1;
         if (days.has(shiftUtcDay(firstDay, 1))) d1Ret += 1;
         if (lastMs > firstMs) returningAnyDay += 1;
       }
-      if (ageDays >= 7) {
+      if (ageDays >= 8) {
         d7Elig += 1;
         if (days.has(shiftUtcDay(firstDay, 7))) d7Ret += 1;
       }
@@ -1432,7 +1570,11 @@ export class JsonP0StoreHelper {
 
     const custodiedStates = new Set<OwnershipState>(["OWNED", "TRADE_PENDING", "WITHDRAW_PENDING", "WITHDRAWN"]);
     const liquidatedStates = new Set<OwnershipState>(["BOUGHT_BACK", "BUYBACK_PENDING"]);
-    const paidCards = pulls.filter((p) => resolveJsonPullFundingSource(p) === "REAL_USDC");
+    const paidCards = pulls.filter(
+      (p) =>
+        resolveJsonPullFundingSource(p) === "REAL_USDC" &&
+        p.ownerWallet.toLowerCase() !== HOUSE_BOT_WALLET,
+    );
     const paidHeld = paidCards.filter((p) => custodiedStates.has(this.getEffectiveOwnershipState(p))).length;
     const paidWithdrawn = paidCards.filter((p) => this.getEffectiveOwnershipState(p) === "WITHDRAWN").length;
     const paidBb = paidCards.filter((p) => liquidatedStates.has(this.getEffectiveOwnershipState(p))).length;
@@ -1445,7 +1587,11 @@ export class JsonP0StoreHelper {
     const maturedTotal = maturedHeld + maturedBb;
 
     const pct = (num: number, den: number) => (den > 0 ? Math.round((num / den) * 1000) / 10 : 0);
-    const dailyWallets = new Set(Array.from(this.dailyClaims.values()).map((c) => c.wallet)).size;
+    const dailyWallets = new Set(
+      Array.from(this.dailyClaims.values())
+        .map((c) => c.wallet)
+        .filter((w) => w !== HOUSE_BOT_WALLET),
+    ).size;
 
     const milestoneCols = new Map(
       P0_COLLECTIONS.filter((c) => c.countsTowardSetMilestones).map((c) => [c.collectionId as string, c.totalCards]),
@@ -1453,6 +1599,7 @@ export class JsonP0StoreHelper {
     const walletColDefs = new Map<string, Set<string>>();
     for (const p of pulls) {
       if (this.getEffectiveOwnershipState(p) !== "OWNED") continue;
+      if (p.ownerWallet.toLowerCase() === HOUSE_BOT_WALLET) continue;
       const colId = p.poolId.startsWith("vault_") ? "grail_vault" : p.machineId;
       if (!milestoneCols.has(colId)) continue;
       const key = `${p.ownerWallet.toLowerCase()}:${colId}`;
