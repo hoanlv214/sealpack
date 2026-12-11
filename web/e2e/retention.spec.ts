@@ -297,6 +297,8 @@ test.describe("SealPack Retention Foundation E2E (Desktop & Mobile)", () => {
     await expect(itemPage.getByTestId("spec-contract")).toContainText(/Off-chain Collectible \(Not ERC-721\)/i);
     await expect(itemPage.getByTestId("spec-vault")).toContainText(/N\/A \(Off-chain Promo\)/i);
     await expect(itemPage.getByTestId("item-buyback-na-badge")).toContainText(/Collectible Only · Buyback N\/A/i);
+    await expect(itemPage).toContainText(/Off-chain Promo Collectible/i);
+    await expect(itemPage.getByTestId("item-ask-scout-btn")).toHaveCount(0);
     await expect(itemPage.getByTestId("item-verify-proof-btn")).toHaveCount(0);
     await expect(itemPage.getByTestId("item-mint-btn")).toHaveCount(0);
     await expect(itemPage.getByTestId("item-buyback-btn")).toHaveCount(0);

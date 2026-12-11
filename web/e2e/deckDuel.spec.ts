@@ -175,6 +175,9 @@ test.describe("SealPack Phase 3E — 3-Slab Deck Duel E2E (Desktop & Mobile)", (
       await anonPage.getByTestId("tab-deck-duel").click();
       await expect(anonPage.getByTestId("deck-duel-view")).toBeVisible();
       await expect(anonPage.getByTestId("deck-duel-auth-banner")).toBeVisible();
+      await expect(anonPage.getByTestId("duel-arena-disconnected")).toBeVisible();
+      await anonPage.getByTestId("duel-subtab-builder").click();
+      await expect(anonPage.getByTestId("duel-builder-disconnected")).toBeVisible();
       await assertNoHorizontalOverflow(anonPage, `DeckDuel Disconnected (${testInfo.project.name})`);
     } finally {
       await anonCtx.close();
@@ -395,6 +398,25 @@ test.describe("SealPack Phase 3E — 3-Slab Deck Duel E2E (Desktop & Mobile)", (
       await showcaseDuelProfile.getByRole("button", { name: "Replay" }).click();
       await expect(page.getByTestId("duel-replay-modal")).toBeVisible();
       await page.getByTestId("close-replay-modal-btn").click();
+
+      // 8b. Spectator Replay Perspective: unauthenticated viewer sees Spectator View without Challenger XP/Rating leak
+      const specCtx = await page.context().browser()!.newContext({
+        viewport: isMobile ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+      });
+      const specPage = await specCtx.newPage();
+      try {
+        await specPage.goto(`/#/collector/${alice.address}`);
+        const specDuelProf = specPage.getByTestId("showcase-duel-profile");
+        await expect(specDuelProf).toBeVisible();
+        await specDuelProf.getByRole("button", { name: "Replay" }).click();
+        const specModal = specPage.getByTestId("duel-replay-modal");
+        await expect(specModal).toBeVisible();
+        await expect(specModal).toContainText("Spectator View");
+        await expect(specModal).not.toContainText("Collector XP Earned");
+        await specPage.getByTestId("close-replay-modal-btn").click();
+      } finally {
+        await specCtx.close();
+      }
 
       // 9. Return via Back button (SPA nav, avoids unnecessary cold page reload) -> Explorer Leaderboard & Activity Feed
       await page.getByRole("button", { name: "Back to SealPack" }).click();
