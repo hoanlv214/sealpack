@@ -21,6 +21,7 @@ import {
   api,
   clearStoredAuthSession,
   getStoredAuthSession,
+  onAuthSessionCleared,
   setStoredAuthSession,
   type StoredAuthSession,
 } from "../services/api";
@@ -35,7 +36,7 @@ export function useSealPackWallet() {
   const { address: wagmiAddress, isConnected: isRealWalletConnected } = useAccount();
   const chainId = useChainId();
   const { switchChainAsync } = useSwitchChain();
-  const { disconnect } = useDisconnect();
+  const { disconnect, disconnectAsync } = useDisconnect();
   const { writeContractAsync } = useWriteContract();
   const { signMessageAsync } = useSignMessage();
   const [authSessionWallet, setAuthSessionWallet] = useState<string | null>(
@@ -47,6 +48,9 @@ export function useSealPackWallet() {
   });
   const [isAdminWallet, setIsAdminWallet] = useState(false);
   const authPromiseRef = useRef<Promise<string> | null>(null);
+  const switchingToPromoRef = useRef(false);
+  const adminCheckSeqRef = useRef(0);
+  const adminScopeRef = useRef<string | null>(null);
 
   const isPromoSession = Boolean(
     !isRealWalletConnected &&
@@ -84,8 +88,8 @@ export function useSealPackWallet() {
   }, [isRealWalletConnected, wagmiAddress, targetChainName]);
 
   const openConnectModal = useCallback(async () => {
-    await openAppKitModal("Connect");
-  }, []);
+    await openAppKitModal(isRealWalletConnected ? "Account" : "Connect");
+  }, [isRealWalletConnected]);
 
   const openAccountModal = useCallback(async () => {
     await openAppKitModal("Account");
@@ -134,6 +138,14 @@ export function useSealPackWallet() {
   }, [networkConfig.isMainnet]);
 
   useEffect(() => {
+    return onAuthSessionCleared(() => {
+      setPromoSession(null);
+      setAuthSessionWallet(null);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (switchingToPromoRef.current) return;
     const existing = getStoredAuthSession();
     if (!isRealWalletConnected || !wagmiAddress) {
       if (existing?.authMode === "promo" && !networkConfig.isMainnet) {
@@ -161,24 +173,47 @@ export function useSealPackWallet() {
     }
   }, [activeNetwork, isRealWalletConnected, wagmiAddress, networkConfig.isMainnet, refreshPromoStatus]);
 
-  useEffect(() => {
-    let cancelled = false;
+  const refreshAdminEligibility = useCallback(async (): Promise<boolean> => {
+    const seq = ++adminCheckSeqRef.current;
     if (!isRealWalletConnected || !wagmiAddress || networkConfig.isMainnet) {
+      adminScopeRef.current = null;
       setIsAdminWallet(false);
-      return;
+      return false;
     }
-    void api
-      .checkAdminPromoEligibility(wagmiAddress)
-      .then((res) => {
-        if (!cancelled) setIsAdminWallet(Boolean(res.isAdminWallet));
-      })
-      .catch(() => {
-        if (!cancelled) setIsAdminWallet(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+    const scopeKey = `${activeNetwork}:${wagmiAddress.toLowerCase()}`;
+    if (adminScopeRef.current !== scopeKey) {
+      setIsAdminWallet(false);
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await api.checkAdminPromoEligibility(wagmiAddress);
+        if (seq !== adminCheckSeqRef.current) return false;
+        adminScopeRef.current = scopeKey;
+        const eligible = Boolean(res.isAdminWallet);
+        setIsAdminWallet(eligible);
+        return eligible;
+      } catch {
+        if (seq !== adminCheckSeqRef.current) return false;
+        if (attempt === 0) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 1200);
+          });
+          if (seq !== adminCheckSeqRef.current) return false;
+        }
+      }
+    }
+    if (seq === adminCheckSeqRef.current && adminScopeRef.current !== scopeKey) {
+      setIsAdminWallet(false);
+    }
+    return false;
   }, [activeNetwork, isRealWalletConnected, wagmiAddress, networkConfig.isMainnet]);
+
+  useEffect(() => {
+    void refreshAdminEligibility();
+    return () => {
+      adminCheckSeqRef.current += 1;
+    };
+  }, [refreshAdminEligibility]);
 
   const signAdminMessage = useCallback(
     async (message: string): Promise<string> => {
@@ -206,16 +241,23 @@ export function useSealPackWallet() {
         promoRemaining: res.promoRemaining,
         promoMaxUses: res.promoMaxUses,
       };
-      setStoredAuthSession(next);
-      setPromoSession(next);
-      setAuthSessionWallet(res.wallet);
-      if (isRealWalletConnected) {
-        disconnect();
+      switchingToPromoRef.current = true;
+      try {
+        if (isRealWalletConnected) {
+          await disconnectAsync().catch(() => {
+            disconnect();
+          });
+        }
+        setStoredAuthSession(next);
+        setPromoSession(next);
+        setAuthSessionWallet(res.wallet);
+      } finally {
+        switchingToPromoRef.current = false;
       }
       toast.success(`Promo Pass activated (${res.promoRemaining}/${res.promoMaxUses} demo actions left)`);
       return next;
     },
-    [disconnect, isRealWalletConnected, networkConfig.isMainnet],
+    [disconnect, disconnectAsync, isRealWalletConnected, networkConfig.isMainnet],
   );
 
   const exitPromoPass = useCallback(() => {
@@ -489,6 +531,7 @@ export function useSealPackWallet() {
     disconnectWallet,
     activatePromoPass,
     refreshPromoStatus,
+    refreshAdminEligibility,
     exitPromoPass,
     ensureWalletSession,
     signAdminMessage,

@@ -26,6 +26,7 @@ export interface AppSidebarProps {
   onCloseMobile: () => void;
   onOpenScout: () => void;
   isPromoSession?: boolean;
+  isRealWalletConnected?: boolean;
   isAdminWallet?: boolean;
   promoRemaining?: number | null;
   onOpenPromoPass?: () => void;
@@ -68,6 +69,7 @@ export function AppSidebar({
   onCloseMobile,
   onOpenScout,
   isPromoSession = false,
+  isRealWalletConnected = false,
   isAdminWallet = false,
   promoRemaining = null,
   onOpenPromoPass,
@@ -106,7 +108,9 @@ export function AppSidebar({
             ? `Active · ${promoRemaining} left`
             : isAdminWallet
               ? "Admin · Create / Revoke"
-              : "Testnet · No Wallet",
+              : isRealWalletConnected
+                ? "Sandbox Pass · Wallet Connected"
+                : "Testnet · No Wallet",
       });
     }
     if (networkConfig.arc.faucetUrl) {
@@ -126,7 +130,7 @@ export function AppSidebar({
       href: networkConfig.arc.explorerUrl,
     });
     return tools;
-  }, [isPromoSession, networkConfig, onOpenPromoPass, promoRemaining]);
+  }, [isAdminWallet, isPromoSession, isRealWalletConnected, networkConfig, onOpenPromoPass, promoRemaining]);
 
   const hideTooltip = useCallback(() => {
     setTooltip(null);

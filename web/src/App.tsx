@@ -37,14 +37,18 @@ import {
   ApiRequestError,
   type ActivityCategory,
   type ActivityEventDTO,
+  type BattleCounts,
   type BattleDetail,
   type BattleMode,
   type BattleWinRule,
   type DuelRecordDTO,
   type GiftPackDTO,
+  type GiftStatus,
   type MachineSummary,
+  type PaginationMeta,
   type PullRecord,
   type TradeOfferDTO,
+  type TradeStatus,
   type TreasuryStatus,
   type VaultState,
 } from "./services/api";
@@ -83,15 +87,69 @@ export function App() {
   const [treasury, setTreasury] = useState<TreasuryStatus | null>(null);
   const [vault, setVault] = useState<VaultState | null>(null);
   const [archivedVaults, setArchivedVaults] = useState<VaultState[]>([]);
+  const [archivedVaultsPage, setArchivedVaultsPage] = useState(1);
+  const archivedVaultsPageRef = useRef(archivedVaultsPage);
+  archivedVaultsPageRef.current = archivedVaultsPage;
+  const [archivedVaultsPagination, setArchivedVaultsPagination] = useState<PaginationMeta | null>(null);
+  const [archivedVaultsLoading, setArchivedVaultsLoading] = useState(false);
+  const vaultsReqIdRef = useRef(0);
+
   const [feed, setFeed] = useState<PullRecord[]>([]);
+  const [feedPage, setFeedPage] = useState(1);
+  const feedPageRef = useRef(feedPage);
+  feedPageRef.current = feedPage;
+  const [feedPagination, setFeedPagination] = useState<PaginationMeta | null>(null);
+  const [feedLoading, setFeedLoading] = useState(false);
+  const feedReqIdRef = useRef(0);
+
   const [battles, setBattles] = useState<BattleDetail[]>([]);
+  const [battlesPage, setBattlesPage] = useState(1);
+  const battlesPageRef = useRef(battlesPage);
+  battlesPageRef.current = battlesPage;
+  const [battlesStatus, setBattlesStatus] = useState<"ALL" | "OPEN" | "SETTLED">("ALL");
+  const battlesStatusRef = useRef(battlesStatus);
+  battlesStatusRef.current = battlesStatus;
+  const [battlesCounts, setBattlesCounts] = useState<BattleCounts | null>(null);
+  const [battlesPagination, setBattlesPagination] = useState<PaginationMeta | null>(null);
+  const [battlesLoading, setBattlesLoading] = useState(false);
+  const battlesReqIdRef = useRef(0);
+
   const [gifts, setGifts] = useState<GiftPackDTO[]>([]);
+  const [giftsPage, setGiftsPage] = useState(1);
+  const giftsPageRef = useRef(giftsPage);
+  giftsPageRef.current = giftsPage;
+  const [giftsStatus, setGiftsStatus] = useState<"ALL" | GiftStatus>("ALL");
+  const giftsStatusRef = useRef(giftsStatus);
+  giftsStatusRef.current = giftsStatus;
+  const [giftsPagination, setGiftsPagination] = useState<PaginationMeta | null>(null);
+  const [giftsLoading, setGiftsLoading] = useState(false);
+  const giftsReqIdRef = useRef(0);
+
   const [trades, setTrades] = useState<TradeOfferDTO[]>([]);
+  const [tradesPage, setTradesPage] = useState(1);
+  const tradesPageRef = useRef(tradesPage);
+  tradesPageRef.current = tradesPage;
+  const [tradesStatus, setTradesStatus] = useState<"ALL" | TradeStatus>("ALL");
+  const tradesStatusRef = useRef(tradesStatus);
+  tradesStatusRef.current = tradesStatus;
+  const [tradesPagination, setTradesPagination] = useState<PaginationMeta | null>(null);
+  const [tradesLoading, setTradesLoading] = useState(false);
+  const tradesReqIdRef = useRef(0);
+
   const [activityEvents, setActivityEvents] = useState<ActivityEventDTO[]>([]);
   const [activityCategory, setActivityCategory] = useState<ActivityCategory>("all");
   const activityCategoryRef = useRef<ActivityCategory>(activityCategory);
   activityCategoryRef.current = activityCategory;
+  const [activityPage, setActivityPage] = useState(1);
+  const activityPageRef = useRef(activityPage);
+  activityPageRef.current = activityPage;
+  const [activityPageSize, setActivityPageSize] = useState(20);
+  const activityPageSizeRef = useRef(activityPageSize);
+  activityPageSizeRef.current = activityPageSize;
+  const [activityPagination, setActivityPagination] = useState<PaginationMeta | null>(null);
   const activityReqIdRef = useRef(0);
+
+  const [collectionTick, setCollectionTick] = useState(0);
   const [battleCardId, setBattleCardId] = useState<string | null>(null);
   const [itemPageId, setItemPageId] = useState<string | null>(() => {
     const m = window.location.hash.match(/^#\/items\/([^/?#]+)/);
@@ -211,6 +269,7 @@ export function App() {
     disconnectWallet,
     activatePromoPass,
     refreshPromoStatus,
+    refreshAdminEligibility,
     exitPromoPass,
     ensureWalletSession,
     signAdminMessage,
@@ -294,22 +353,141 @@ export function App() {
   const activeWallet = isConnected && walletAddress ? walletAddress : "";
   const ripBusy = reelPhase === "spinning" || reelPhase === "landing";
 
-  const refreshActivity = useCallback(async (category: ActivityCategory) => {
-    const reqId = ++activityReqIdRef.current;
-    setActivityLoading(true);
-    try {
-      const actRes = await api.fetchActivityFeed({ category, limit: 50 });
-      if (reqId === activityReqIdRef.current) {
-        setActivityEvents(actRes.events || []);
+  const refreshActivity = useCallback(
+    async (category: ActivityCategory, page = 1, pageSize = activityPageSizeRef.current) => {
+      const reqId = ++activityReqIdRef.current;
+      setActivityLoading(true);
+      try {
+        const actRes = await api.fetchActivityFeed({ category, page, pageSize });
+        if (reqId === activityReqIdRef.current) {
+          setActivityEvents(actRes.events || []);
+          setActivityPagination(actRes.pagination ?? null);
+        }
+      } catch (err) {
+        console.warn("Activity refresh error:", err);
+      } finally {
+        if (reqId === activityReqIdRef.current) {
+          setActivityLoading(false);
+        }
       }
-    } catch (err) {
-      console.warn("Activity refresh error:", err);
-    } finally {
-      if (reqId === activityReqIdRef.current) {
-        setActivityLoading(false);
+    },
+    [activeNetwork],
+  );
+
+  const refreshFeed = useCallback(
+    async (page = feedPageRef.current) => {
+      const reqId = ++feedReqIdRef.current;
+      setFeedLoading(true);
+      try {
+        const feedRes = await api.getFeed({ page, pageSize: 10 });
+        if (reqId === feedReqIdRef.current) {
+          setFeed(feedRes.items || []);
+          setFeedPagination(feedRes.pagination ?? null);
+        }
+      } catch (err) {
+        console.warn("Feed refresh error:", err);
+      } finally {
+        if (reqId === feedReqIdRef.current) {
+          setFeedLoading(false);
+        }
       }
-    }
-  }, [activeNetwork]);
+    },
+    [activeNetwork],
+  );
+
+  const refreshVaults = useCallback(
+    async (archivedPage = archivedVaultsPageRef.current) => {
+      const reqId = ++vaultsReqIdRef.current;
+      setArchivedVaultsLoading(true);
+      try {
+        const vaultRes = await api.getVaults({ archivedPage, archivedPageSize: 6 });
+        if (reqId === vaultsReqIdRef.current) {
+          setVault(vaultRes.activeVault);
+          setArchivedVaults(vaultRes.archivedVaults || []);
+          setArchivedVaultsPagination(vaultRes.archivedPagination ?? null);
+        }
+      } catch (err) {
+        console.warn("Vaults refresh error:", err);
+      } finally {
+        if (reqId === vaultsReqIdRef.current) {
+          setArchivedVaultsLoading(false);
+        }
+      }
+    },
+    [activeNetwork],
+  );
+
+  const refreshBattles = useCallback(
+    async (page = battlesPageRef.current, status = battlesStatusRef.current) => {
+      const reqId = ++battlesReqIdRef.current;
+      setBattlesLoading(true);
+      try {
+        const res = await api.getBattles({ page, pageSize: 10, status });
+        if (reqId === battlesReqIdRef.current) {
+          setBattles(res.battles || []);
+          setBattlesCounts(res.counts ?? null);
+          setBattlesPagination(res.pagination ?? null);
+        }
+      } catch {
+        // non-blocking
+      } finally {
+        if (reqId === battlesReqIdRef.current) {
+          setBattlesLoading(false);
+        }
+      }
+    },
+    [activeNetwork],
+  );
+
+  const refreshGifts = useCallback(
+    async (page = giftsPageRef.current, status = giftsStatusRef.current) => {
+      const reqId = ++giftsReqIdRef.current;
+      setGiftsLoading(true);
+      try {
+        const res = await api.fetchGifts({
+          page,
+          pageSize: 8,
+          status: status === "ALL" ? undefined : status,
+        });
+        if (reqId === giftsReqIdRef.current) {
+          setGifts(res.gifts || []);
+          setGiftsPagination(res.pagination ?? null);
+        }
+      } catch {
+        // non-blocking
+      } finally {
+        if (reqId === giftsReqIdRef.current) {
+          setGiftsLoading(false);
+        }
+      }
+    },
+    [activeNetwork],
+  );
+
+  const refreshTrades = useCallback(
+    async (page = tradesPageRef.current, status = tradesStatusRef.current) => {
+      const reqId = ++tradesReqIdRef.current;
+      setTradesLoading(true);
+      try {
+        const res = await api.fetchTrades({
+          page,
+          pageSize: 6,
+          status: status === "ALL" ? undefined : status,
+        });
+        if (reqId === tradesReqIdRef.current) {
+          setTrades(res.trades || []);
+          setTradesPagination(res.pagination ?? null);
+        }
+      } catch {
+        // non-blocking
+      } finally {
+        if (reqId === tradesReqIdRef.current) {
+          setTradesLoading(false);
+        }
+      }
+    },
+    [activeNetwork],
+  );
 
   const refreshAll = useCallback(async () => {
     if (isConnected && walletAddress) {
@@ -319,23 +497,47 @@ export function App() {
       const [healthRes, machRes, feedRes, vaultRes, battlesRes, giftsRes, tradesRes] = await Promise.all([
         api.getHealth(),
         api.getMachines(),
-        api.getFeed(),
-        api.getVaults(),
-        api.getBattles(30).catch(() => ({ ok: true, battles: [] as BattleDetail[] })),
-        api.fetchGifts({ limit: 40 }).catch(() => ({ ok: true, gifts: [] as GiftPackDTO[] })),
-        api.fetchTrades({ limit: 40 }).catch(() => ({ ok: true, trades: [] as TradeOfferDTO[] })),
+        api.getFeed({ page: feedPageRef.current, pageSize: 10 }),
+        api.getVaults({ archivedPage: archivedVaultsPageRef.current, archivedPageSize: 6 }),
+        api.getBattles({ page: battlesPageRef.current, pageSize: 10, status: battlesStatusRef.current }).catch(() => ({
+          ok: true,
+          battles: [] as BattleDetail[],
+          counts: undefined,
+          pagination: undefined,
+        })),
+        api.fetchGifts({
+          page: giftsPageRef.current,
+          pageSize: 8,
+          status: giftsStatusRef.current === "ALL" ? undefined : giftsStatusRef.current,
+        }).catch(() => ({ ok: true, gifts: [] as GiftPackDTO[], pagination: undefined })),
+        api.fetchTrades({
+          page: tradesPageRef.current,
+          pageSize: 6,
+          status: tradesStatusRef.current === "ALL" ? undefined : tradesStatusRef.current,
+        }).catch(() => ({ ok: true, trades: [] as TradeOfferDTO[], pagination: undefined })),
       ]);
       setTreasury(healthRes.treasury);
       setMachines(machRes.machines);
       setFeed(feedRes.items);
+      setFeedPagination(feedRes.pagination ?? null);
       setVault(vaultRes.activeVault);
       setArchivedVaults(vaultRes.archivedVaults || []);
+      setArchivedVaultsPagination(vaultRes.archivedPagination ?? null);
       setBattles(battlesRes.battles || []);
+      setBattlesCounts(battlesRes.counts ?? null);
+      setBattlesPagination(battlesRes.pagination ?? null);
       setGifts(giftsRes.gifts || []);
+      setGiftsPagination(giftsRes.pagination ?? null);
       setTrades(tradesRes.trades || []);
+      setTradesPagination(tradesRes.pagination ?? null);
       setInitialLoading(false);
       setLeaderboardTick((n) => n + 1);
-      void refreshActivity(activityCategoryRef.current);
+      setCollectionTick((n) => n + 1);
+      void refreshActivity(
+        activityCategoryRef.current,
+        activityPageRef.current,
+        activityPageSizeRef.current,
+      );
 
       if (isConnected && walletAddress) {
         const col = await api.getCollection(walletAddress);
@@ -362,6 +564,12 @@ export function App() {
       setProofPullId(null);
       setBattleCardId(null);
       setPackModalOpen(false);
+      setFeedPage(1);
+      setArchivedVaultsPage(1);
+      setBattlesPage(1);
+      setGiftsPage(1);
+      setTradesPage(1);
+      setActivityPage(1);
     }
   }, [activeNetwork]);
 
@@ -370,8 +578,8 @@ export function App() {
   }, [refreshAll]);
 
   useEffect(() => {
-    void refreshActivity(activityCategory);
-  }, [activityCategory, refreshActivity]);
+    void refreshActivity(activityCategory, activityPage, activityPageSize);
+  }, [activityCategory, activityPage, activityPageSize, refreshActivity]);
 
   const handleOpenConnect = async () => {
     setRipError("");
@@ -479,6 +687,8 @@ export function App() {
         { id: toastId },
       );
       if (isPromoSession) void refreshPromoStatus();
+      battlesPageRef.current = 1;
+      setBattlesPage(1);
       void refreshAll();
       return res.battle;
     } catch (err) {
@@ -530,6 +740,8 @@ export function App() {
         { id: toastId },
       );
       if (isPromoSession) void refreshPromoStatus();
+      battlesPageRef.current = 1;
+      setBattlesPage(1);
       void refreshAll();
       return res.battle;
     } catch (err) {
@@ -614,6 +826,8 @@ export function App() {
       }
       if (isPromoSession) void refreshPromoStatus();
       toast.success(`Gift Pack sent to ${shortAddr(res.gift.recipientWallet)} (+30 XP)!`, { id: toastId });
+      giftsPageRef.current = 1;
+      setGiftsPage(1);
       void refreshAll();
       return res.gift;
     } catch (err) {
@@ -683,6 +897,8 @@ export function App() {
         note: params.note,
       });
       toast.success(`Trade offer sent to ${shortAddr(params.counterpartyWallet)}!`, { id: toastId });
+      tradesPageRef.current = 1;
+      setTradesPage(1);
       void refreshAll();
       return res.trade;
     } catch (err) {
@@ -1065,6 +1281,7 @@ export function App() {
 
   const handleDuelSettled = useCallback(async () => {
     setLeaderboardTick((n) => n + 1);
+    setCollectionTick((n) => n + 1);
     if (isConnected && walletAddress) {
       try {
         const col = await api.getCollection(walletAddress);
@@ -1094,6 +1311,7 @@ export function App() {
           setScoutOpen(true);
         }}
         isPromoSession={isPromoSession}
+        isRealWalletConnected={isRealWalletConnected}
         isAdminWallet={isAdminWallet}
         promoRemaining={promoSession?.promoRemaining ?? null}
         onOpenPromoPass={() => setPromoModalOpen(true)}
@@ -1108,8 +1326,8 @@ export function App() {
           onSelectSubTab={selectSubTab}
           onGoHome={() => navigateTo("gacha", "packs")}
           collectionCount={collection.totalOwned}
-          tradesCount={trades.length}
-          giftsCount={gifts.length}
+          tradesCount={tradesPagination?.total ?? trades.length}
+          giftsCount={giftsPagination?.total ?? gifts.length}
           isWrongNetwork={isWrongNetwork}
           onSwitchArc={handleSwitchArc}
           isConnected={isConnected}
@@ -1237,6 +1455,12 @@ export function App() {
                       machine={selectedMachine}
                       machines={machines}
                       feed={feed}
+                      feedPagination={feedPagination}
+                      feedLoading={feedLoading}
+                      onFeedPageChange={(nextPage) => {
+                        setFeedPage(nextPage);
+                        void refreshFeed(nextPage);
+                      }}
                       vault={vault}
                       onSelectMachine={(id) => {
                         soundEngine.playClick();
@@ -1278,6 +1502,12 @@ export function App() {
                   <GrailVaultView
                     vault={vault}
                     archivedVaults={archivedVaults}
+                    archivedPagination={archivedVaultsPagination}
+                    archivedLoading={archivedVaultsLoading}
+                    onArchivedPageChange={(nextPage) => {
+                      setArchivedVaultsPage(nextPage);
+                      void refreshVaults(nextPage);
+                    }}
                     treasury={treasury}
                     walletAddress={walletAddress}
                     onContributeWallet={handleContributeWallet}
@@ -1295,6 +1525,7 @@ export function App() {
                     totalOwned={collection.totalOwned}
                     totalFmv={collection.totalPortfolioFmvUsdc}
                     totalBuyback={collection.totalBuybackValueUsdc}
+                    refreshKey={collectionTick}
                     isPromoSession={isPromoSession}
                     onBuyback={handleBuyback}
                     onOpenProof={(id) => setProofPullId(id)}
@@ -1336,6 +1567,19 @@ export function App() {
                   <BattlesView
                     machines={machines}
                     battles={battles}
+                    battlesPagination={battlesPagination}
+                    battlesCounts={battlesCounts}
+                    statusFilter={battlesStatus}
+                    onStatusFilterChange={(nextStatus) => {
+                      setBattlesStatus(nextStatus);
+                      setBattlesPage(1);
+                      void refreshBattles(1, nextStatus);
+                    }}
+                    onPageChange={(nextPage) => {
+                      setBattlesPage(nextPage);
+                      void refreshBattles(nextPage, battlesStatus);
+                    }}
+                    listLoading={battlesLoading}
                     loading={initialLoading}
                     walletAddress={activeWallet}
                     treasury={treasury}
@@ -1353,7 +1597,31 @@ export function App() {
                   <SocialHubView
                     machines={machines}
                     gifts={gifts}
+                    giftsPagination={giftsPagination}
+                    giftsStatusFilter={giftsStatus}
+                    onGiftsStatusFilterChange={(nextStatus) => {
+                      setGiftsStatus(nextStatus);
+                      setGiftsPage(1);
+                      void refreshGifts(1, nextStatus);
+                    }}
+                    onGiftsPageChange={(nextPage) => {
+                      setGiftsPage(nextPage);
+                      void refreshGifts(nextPage, giftsStatus);
+                    }}
+                    giftsLoading={giftsLoading}
                     trades={trades}
+                    tradesPagination={tradesPagination}
+                    tradesStatusFilter={tradesStatus}
+                    onTradesStatusFilterChange={(nextStatus) => {
+                      setTradesStatus(nextStatus);
+                      setTradesPage(1);
+                      void refreshTrades(1, nextStatus);
+                    }}
+                    onTradesPageChange={(nextPage) => {
+                      setTradesPage(nextPage);
+                      void refreshTrades(nextPage, tradesStatus);
+                    }}
+                    tradesLoading={tradesLoading}
                     ownedItems={collection.items}
                     walletAddress={activeWallet}
                     treasury={treasury}
@@ -1381,11 +1649,27 @@ export function App() {
                 {activeModule === "explorer" && activeSubTab === "feed" && (
                   <LiveFeedView
                     items={feed}
+                    feedPagination={feedPagination}
+                    onFeedPageChange={(nextPage) => {
+                      setFeedPage(nextPage);
+                      void refreshFeed(nextPage);
+                    }}
                     activityEvents={activityEvents}
+                    activityPagination={activityPagination}
                     loading={initialLoading || activityLoading}
                     activeCategory={activityCategory}
-                    onCategoryChange={(cat) => setActivityCategory(cat)}
-                    onRefreshActivity={() => void refreshActivity(activityCategory)}
+                    onCategoryChange={(cat) => {
+                      setActivityCategory(cat);
+                      setActivityPage(1);
+                    }}
+                    onActivityPageChange={(nextPage) => setActivityPage(nextPage)}
+                    onActivityPageSizeChange={(nextSize) => {
+                      setActivityPageSize(nextSize);
+                      setActivityPage(1);
+                    }}
+                    onRefreshActivity={() =>
+                      void refreshActivity(activityCategory, activityPage, activityPageSize)
+                    }
                     onOpenProof={(id) => setProofPullId(id)}
                     onSelectCard={(id) => setBattleCardId(id)}
                     onInspectDuel={(duelId) => void openDuelReplayById(duelId)}
@@ -1449,6 +1733,7 @@ export function App() {
             {inspectedDuel && (
               <DeckDuelReplayModal
                 duel={inspectedDuel}
+                viewerWallet={walletAddress}
                 isFreshSettlement={false}
                 onClose={() => setInspectedDuel(null)}
               />
@@ -1464,8 +1749,10 @@ export function App() {
               onActivate={activatePromoPass}
               onExit={exitPromoPass}
               onOpenConnectWallet={() => void handleOpenConnect()}
+              onOpenAccountModal={() => void handleOpenAccount()}
               onEnsureWalletSession={ensureWalletSession}
               onSignAdminMessage={signAdminMessage}
+              onRefreshAdminEligibility={refreshAdminEligibility}
               onConfigChanged={() => void refreshRuntimeConfig()}
               onClose={() => setPromoModalOpen(false)}
             />
