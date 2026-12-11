@@ -1,24 +1,38 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowLeftRight, CheckCircle2, ExternalLink, Gift, Lock, RefreshCw, Send, Sparkles, Wallet, XCircle } from "lucide-react";
+import { ArrowLeftRight, CheckCircle2, ExternalLink, Gift, Lock, RefreshCw, Search, Send, Sparkles, Wallet, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { useNetwork } from "../context/NetworkContext";
 import {
   api,
   type GiftPackDTO,
+  type GiftStatus,
   type MachineSummary,
+  type PaginationMeta,
   type PullRecord,
   type TradeOfferDTO,
+  type TradeStatus,
   type TreasuryStatus,
 } from "../services/api";
 import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
 import { friendlyError } from "../utils/errors";
+import { PaginationBar } from "./PaginationBar";
 import { RulesGuideBox } from "./RulesGuideBox";
 
 interface SocialHubViewProps {
   machines: MachineSummary[];
   gifts: GiftPackDTO[];
+  giftsPagination?: PaginationMeta | null;
+  giftsStatusFilter?: "ALL" | GiftStatus;
+  onGiftsStatusFilterChange?: (next: "ALL" | GiftStatus) => void;
+  onGiftsPageChange?: (page: number) => void;
+  giftsLoading?: boolean;
   trades: TradeOfferDTO[];
+  tradesPagination?: PaginationMeta | null;
+  tradesStatusFilter?: "ALL" | TradeStatus;
+  onTradesStatusFilterChange?: (next: "ALL" | TradeStatus) => void;
+  onTradesPageChange?: (page: number) => void;
+  tradesLoading?: boolean;
   ownedItems: PullRecord[];
   walletAddress: string;
   treasury: TreasuryStatus | null;
@@ -65,7 +79,17 @@ function tradeStatusClass(status: TradeOfferDTO["status"]): string {
 export function SocialHubView({
   machines,
   gifts,
+  giftsPagination,
+  giftsStatusFilter = "ALL",
+  onGiftsStatusFilterChange,
+  onGiftsPageChange,
+  giftsLoading = false,
   trades,
+  tradesPagination,
+  tradesStatusFilter = "ALL",
+  onTradesStatusFilterChange,
+  onTradesPageChange,
+  tradesLoading = false,
   ownedItems,
   walletAddress,
   treasury,
@@ -104,6 +128,10 @@ export function SocialHubView({
   const [counterpartyWallet, setCounterpartyWallet] = useState("");
   const [counterpartyItems, setCounterpartyItems] = useState<PullRecord[]>([]);
   const [loadingCounterparty, setLoadingCounterparty] = useState(false);
+  const [offeredSearch, setOfferedSearch] = useState("");
+  const [offeredPickerPage, setOfferedPickerPage] = useState(1);
+  const [requestedSearch, setRequestedSearch] = useState("");
+  const [requestedPickerPage, setRequestedPickerPage] = useState(1);
   const [offeredIds, setOfferedIds] = useState<string[]>([]);
   const [requestedIds, setRequestedIds] = useState<string[]>([]);
   const [tradeNote, setTradeNote] = useState("");
@@ -128,6 +156,25 @@ export function SocialHubView({
     [ownedItems],
   );
 
+  const PICKER_PAGE_SIZE = 12;
+  const filteredMyOwnedForTrade = useMemo(() => {
+    const q = offeredSearch.trim().toLowerCase();
+    return q ? myOwnedForTrade.filter((i) => i.card.name.toLowerCase().includes(q)) : myOwnedForTrade;
+  }, [myOwnedForTrade, offeredSearch]);
+  const pagedMyOwnedForTrade = useMemo(() => {
+    const start = (offeredPickerPage - 1) * PICKER_PAGE_SIZE;
+    return filteredMyOwnedForTrade.slice(start, start + PICKER_PAGE_SIZE);
+  }, [filteredMyOwnedForTrade, offeredPickerPage]);
+
+  const filteredCounterpartyItems = useMemo(() => {
+    const q = requestedSearch.trim().toLowerCase();
+    return q ? counterpartyItems.filter((i) => i.card.name.toLowerCase().includes(q)) : counterpartyItems;
+  }, [counterpartyItems, requestedSearch]);
+  const pagedCounterpartyItems = useMemo(() => {
+    const start = (requestedPickerPage - 1) * PICKER_PAGE_SIZE;
+    return filteredCounterpartyItems.slice(start, start + PICKER_PAGE_SIZE);
+  }, [filteredCounterpartyItems, requestedPickerPage]);
+
   const loadCounterpartyCollection = async (targetWallet: string) => {
     const clean = targetWallet.trim();
     if (!/^0x[0-9a-fA-F]{40}$/.test(clean)) {
@@ -136,13 +183,14 @@ export function SocialHubView({
     }
     setLoadingCounterparty(true);
     try {
-      const res = await api.getCollection(clean);
+      const res = await api.getCollection(clean, { status: "OWNED", page: 1, pageSize: 100 });
       setCounterpartyItems(
         (res.items || []).filter(
           (i) => i.status === "OWNED" && i.fundingSource !== "FREE_DAILY" && i.machineId !== "daily_capsule",
         ),
       );
       setRequestedIds([]);
+      setRequestedPickerPage(1);
     } catch (err) {
       toast.error(friendlyError(err, "Failed to load counterparty cards"));
       setCounterpartyItems([]);
@@ -162,8 +210,8 @@ export function SocialHubView({
     soundEngine.playClick();
     if (list.includes(id)) {
       setter(list.filter((x) => x !== id));
-    } else if (list.length >= 10) {
-      toast.info("Maximum 10 cards per trade side.");
+    } else if (list.length >= 6) {
+      toast.info("Maximum 6 cards per trade side.");
     } else {
       setter([...list, id]);
     }
@@ -189,6 +237,8 @@ export function SocialHubView({
         useSponsored,
       });
       setGiftMessage("");
+    } catch {
+      // error toast handled by caller
     } finally {
       setGiftBusy(false);
     }
@@ -218,6 +268,8 @@ export function SocialHubView({
       setOfferedIds([]);
       setRequestedIds([]);
       setTradeNote("");
+    } catch {
+      // error toast handled by caller
     } finally {
       setTradeBusy(false);
     }
@@ -262,7 +314,7 @@ export function SocialHubView({
                   }}
                 >
                   <Gift size={14} />
-                  <span>Gift Packs ({gifts.length})</span>
+                  <span>Gift Packs ({giftsPagination?.total ?? gifts.length})</span>
                 </button>
                 <button
                   type="button"
@@ -274,7 +326,7 @@ export function SocialHubView({
                   }}
                 >
                   <ArrowLeftRight size={14} />
-                  <span>P2P Trading ({trades.length})</span>
+                  <span>P2P Trading ({tradesPagination?.total ?? trades.length})</span>
                 </button>
               </>
             )}
@@ -450,9 +502,39 @@ export function SocialHubView({
 
           {/* Gift List */}
           <div className="ax-social-card-list" data-testid="gift-list">
+            {onGiftsStatusFilterChange ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter gifts by status">
+                  {(
+                    [
+                      { id: "ALL", label: "All" },
+                      { id: "PENDING", label: "Pending" },
+                      { id: "OPENED", label: "Opened" },
+                      { id: "CANCELLED", label: "Cancelled" },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={giftsStatusFilter === tab.id}
+                      data-testid={`gift-status-${tab.id.toLowerCase()}`}
+                      onClick={() => onGiftsStatusFilterChange(tab.id)}
+                      className={`btn btn-sm ${giftsStatusFilter === tab.id ? "btn-primary" : ""}`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="mono text-[11px] text-slate-400">
+                  {giftsPagination?.total ?? gifts.length} gifts
+                </span>
+              </div>
+            ) : null}
+
             {gifts.length === 0 ? (
               <div className="panel" style={{ padding: 24, textAlign: "center", color: "var(--t3)" }}>
-                No Gift Packs yet. Send one to kick off +30 XP and unlock the Emerald Exchange frame.
+                No Gift Packs match this status yet. Send one to kick off +30 XP and unlock the Emerald Exchange frame.
               </div>
             ) : (
               gifts.map((gift) => {
@@ -571,6 +653,20 @@ export function SocialHubView({
                 );
               })
             )}
+            {giftsPagination && onGiftsPageChange ? (
+              <PaginationBar
+                page={giftsPagination.page}
+                pageSize={giftsPagination.pageSize}
+                total={giftsPagination.total}
+                totalPages={giftsPagination.totalPages}
+                hasNext={giftsPagination.hasNext}
+                hasPrev={giftsPagination.hasPrev}
+                loading={giftsLoading}
+                itemLabel="gifts"
+                testIdPrefix="gifts-pagination"
+                onPageChange={onGiftsPageChange}
+              />
+            ) : null}
           </div>
         </div>
         </>
@@ -601,7 +697,7 @@ export function SocialHubView({
               {
                 label: "Provenance Always Preserved",
                 detail:
-                  "Trading never alters a slab's original fundingSource: FREE_DAILY and SPONSORED_DEMO slabs stay Collectible-Only after trading.",
+                  "Trading never alters a slab's fundingSource: FREE_DAILY slabs are Soulbound (non-tradeable) and SPONSORED_DEMO slabs stay Collectible-Only after trading.",
               },
             ]}
           />
@@ -645,26 +741,58 @@ export function SocialHubView({
                 <span>Your Owned Cards ({offeredIds.length} selected)</span>
                 <span className="mono">{myOwnedForTrade.length} available</span>
               </div>
+              {myOwnedForTrade.length > 0 && (
+                <div className="relative">
+                  <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={offeredSearch}
+                    onChange={(e) => {
+                      setOfferedSearch(e.target.value);
+                      setOfferedPickerPage(1);
+                    }}
+                    placeholder="Search your tradable cards..."
+                    className="ax-input"
+                    style={{ paddingLeft: 28, fontSize: 12 }}
+                  />
+                </div>
+              )}
               {myOwnedForTrade.length === 0 ? (
                 <div style={{ fontSize: 12, color: "var(--t3)", padding: "8px 0" }}>
                   Rip a pack first to hold tradable OWNED cards.
                 </div>
-              ) : (
-                <div className="ax-picker-grid">
-                  {myOwnedForTrade.slice(0, 24).map((item) => (
-                    <button
-                      key={item.pullId}
-                      type="button"
-                      className={`ax-picker-chip ${offeredIds.includes(item.pullId) ? "is-selected" : ""}`}
-                      onClick={() => toggleId(offeredIds, item.pullId, setOfferedIds)}
-                    >
-                      <span className="ax-picker-chip-text">{item.card.name}</span>
-                      <span className="mono" style={{ color: "var(--gold)", flexShrink: 0 }}>
-                        ${item.card.fmvUsdc.toFixed(2)}
-                      </span>
-                    </button>
-                  ))}
+              ) : pagedMyOwnedForTrade.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--t3)", padding: "8px 0" }}>
+                  No owned cards match &ldquo;{offeredSearch}&rdquo;.
                 </div>
+              ) : (
+                <>
+                  <div className="ax-picker-grid">
+                    {pagedMyOwnedForTrade.map((item) => (
+                      <button
+                        key={item.pullId}
+                        type="button"
+                        className={`ax-picker-chip ${offeredIds.includes(item.pullId) ? "is-selected" : ""}`}
+                        onClick={() => toggleId(offeredIds, item.pullId, setOfferedIds)}
+                      >
+                        <span className="ax-picker-chip-text">{item.card.name}</span>
+                        <span className="mono" style={{ color: "var(--gold)", flexShrink: 0 }}>
+                          ${item.card.fmvUsdc.toFixed(2)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  <PaginationBar
+                    variant="compact"
+                    page={offeredPickerPage}
+                    pageSize={PICKER_PAGE_SIZE}
+                    total={filteredMyOwnedForTrade.length}
+                    totalPages={Math.ceil(filteredMyOwnedForTrade.length / PICKER_PAGE_SIZE)}
+                    itemLabel="cards"
+                    testIdPrefix="trade-offered-picker-pagination"
+                    onPageChange={setOfferedPickerPage}
+                  />
+                </>
               )}
             </div>
 
@@ -673,26 +801,58 @@ export function SocialHubView({
                 <span>Requested Counterparty Cards ({requestedIds.length} selected)</span>
                 <span className="mono">{counterpartyItems.length} available</span>
               </div>
+              {counterpartyItems.length > 0 && (
+                <div className="relative">
+                  <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={requestedSearch}
+                    onChange={(e) => {
+                      setRequestedSearch(e.target.value);
+                      setRequestedPickerPage(1);
+                    }}
+                    placeholder="Search counterparty cards..."
+                    className="ax-input"
+                    style={{ paddingLeft: 28, fontSize: 12 }}
+                  />
+                </div>
+              )}
               {counterpartyItems.length === 0 ? (
                 <div style={{ fontSize: 12, color: "var(--t3)", padding: "8px 0" }}>
                   Click Load to inspect counterparty&apos;s tradable cards.
                 </div>
-              ) : (
-                <div className="ax-picker-grid">
-                  {counterpartyItems.slice(0, 24).map((item) => (
-                    <button
-                      key={item.pullId}
-                      type="button"
-                      className={`ax-picker-chip ${requestedIds.includes(item.pullId) ? "is-selected" : ""}`}
-                      onClick={() => toggleId(requestedIds, item.pullId, setRequestedIds)}
-                    >
-                      <span className="ax-picker-chip-text">{item.card.name}</span>
-                      <span className="mono" style={{ color: "var(--gold)", flexShrink: 0 }}>
-                        ${item.card.fmvUsdc.toFixed(2)}
-                      </span>
-                    </button>
-                  ))}
+              ) : pagedCounterpartyItems.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--t3)", padding: "8px 0" }}>
+                  No counterparty cards match &ldquo;{requestedSearch}&rdquo;.
                 </div>
+              ) : (
+                <>
+                  <div className="ax-picker-grid">
+                    {pagedCounterpartyItems.map((item) => (
+                      <button
+                        key={item.pullId}
+                        type="button"
+                        className={`ax-picker-chip ${requestedIds.includes(item.pullId) ? "is-selected" : ""}`}
+                        onClick={() => toggleId(requestedIds, item.pullId, setRequestedIds)}
+                      >
+                        <span className="ax-picker-chip-text">{item.card.name}</span>
+                        <span className="mono" style={{ color: "var(--gold)", flexShrink: 0 }}>
+                          ${item.card.fmvUsdc.toFixed(2)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  <PaginationBar
+                    variant="compact"
+                    page={requestedPickerPage}
+                    pageSize={PICKER_PAGE_SIZE}
+                    total={filteredCounterpartyItems.length}
+                    totalPages={Math.ceil(filteredCounterpartyItems.length / PICKER_PAGE_SIZE)}
+                    itemLabel="cards"
+                    testIdPrefix="trade-requested-picker-pagination"
+                    onPageChange={setRequestedPickerPage}
+                  />
+                </>
               )}
             </div>
 
@@ -746,9 +906,39 @@ export function SocialHubView({
 
           {/* Trade Offers List */}
           <div className="ax-social-card-list" data-testid="trade-list">
+            {onTradesStatusFilterChange ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter trades by status">
+                  {(
+                    [
+                      { id: "ALL", label: "All" },
+                      { id: "OPEN", label: "Open" },
+                      { id: "ACCEPTED", label: "Accepted" },
+                      { id: "CANCELLED", label: "Cancelled" },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={tradesStatusFilter === tab.id}
+                      data-testid={`trade-status-${tab.id.toLowerCase()}`}
+                      onClick={() => onTradesStatusFilterChange(tab.id)}
+                      className={`btn btn-sm ${tradesStatusFilter === tab.id ? "btn-primary" : ""}`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="mono text-[11px] text-slate-400">
+                  {tradesPagination?.total ?? trades.length} swaps
+                </span>
+              </div>
+            ) : null}
+
             {trades.length === 0 ? (
               <div className="panel" style={{ padding: 24, textAlign: "center", color: "var(--t3)" }}>
-                No P2P trades recorded yet. Propose an atomic swap to exchange duplicate pulls.
+                No P2P trades match this status yet. Propose an atomic swap to exchange duplicate pulls.
               </div>
             ) : (
               trades.map((trade) => {
@@ -880,6 +1070,20 @@ export function SocialHubView({
                 );
               })
             )}
+            {tradesPagination && onTradesPageChange ? (
+              <PaginationBar
+                page={tradesPagination.page}
+                pageSize={tradesPagination.pageSize}
+                total={tradesPagination.total}
+                totalPages={tradesPagination.totalPages}
+                hasNext={tradesPagination.hasNext}
+                hasPrev={tradesPagination.hasPrev}
+                loading={tradesLoading}
+                itemLabel="swaps"
+                testIdPrefix="trades-pagination"
+                onPageChange={onTradesPageChange}
+              />
+            ) : null}
           </div>
         </div>
         </>

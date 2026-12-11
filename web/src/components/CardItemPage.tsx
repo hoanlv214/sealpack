@@ -8,13 +8,12 @@ import {
   ExternalLink,
   Layers,
   Send,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useNetwork } from "../context/NetworkContext";
 import { api, isCardBuybackEligible, type CardInstanceDetail, type OnChainVerificationResult } from "../services/api";
-import { shortAddr } from "../services/wallet";
+import { isValidEvmAddress, shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
 import { CardDetailSkeleton } from "./SkeletonScreens";
 import { VerifyPanel } from "./VerifyPanel";
@@ -49,7 +48,7 @@ export function CardItemPage({
   onAskScout,
   isPromoSession = false,
 }: CardItemPageProps) {
-  const { networkConfig } = useNetwork();
+  const { activeNetwork, networkConfig } = useNetwork();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [detail, setDetail] = useState<CardInstanceDetail | null>(null);
@@ -60,30 +59,45 @@ export function CardItemPage({
   const [buyingBack, setBuyingBack] = useState(false);
   const [recipientInput, setRecipientInput] = useState(viewerWallet || "");
   const [chainResult, setChainResult] = useState<OnChainVerificationResult | null>(null);
+  const lastViewerWalletRef = useRef(viewerWallet || "");
+  const reqIdRef = useRef(0);
 
   useEffect(() => {
-    if (viewerWallet && !recipientInput) {
-      setRecipientInput(viewerWallet);
+    const next = viewerWallet || "";
+    const prev = lastViewerWalletRef.current;
+    if (next !== prev) {
+      setRecipientInput((cur) => (!cur || cur === prev ? next : cur));
+      lastViewerWalletRef.current = next;
     }
-  }, [viewerWallet, recipientInput]);
+  }, [viewerWallet]);
 
-  const loadedIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    setChainResult(null);
+  }, [cardInstanceId, activeNetwork]);
+
+  const loadedKeyRef = useRef<string | null>(null);
 
   const loadDetail = useCallback(async () => {
-    // Only show the full-page loader on first load of a card; silent refresh keeps child state (e.g. verify result).
-    if (loadedIdRef.current !== cardInstanceId) setLoading(true);
+    const reqId = ++reqIdRef.current;
+    const loadKey = `${activeNetwork}:${cardInstanceId}`;
+    // Only show the full-page loader on first load of a card/network; silent refresh keeps child state.
+    if (loadedKeyRef.current !== loadKey) setLoading(true);
     setError("");
     try {
       const res = await api.getCardDetail(cardInstanceId, viewerWallet);
+      if (reqId !== reqIdRef.current) return;
       setDetail(res.card);
       setXpClaimed(Boolean(res.viewerVerifyXpClaimed));
-      loadedIdRef.current = cardInstanceId;
+      loadedKeyRef.current = loadKey;
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       setError(friendlyError(err, "Failed to load graded slab details"));
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [cardInstanceId, viewerWallet]);
+  }, [activeNetwork, cardInstanceId, viewerWallet]);
 
   useEffect(() => {
     void loadDetail();
@@ -119,7 +133,7 @@ export function CardItemPage({
     if (!detail) return;
     const owner = (detail.currentOwnerWallet || viewerWallet || "").trim();
     const recipient = (recipientInput || owner).trim();
-    if (!/^0x[0-9a-fA-F]{40}$/.test(owner) || !/^0x[0-9a-fA-F]{40}$/.test(recipient)) {
+    if (!isValidEvmAddress(owner) || !isValidEvmAddress(recipient)) {
       toast.error("Valid EVM owner and recipient wallet addresses (0x...) are required.");
       return;
     }
@@ -166,10 +180,21 @@ export function CardItemPage({
       await onBuyback(detail.cardInstanceId);
       await loadDetail();
       onUpdated?.();
+    } catch (err) {
+      toast.error(friendlyError(err, "Instant Buyback failed"));
     } finally {
       setBuyingBack(false);
     }
   };
+
+  const isFreeDaily = Boolean(
+    detail && (detail.fundingSource === "FREE_DAILY" || detail.collectionId === "daily_capsule"),
+  );
+  const isViewerOwner = Boolean(
+    viewerWallet &&
+      detail?.currentOwnerWallet &&
+      viewerWallet.toLowerCase() === detail.currentOwnerWallet.toLowerCase(),
+  );
 
   return (
     <div className="ax-item-page" data-testid="card-item-page">
@@ -197,7 +222,9 @@ export function CardItemPage({
           {detail && (
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span className="ax-status-pill mono is-open">
-                {detail.blockchainName} · {detail.nftStandard}
+                {isFreeDaily
+                  ? `${detail.blockchainName} · Off-chain Promo Collectible`
+                  : `${detail.blockchainName} · ${detail.nftStandard}`}
               </span>
               <span
                 className={`ax-status-pill mono ${
@@ -228,7 +255,9 @@ export function CardItemPage({
             <div className="panel" style={{ padding: 18, display: "grid", gap: 14, justifyItems: "center" }}>
               <CardSlab
                 card={detail.card}
+                slotIndex={detail.slotIndex}
                 cosmeticFrame={equippedFrameClass}
+                silhouette={detail.ownershipState === "BOUGHT_BACK"}
                 interactive
               />
 
@@ -309,20 +338,31 @@ export function CardItemPage({
 
               {/* Action Strip */}
               <div className="ax-social-actions">
-                {detail.ownershipState === "OWNED" && detail.mintStatus === "NONE" && detail.fundingSource !== "FREE_DAILY" && (
+                {isViewerOwner && detail.ownershipState === "OWNED" && detail.mintStatus === "NONE" && !isFreeDaily && (
                   <button
                     type="button"
                     data-testid="item-mint-btn"
                     className="btn btn-primary btn-sm"
-                    disabled={minting}
+                    disabled={minting || isPromoSession}
+                    title={
+                      isPromoSession
+                        ? "Promo Pass · Connect a real wallet to mint ERC-721 slabs on-chain"
+                        : undefined
+                    }
                     onClick={() => void handleMintOnChain()}
                   >
                     <Sparkles size={14} />
-                    <span>{minting ? "Minting on Arc..." : "Mint ERC-721 On-Chain"}</span>
+                    <span>
+                      {isPromoSession
+                        ? "Real Wallet Required"
+                        : minting
+                          ? "Minting on Arc..."
+                          : "Mint ERC-721 On-Chain"}
+                    </span>
                   </button>
                 )}
 
-                {detail.ownershipState === "OWNED" && onAskScout && (
+                {isViewerOwner && detail.ownershipState === "OWNED" && !isFreeDaily && onAskScout && (
                   <button
                     type="button"
                     data-testid="item-ask-scout-btn"
@@ -344,7 +384,7 @@ export function CardItemPage({
                   </button>
                 )}
 
-                {detail.ownershipState === "OWNED" && onBuyback && (
+                {isViewerOwner && detail.ownershipState === "OWNED" && onBuyback && (
                   isCardBuybackEligible(detail) ? (
                     <button
                       type="button"
@@ -400,8 +440,8 @@ export function CardItemPage({
                 )}
               </div>
 
-              {/* Withdraw to External Wallet Box (hidden for off-chain FREE_DAILY collectibles) */}
-              {detail.ownershipState === "OWNED" && detail.fundingSource !== "FREE_DAILY" && (
+              {/* Withdraw to External Wallet Box (hidden for non-owners and off-chain FREE_DAILY collectibles) */}
+              {isViewerOwner && detail.ownershipState === "OWNED" && !isFreeDaily && (
                 <div
                   style={{
                     padding: 12,

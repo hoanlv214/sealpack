@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowLeft, Award, BookOpen, Check, Copy, Flame, Lock, Shield, ShieldCheck, Trophy } from "lucide-react";
 import { toast } from "sonner";
+import { useNetwork } from "../context/NetworkContext";
 import { api, ApiRequestError, type PublicShowcaseDTO } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { TIER_META } from "../utils/deckDuelHelpers";
@@ -20,6 +21,7 @@ export function CollectorShowcasePage({
   onInspectCard,
   onInspectDuel,
 }: CollectorShowcasePageProps) {
+  const { activeNetwork } = useNetwork();
   const [showcase, setShowcase] = useState<PublicShowcaseDTO | null>(null);
   const [loading, setLoading] = useState(true);
   const [isPrivate, setIsPrivate] = useState(false);
@@ -28,6 +30,7 @@ export function CollectorShowcasePage({
 
   useEffect(() => {
     let active = true;
+    setShowcase(null);
     setLoading(true);
     setIsPrivate(false);
     setErrorMsg("");
@@ -53,7 +56,7 @@ export function CollectorShowcasePage({
     return () => {
       active = false;
     };
-  }, [walletAddress]);
+  }, [activeNetwork, walletAddress]);
 
   const handleCopyShare = async () => {
     try {
@@ -115,9 +118,15 @@ export function CollectorShowcasePage({
           <span>Back to SealPack</span>
         </button>
 
-        <button type="button" className="btn btn-sm" onClick={handleCopyShare}>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={showcase.isOwnerPreview}
+          title={showcase.isOwnerPreview ? "Enable Public Visibility in My Slabs to share this showcase link" : undefined}
+          onClick={handleCopyShare}
+        >
           {copied ? <Check size={14} /> : <Copy size={14} />}
-          <span>{copied ? "Copied" : "Share Showcase"}</span>
+          <span>{showcase.isOwnerPreview ? "Private Preview" : copied ? "Copied" : "Share Showcase"}</span>
         </button>
       </div>
 
@@ -176,11 +185,24 @@ export function CollectorShowcasePage({
                 </span>
               )}
             </div>
-            <div className="mono" style={{ fontSize: 11.5, color: "var(--t3)", marginTop: 4 }}>
+            <div
+              className="mono"
+              style={{ fontSize: 11.5, color: "var(--t3)", marginTop: 4, wordBreak: "break-all" }}
+            >
               {showcase.wallet}
             </div>
             {showcase.bio && (
-              <p style={{ margin: "10px 0 0", fontSize: 13.5, color: "var(--t2)", maxWidth: 640 }}>{showcase.bio}</p>
+              <p
+                style={{
+                  margin: "10px 0 0",
+                  fontSize: 13.5,
+                  color: "var(--t2)",
+                  maxWidth: 640,
+                  overflowWrap: "anywhere",
+                }}
+              >
+                {showcase.bio}
+              </p>
             )}
           </div>
 
@@ -326,8 +348,10 @@ export function CollectorShowcasePage({
                   (isChal && d.outcome === "CHALLENGER_WIN") ||
                   (!isChal && d.outcome === "DEFENDER_WIN");
                 const drew = d.outcome === "DRAW";
-                return (
-                  <div key={d.duelId} className="dd-history-row">
+                const viewerLanes = isChal ? d.challengerLaneWins : d.defenderLaneWins;
+                const oppLanes = isChal ? d.defenderLaneWins : d.challengerLaneWins;
+                const rowBody = (
+                  <>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
                       <span
                         className="mono"
@@ -346,19 +370,28 @@ export function CollectorShowcasePage({
                         vs {d.opponentIsBot ? "Sentinel Bot" : shortAddr(d.opponentWallet)}
                       </span>
                       <span className="mono" style={{ fontSize: 11, color: "var(--t3)" }}>
-                        ({d.challengerLaneWins}–{d.defenderLaneWins})
+                        ({viewerLanes}–{oppLanes})
                       </span>
                     </div>
-
                     {onInspectDuel ? (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => onInspectDuel(d.duelId)}
-                      >
-                        Replay
-                      </button>
+                      <span className="mono" style={{ fontSize: 11, color: "var(--primary)", flexShrink: 0 }}>
+                        Replay →
+                      </span>
                     ) : null}
+                  </>
+                );
+                return onInspectDuel ? (
+                  <button
+                    key={d.duelId}
+                    type="button"
+                    className="dd-history-row text-left w-full"
+                    onClick={() => onInspectDuel(d.duelId)}
+                  >
+                    {rowBody}
+                  </button>
+                ) : (
+                  <div key={d.duelId} className="dd-history-row">
+                    {rowBody}
                   </div>
                 );
               })}

@@ -23,6 +23,7 @@ import { cn } from "../utils/cn";
 
 interface DeckDuelReplayModalProps {
   duel: DuelRecordDTO;
+  viewerWallet?: string;
   deckAdvisorHint?: string | null;
   isFreshSettlement?: boolean;
   onClose: () => void;
@@ -39,6 +40,7 @@ const TIE_BREAKER_LABELS: Record<DuelRecordDTO["tieBreakerUsed"], string> = {
 
 export function DeckDuelReplayModal({
   duel,
+  viewerWallet,
   deckAdvisorHint = null,
   isFreshSettlement = false,
   onClose,
@@ -73,11 +75,16 @@ export function DeckDuelReplayModal({
   }, [revealedLanes]);
 
   useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
   }, [onClose]);
 
   const handleVerify = async () => {
@@ -104,9 +111,38 @@ export function DeckDuelReplayModal({
     }
   };
 
-  const isWin = duel.outcome === "CHALLENGER_WIN";
-  const isLoss = duel.outcome === "DEFENDER_WIN";
-  const outcomeTitle = isWin ? "VICTORY" : isLoss ? "DEFEAT" : "DRAW";
+  const cleanViewer = viewerWallet ? viewerWallet.trim().toLowerCase() : "";
+  const perspective: "challenger" | "defender" | "spectator" =
+    cleanViewer && cleanViewer === duel.challengerWallet.toLowerCase()
+      ? "challenger"
+      : cleanViewer && cleanViewer === duel.defenderWallet.toLowerCase()
+        ? "defender"
+        : "spectator";
+
+  const isWin =
+    perspective === "challenger"
+      ? duel.outcome === "CHALLENGER_WIN"
+      : perspective === "defender"
+        ? duel.outcome === "DEFENDER_WIN"
+        : duel.outcome === "CHALLENGER_WIN";
+  const isLoss =
+    perspective === "challenger"
+      ? duel.outcome === "DEFENDER_WIN"
+      : perspective === "defender"
+        ? duel.outcome === "CHALLENGER_WIN"
+        : duel.outcome === "DEFENDER_WIN";
+  const outcomeTitle =
+    perspective === "spectator"
+      ? duel.outcome === "CHALLENGER_WIN"
+        ? "CHALLENGER WIN"
+        : duel.outcome === "DEFENDER_WIN"
+          ? "DEFENDER WIN"
+          : "DRAW"
+      : isWin
+        ? "VICTORY"
+        : isLoss
+          ? "DEFEAT"
+          : "DRAW";
   const outcomeToneClass = isWin ? "is-win" : isLoss ? "is-loss" : "is-draw";
   const ratingSign = duel.ratingDelta > 0 ? `+${duel.ratingDelta}` : String(duel.ratingDelta);
 
@@ -182,48 +218,91 @@ export function DeckDuelReplayModal({
 
         {/* Reward Summary Strip */}
         <div className="dd-reward-strip">
-          <div>
-            <small className="text-[11px] text-slate-400 block">Seasonal Challenger Rating</small>
-            {duel.ratingApplied ? (
-              <div className="mono text-[14px] font-bold text-white flex items-center gap-1.5 tabular-nums">
-                <span>
-                  {duel.ratingBefore} → {duel.ratingAfter}
-                </span>
-                <span
+          {perspective === "challenger" ? (
+            <>
+              <div>
+                <small className="text-[11px] text-slate-400 block">Seasonal Challenger Rating</small>
+                {duel.ratingApplied ? (
+                  <div className="mono text-[14px] font-bold text-white flex items-center gap-1.5 tabular-nums">
+                    <span>
+                      {duel.ratingBefore} → {duel.ratingAfter}
+                    </span>
+                    <span
+                      className={cn(
+                        duel.ratingDelta > 0
+                          ? "text-[#c7f284]"
+                          : duel.ratingDelta < 0
+                            ? "text-rose-400"
+                            : "text-slate-300",
+                      )}
+                    >
+                      ({ratingSign})
+                    </span>
+                    {duel.ratingCapped && duel.ratingCapReason ? (
+                      <span className="text-[10.5px] text-amber-300 font-normal">
+                        [{duel.ratingCapReason}]
+                      </span>
+                    ) : null}
+                  </div>
+                ) : (
+                  <strong className="mono text-[13px] text-amber-300">
+                    {duel.mode === "PRACTICE" ? "0 (Practice Sandbox)" : duel.ratingCapReason || "0 (Cap Reached)"}
+                  </strong>
+                )}
+              </div>
+
+              <div>
+                <small className="text-[11px] text-slate-400 block">Collector XP Earned</small>
+                <strong className="mono text-[14px] text-[#c7f284] tabular-nums">
+                  +{duel.xpAwarded} XP
+                </strong>
+              </div>
+            </>
+          ) : perspective === "defender" ? (
+            <>
+              <div>
+                <small className="text-[11px] text-slate-400 block">Async Ghost Defense</small>
+                <strong
                   className={cn(
-                    duel.ratingDelta > 0
-                      ? "text-[#c7f284]"
-                      : duel.ratingDelta < 0
-                        ? "text-rose-400"
-                        : "text-slate-300",
+                    "mono text-[13px]",
+                    duel.outcome === "DEFENDER_WIN" ? "text-[#c7f284]" : "text-slate-200",
                   )}
                 >
-                  ({ratingSign})
-                </span>
-                {duel.ratingCapped && duel.ratingCapReason ? (
-                  <span className="text-[10.5px] text-amber-300 font-normal">
-                    [{duel.ratingCapReason}]
-                  </span>
-                ) : null}
+                  {duel.outcome === "DEFENDER_WIN"
+                    ? "Defense Hold (0 Rating Risk)"
+                    : "Passive Defense (0 Rating Lost)"}
+                </strong>
               </div>
-            ) : (
-              <strong className="mono text-[13px] text-amber-300">
-                {duel.mode === "PRACTICE" ? "0 (Practice Sandbox)" : duel.ratingCapReason || "0 (Cap Reached)"}
-              </strong>
-            )}
-          </div>
 
-          <div>
-            <small className="text-[11px] text-slate-400 block">Collector XP Earned</small>
-            <strong className="mono text-[14px] text-[#c7f284] tabular-nums">
-              +{duel.xpAwarded} XP
-            </strong>
-          </div>
+              <div>
+                <small className="text-[11px] text-slate-400 block">Defender XP</small>
+                <strong className="mono text-[13px] text-slate-300">0 XP (Offline Defense)</strong>
+              </div>
+            </>
+          ) : (
+            <>
+              <div>
+                <small className="text-[11px] text-slate-400 block">Challenger Rating Delta</small>
+                <strong className="mono text-[13px] text-slate-200 tabular-nums">
+                  {duel.ratingApplied ? `${ratingSign} Rating` : "Unrated / Practice"}
+                </strong>
+              </div>
+
+              <div>
+                <small className="text-[11px] text-slate-400 block">Replay Mode</small>
+                <strong className="mono text-[13px] text-slate-300">Spectator View</strong>
+              </div>
+            </>
+          )}
 
           <div>
             <small className="text-[11px] text-slate-400 block">Synergy</small>
             <span className="mono text-[12px] text-slate-200">
-              You +{duel.combatLog.challengerSynergyBonus} / Opp +{duel.combatLog.defenderSynergyBonus} BP
+              {perspective === "defender"
+                ? `You +${duel.combatLog.defenderSynergyBonus} / Chal +${duel.combatLog.challengerSynergyBonus} BP`
+                : perspective === "spectator"
+                  ? `Chal +${duel.combatLog.challengerSynergyBonus} / Def +${duel.combatLog.defenderSynergyBonus} BP`
+                  : `You +${duel.combatLog.challengerSynergyBonus} / Opp +${duel.combatLog.defenderSynergyBonus} BP`}
             </span>
           </div>
         </div>
@@ -284,18 +363,34 @@ export function DeckDuelReplayModal({
                   <span
                     className={cn(
                       "mono text-[11px] font-extrabold",
-                      lane.laneWinner === "CHALLENGER"
-                        ? "text-[#c7f284]"
-                        : lane.laneWinner === "DEFENDER"
-                          ? "text-rose-400"
-                          : "text-amber-300",
+                      lane.laneWinner === "TIE"
+                        ? "text-amber-300"
+                        : perspective === "defender"
+                          ? lane.laneWinner === "DEFENDER"
+                            ? "text-[#c7f284]"
+                            : "text-rose-400"
+                          : perspective === "spectator"
+                            ? lane.laneWinner === "CHALLENGER"
+                              ? "text-[#c7f284]"
+                              : "text-cyan-300"
+                            : lane.laneWinner === "CHALLENGER"
+                              ? "text-[#c7f284]"
+                              : "text-rose-400",
                     )}
                   >
-                    {lane.laneWinner === "CHALLENGER"
-                      ? "LANE WON"
-                      : lane.laneWinner === "DEFENDER"
-                        ? "LANE LOST"
-                        : "LANE TIED"}
+                    {lane.laneWinner === "TIE"
+                      ? "LANE TIED"
+                      : perspective === "defender"
+                        ? lane.laneWinner === "DEFENDER"
+                          ? "LANE WON"
+                          : "LANE LOST"
+                        : perspective === "spectator"
+                          ? lane.laneWinner === "CHALLENGER"
+                            ? "CHALLENGER LANE"
+                            : "DEFENDER LANE"
+                          : lane.laneWinner === "CHALLENGER"
+                            ? "LANE WON"
+                            : "LANE LOST"}
                   </span>
                 </div>
 

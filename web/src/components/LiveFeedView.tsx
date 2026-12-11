@@ -1,16 +1,22 @@
 import { Activity, ArrowLeftRight, ExternalLink, Gift, Layers, PackageOpen, RefreshCw, Shield, Swords } from "lucide-react";
 import { useNetwork } from "../context/NetworkContext";
-import type { ActivityCategory, ActivityEventDTO, PullRecord } from "../services/api";
+import type { ActivityCategory, ActivityEventDTO, PaginationMeta, PullRecord } from "../services/api";
 import { soundEngine } from "../services/sound";
 import { shortAddr } from "../services/wallet";
+import { PaginationBar } from "./PaginationBar";
 import { ActivityFeedSkeleton } from "./SkeletonScreens";
 
 interface LiveFeedViewProps {
   items: PullRecord[];
+  feedPagination?: PaginationMeta | null;
+  onFeedPageChange?: (page: number) => void;
   activityEvents?: ActivityEventDTO[];
+  activityPagination?: PaginationMeta | null;
   loading?: boolean;
   activeCategory?: ActivityCategory;
   onCategoryChange?: (category: ActivityCategory) => void;
+  onActivityPageChange?: (page: number) => void;
+  onActivityPageSizeChange?: (pageSize: number) => void;
   onRefreshActivity?: () => void;
   onOpenProof: (pullId: string) => void;
   onSelectCard?: (cardInstanceId: string) => void;
@@ -69,10 +75,15 @@ function CategoryIcon({ category }: { category: ActivityEventDTO["category"] }) 
 
 export function LiveFeedView({
   items,
+  feedPagination,
+  onFeedPageChange,
   activityEvents = [],
+  activityPagination,
   loading = false,
   activeCategory = "all",
   onCategoryChange,
+  onActivityPageChange,
+  onActivityPageSizeChange,
   onRefreshActivity,
   onOpenProof,
   onSelectCard,
@@ -203,10 +214,27 @@ export function LiveFeedView({
               </div>
             ))
           )}
+
+          {activityPagination && onActivityPageChange ? (
+            <PaginationBar
+              page={activityPagination.page}
+              pageSize={activityPagination.pageSize}
+              total={activityPagination.total}
+              totalPages={activityPagination.totalPages}
+              hasNext={activityPagination.hasNext}
+              hasPrev={activityPagination.hasPrev}
+              loading={loading}
+              itemLabel="events"
+              pageSizeOptions={[20, 50]}
+              testIdPrefix="activity-pagination"
+              onPageChange={onActivityPageChange}
+              onPageSizeChange={onActivityPageSizeChange}
+            />
+          ) : null}
         </div>
       ) : (
-        <div className="panel" style={{ padding: 20 }}>
-          <h3 style={{ margin: "0 0 12px", fontSize: 15, fontWeight: 700 }}>Global Pulls & Instant Buybacks</h3>
+        <div className="panel" style={{ padding: 20, display: "grid", gap: 14 }}>
+          <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Global Pulls & Instant Buybacks</h3>
           <div style={{ overflowX: "auto" }}>
             <table className="odds-table">
               <thead>
@@ -281,6 +309,21 @@ export function LiveFeedView({
               </tbody>
             </table>
           </div>
+          {feedPagination && onFeedPageChange ? (
+            <PaginationBar
+              variant="compact"
+              page={feedPagination.page}
+              pageSize={feedPagination.pageSize}
+              total={feedPagination.total}
+              totalPages={feedPagination.totalPages}
+              hasNext={feedPagination.hasNext}
+              hasPrev={feedPagination.hasPrev}
+              loading={loading}
+              itemLabel="pulls"
+              testIdPrefix="activity-feed-fallback-pagination"
+              onPageChange={onFeedPageChange}
+            />
+          ) : null}
         </div>
       )}
     </div>

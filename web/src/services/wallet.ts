@@ -28,11 +28,15 @@ export function arcTxUrl(txHash: string, networkId?: NetworkId): string {
   return `${net.arc.explorerUrl}/tx/${txHash}`;
 }
 
+export function isValidEvmAddress(addr?: string | null): boolean {
+  return /^0x[0-9a-fA-F]{40}$/.test(String(addr || "").trim());
+}
+
 export async function fetchWalletUsdcBalance(
   address: string,
   networkId?: NetworkId,
 ): Promise<number> {
-  if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return 0;
+  if (!isValidEvmAddress(address)) return 0;
   try {
     const net = getNetworkConfig(networkId);
     const client = getReadClient(net.id);

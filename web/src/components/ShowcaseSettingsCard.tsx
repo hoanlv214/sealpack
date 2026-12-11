@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
-import { Check, Copy, ExternalLink, Eye, EyeOff, Pin, Save } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, ExternalLink, Eye, EyeOff, Pin, RefreshCw, Save, Search } from "lucide-react";
 import { toast } from "sonner";
+import { useNetwork } from "../context/NetworkContext";
 import { api, type PullRecord, type ShowcaseSettingsDTO } from "../services/api";
+import { isValidEvmAddress } from "../services/wallet";
 import { friendlyError } from "../utils/errors";
+import { PaginationBar } from "./PaginationBar";
 
 interface ShowcaseSettingsCardProps {
   walletAddress: string;
@@ -19,35 +22,72 @@ export function ShowcaseSettingsCard({
   onEnsureSession,
   onOpenPublicShowcase,
 }: ShowcaseSettingsCardProps) {
-  const [loading, setLoading] = useState(false);
+  const { activeNetwork } = useNetwork();
+  const [loadState, setLoadState] = useState<"idle" | "loading" | "loaded" | "error">("idle");
+  const [loadError, setLoadError] = useState("");
   const [saving, setSaving] = useState(false);
   const [settings, setSettings] = useState<ShowcaseSettingsDTO | null>(null);
   const [isPublic, setIsPublic] = useState(false);
   const [displayName, setDisplayName] = useState("");
   const [bio, setBio] = useState("");
   const [featuredIds, setFeaturedIds] = useState<string[]>([]);
+  const [slabSearch, setSlabSearch] = useState("");
+  const [slabPage, setSlabPage] = useState(1);
   const [copied, setCopied] = useState(false);
+  const reqIdRef = useRef(0);
+  const SLAB_PAGE_SIZE = 12;
 
-  const hasValidWallet = /^0x[0-9a-fA-F]{40}$/.test(walletAddress);
-  const ownedSlabs = ownedItems.filter((i) => i.status === "OWNED");
+  const hasValidWallet = isValidEvmAddress(walletAddress);
+  const ownedSlabs = useMemo(
+    () => ownedItems.filter((i) => i.status === "OWNED"),
+    [ownedItems],
+  );
+  const orderedOwnedSlabs = useMemo(() => {
+    const pinnedSet = new Set(featuredIds);
+    const pinnedOwned = ownedSlabs.filter((s) => pinnedSet.has(s.pullId));
+    const otherOwned = ownedSlabs.filter((s) => !pinnedSet.has(s.pullId));
+    const combined = [...pinnedOwned, ...otherOwned];
+    const q = slabSearch.trim().toLowerCase();
+    return q ? combined.filter((s) => s.card.name.toLowerCase().includes(q)) : combined;
+  }, [featuredIds, ownedSlabs, slabSearch]);
+  const displayedSlabs = useMemo(() => {
+    const start = (slabPage - 1) * SLAB_PAGE_SIZE;
+    return orderedOwnedSlabs.slice(start, start + SLAB_PAGE_SIZE);
+  }, [orderedOwnedSlabs, slabPage]);
+  const unavailablePinnedIds = useMemo(() => {
+    const ownedSet = new Set(ownedSlabs.map((s) => s.pullId));
+    return featuredIds.filter((id) => !ownedSet.has(id));
+  }, [featuredIds, ownedSlabs]);
 
   const loadSettings = useCallback(async () => {
-    if (!hasValidWallet || isPromoSession) return;
-    setLoading(true);
+    const reqId = ++reqIdRef.current;
+    setSettings(null);
+    setIsPublic(false);
+    setDisplayName("");
+    setBio("");
+    setFeaturedIds([]);
+    setLoadError("");
+    if (!hasValidWallet || isPromoSession) {
+      setLoadState("idle");
+      return;
+    }
+    setLoadState("loading");
     try {
       await onEnsureSession?.();
       const res = await api.getMyShowcase(walletAddress);
+      if (reqId !== reqIdRef.current) return;
       setSettings(res.settings);
       setIsPublic(res.settings.isPublic);
       setDisplayName(res.settings.displayName);
       setBio(res.settings.bio);
       setFeaturedIds(res.settings.featuredCardIds);
-    } catch {
-      // fail gracefully until user explicitly saves/connects session
-    } finally {
-      setLoading(false);
+      setLoadState("loaded");
+    } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      setLoadState("error");
+      setLoadError(friendlyError(err, "Sign in with your wallet to load Showcase settings"));
     }
-  }, [hasValidWallet, isPromoSession, onEnsureSession, walletAddress]);
+  }, [activeNetwork, hasValidWallet, isPromoSession, onEnsureSession, walletAddress]);
 
   useEffect(() => {
     void loadSettings();
@@ -94,7 +134,7 @@ export function ShowcaseSettingsCard({
     }
   };
 
-  const publicUrl = `${window.location.origin}${window.location.pathname}#/collector/${walletAddress.toLowerCase()}`;
+  const publicUrl = `${window.location.origin}${window.location.pathname}${window.location.search}#/collector/${walletAddress.toLowerCase()}`;
 
   const handleCopyUrl = async () => {
     try {
@@ -175,6 +215,30 @@ export function ShowcaseSettingsCard({
         </div>
       </div>
 
+      {loadState === "error" && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+            padding: "8px 12px",
+            borderRadius: 10,
+            border: "1px solid rgba(251, 191, 36, 0.35)",
+            background: "rgba(245, 158, 11, 0.1)",
+            color: "#fde68a",
+            fontSize: 12,
+          }}
+        >
+          <span>{loadError || "Wallet session required to edit Collector Showcase."}</span>
+          <button type="button" className="btn btn-sm" onClick={() => void loadSettings()}>
+            <RefreshCw size={12} />
+            <span>Retry Load</span>
+          </button>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <label style={{ display: "grid", gap: 5, fontSize: 12 }}>
           <span style={{ color: "var(--t2)", fontWeight: 600 }}>Display Name (max 32 chars)</span>
@@ -215,17 +279,58 @@ export function ShowcaseSettingsCard({
         </label>
       </div>
 
-      <div>
-        <div style={{ fontSize: 12, color: "var(--t2)", fontWeight: 600, marginBottom: 8 }}>
-          Pinned Slabs ({featuredIds.length}/3) — only currently held slabs can be pinned
+      <div style={{ display: "grid", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <div style={{ fontSize: 12, color: "var(--t2)", fontWeight: 600 }}>
+            Pinned Slabs ({featuredIds.length}/3) — only currently held slabs can be pinned
+          </div>
+          {ownedSlabs.length > SLAB_PAGE_SIZE && (
+            <div className="relative">
+              <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+              <input
+                type="text"
+                value={slabSearch}
+                onChange={(e) => {
+                  setSlabSearch(e.target.value);
+                  setSlabPage(1);
+                }}
+                placeholder="Filter held slabs..."
+                data-testid="showcase-picker-search"
+                style={{
+                  padding: "4px 10px 4px 26px",
+                  borderRadius: 8,
+                  border: "1px solid var(--bdr)",
+                  background: "rgba(0,0,0,0.28)",
+                  color: "#fff",
+                  fontSize: 11.5,
+                  width: 170,
+                }}
+              />
+            </div>
+          )}
         </div>
-        {ownedSlabs.length === 0 ? (
+        {displayedSlabs.length === 0 && unavailablePinnedIds.length === 0 ? (
           <div style={{ fontSize: 12, color: "var(--t3)" }}>
-            Claim a Daily Capsule or open a pack to hold slabs that can be pinned here.
+            {ownedSlabs.length === 0
+              ? "Claim a Daily Capsule or open a pack to hold slabs that can be pinned here."
+              : "No held slabs match that search filter."}
           </div>
         ) : (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {ownedSlabs.slice(0, 24).map((slab) => {
+            {unavailablePinnedIds.map((id) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => toggleFeatured(id)}
+                className="btn btn-sm btn-primary"
+                style={{ fontSize: 11, borderColor: "rgba(251, 191, 36, 0.5)" }}
+                title="Pinned slab no longer in OWNED custody — click to unpin"
+              >
+                <Pin size={11} />
+                <span>Unavailable ({id.slice(0, 12)}…) · Unpin</span>
+              </button>
+            ))}
+            {displayedSlabs.map((slab) => {
               const selected = featuredIds.includes(slab.pullId);
               return (
                 <button
@@ -242,6 +347,16 @@ export function ShowcaseSettingsCard({
             })}
           </div>
         )}
+        <PaginationBar
+          variant="compact"
+          page={slabPage}
+          pageSize={SLAB_PAGE_SIZE}
+          total={orderedOwnedSlabs.length}
+          totalPages={Math.ceil(orderedOwnedSlabs.length / SLAB_PAGE_SIZE)}
+          itemLabel="slabs"
+          testIdPrefix="showcase-picker-pagination"
+          onPageChange={setSlabPage}
+        />
       </div>
 
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
@@ -249,7 +364,7 @@ export function ShowcaseSettingsCard({
           type="button"
           className="btn btn-primary btn-sm"
           data-testid="showcase-save-btn"
-          disabled={saving || loading}
+          disabled={saving || loadState !== "loaded"}
           onClick={handleSave}
         >
           <Save size={13} />

@@ -8,6 +8,7 @@ import {
   EyeOff,
   Lock,
   Plus,
+  Search,
   Shield,
   Sparkles,
   Star,
@@ -29,6 +30,7 @@ import {
   STAR_COST_BY_RARITY,
 } from "../utils/deckDuelHelpers";
 import { cn } from "../utils/cn";
+import { PaginationBar } from "./PaginationBar";
 
 type PickerFilter = "all" | CombatFaction | "daily";
 
@@ -56,9 +58,16 @@ export function DeckBuilderPanel({
     savedDeck?.slots ? savedDeck.slots.map((s) => s.cardInstanceId) : [],
   );
   const [filter, setFilter] = useState<PickerFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [pickerPage, setPickerPage] = useState(1);
+  const PICKER_PAGE_SIZE = 12;
 
   useEffect(() => {
-    if (!savedDeck) return;
+    if (!savedDeck) {
+      setDeckName("Primary 3-Slab Deck");
+      setSelectedIds([]);
+      return;
+    }
     setDeckName(savedDeck.deckName);
     setSelectedIds(savedDeck.slots.map((s) => s.cardInstanceId));
   }, [savedDeck]);
@@ -155,12 +164,25 @@ export function DeckBuilderPanel({
   }, [deckName, filledEntries.length, savedDeck, selectedIds]);
 
   const filteredPickerPulls = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return eligiblePulls.filter((p) => {
-      if (filter === "all") return true;
-      if (filter === "daily") return p.machineId === "daily_capsule" || p.fundingSource === "FREE_DAILY";
-      return resolveClientCombatFaction(p) === filter;
+      if (filter === "daily") {
+        if (p.machineId !== "daily_capsule" && p.fundingSource !== "FREE_DAILY") return false;
+      } else if (filter !== "all") {
+        if (resolveClientCombatFaction(p) !== filter) return false;
+      }
+      if (q && !p.card.name.toLowerCase().includes(q) && !p.card.rarity.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
     });
-  }, [eligiblePulls, filter]);
+  }, [eligiblePulls, filter, searchQuery]);
+
+  const pickerTotalPages = Math.ceil(filteredPickerPulls.length / PICKER_PAGE_SIZE);
+  const pagedPickerPulls = useMemo(() => {
+    const start = (pickerPage - 1) * PICKER_PAGE_SIZE;
+    return filteredPickerPulls.slice(start, start + PICKER_PAGE_SIZE);
+  }, [filteredPickerPulls, pickerPage]);
 
   const distinctEligibleCount = useMemo(
     () => new Set(eligiblePulls.map((p) => p.card.id)).size,
@@ -513,25 +535,45 @@ export function DeckBuilderPanel({
             </p>
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
-            {(
-              [
-                { id: "all", label: "All" },
-                { id: "spark", label: "Spark" },
-                { id: "nova", label: "Nova" },
-                { id: "sovereign", label: "Sovereign" },
-                { id: "daily", label: "Daily Free" },
-              ] as Array<{ id: PickerFilter; label: string }>
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setFilter(tab.id)}
-                className={cn("btn btn-sm", filter === tab.id && "btn-primary")}
-              >
-                {tab.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+              <input
+                type="text"
+                data-testid="deck-picker-search"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setPickerPage(1);
+                }}
+                placeholder="Search slab..."
+                className="ax-input"
+                style={{ paddingLeft: 28, height: 32, fontSize: 12, width: 168 }}
+              />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: "all", label: "All" },
+                  { id: "spark", label: "Spark" },
+                  { id: "nova", label: "Nova" },
+                  { id: "sovereign", label: "Sovereign" },
+                  { id: "daily", label: "Daily Free" },
+                ] as Array<{ id: PickerFilter; label: string }>
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setFilter(tab.id);
+                    setPickerPage(1);
+                  }}
+                  className={cn("btn btn-sm", filter === tab.id && "btn-primary")}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -562,8 +604,9 @@ export function DeckBuilderPanel({
             No eligible owned Slabs match this filter.
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {filteredPickerPulls.map((pull) => {
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {pagedPickerPulls.map((pull) => {
               const faction = resolveClientCombatFaction(pull);
               const fac = FACTION_META[faction];
               const stars = STAR_COST_BY_RARITY[pull.card.rarity] || 1;
@@ -624,7 +667,18 @@ export function DeckBuilderPanel({
                 </button>
               );
             })}
-          </div>
+            </div>
+            <PaginationBar
+              variant="compact"
+              page={pickerPage}
+              pageSize={PICKER_PAGE_SIZE}
+              total={filteredPickerPulls.length}
+              totalPages={pickerTotalPages}
+              itemLabel="slabs"
+              testIdPrefix="deck-picker-pagination"
+              onPageChange={setPickerPage}
+            />
+          </>
         )}
       </div>
     </div>

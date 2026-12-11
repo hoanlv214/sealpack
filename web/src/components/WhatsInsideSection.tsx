@@ -1,14 +1,18 @@
 import { useMemo, useState } from "react";
 import { ArrowRight, CheckCircle2, ExternalLink, ShieldCheck } from "lucide-react";
-import type { MachineSummary, PullRecord, VaultState } from "../services/api";
+import type { MachineSummary, PaginationMeta, PullRecord, VaultState } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CatalogSlabTile, CardSlab } from "./CardArtwork";
+import { PaginationBar } from "./PaginationBar";
 import { cn } from "../utils/cn";
 
 interface WhatsInsideSectionProps {
   machine: MachineSummary;
   machines: MachineSummary[];
   feed: PullRecord[];
+  feedPagination?: PaginationMeta | null;
+  feedLoading?: boolean;
+  onFeedPageChange?: (page: number) => void;
   vault: VaultState | null;
   onSelectMachine: (id: MachineSummary["config"]["id"]) => void;
   onOpenProof: (pullId: string) => void;
@@ -19,6 +23,9 @@ export function WhatsInsideSection({
   machine,
   machines,
   feed,
+  feedPagination,
+  feedLoading = false,
+  onFeedPageChange,
   vault,
   onSelectMachine,
   onOpenProof,
@@ -70,7 +77,7 @@ export function WhatsInsideSection({
                   : "text-slate-400 hover:text-white hover:bg-white/[0.04]",
               )}
             >
-              Latest Pulls ({feed.length})
+              Latest Pulls ({feedPagination?.total ?? feed.length})
             </button>
           </div>
 
@@ -110,7 +117,7 @@ export function WhatsInsideSection({
                     </tr>
                   </thead>
                   <tbody>
-                    {feed.slice(0, 12).map((p) => (
+                    {feed.map((p) => (
                       <tr key={p.pullId}>
                         <td className="pl-4 mono text-slate-300">{shortAddr(p.ownerWallet)}</td>
                         <td>
@@ -148,6 +155,23 @@ export function WhatsInsideSection({
                 </table>
               </div>
             )}
+            {feedPagination && onFeedPageChange ? (
+              <div className="p-2.5 border-t border-white/[0.06]">
+                <PaginationBar
+                  variant="compact"
+                  page={feedPagination.page}
+                  pageSize={feedPagination.pageSize}
+                  total={feedPagination.total}
+                  totalPages={feedPagination.totalPages}
+                  hasNext={feedPagination.hasNext}
+                  hasPrev={feedPagination.hasPrev}
+                  loading={feedLoading}
+                  itemLabel="pulls"
+                  testIdPrefix="home-feed-pagination"
+                  onPageChange={onFeedPageChange}
+                />
+              </div>
+            ) : null}
           </div>
         )}
       </div>

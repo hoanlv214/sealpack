@@ -1,8 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Award, BookOpen, Coins, ExternalLink, FileCheck2, Flame, Grid, Share2, ShieldCheck, Trophy, Wallet } from "lucide-react";
-import { api, isCardBuybackEligible, type BinderResponse, type ProgressionResponse, type PullRecord } from "../services/api";
+import { useNetwork } from "../context/NetworkContext";
+import {
+  api,
+  isCardBuybackEligible,
+  type BinderResponse,
+  type CollectionSetCounts,
+  type CollectionStatusCounts,
+  type PaginationMeta,
+  type ProgressionResponse,
+  type PullRecord,
+} from "../services/api";
 import { CardSlab } from "./CardArtwork";
 import { CardDetailModal } from "./CardDetailModal";
+import { PaginationBar } from "./PaginationBar";
 import { ProgressionView } from "./ProgressionView";
 import { SetBinderView } from "./SetBinderView";
 import { ShowcaseSettingsCard } from "./ShowcaseSettingsCard";
@@ -16,6 +27,7 @@ interface CollectionViewProps {
   totalOwned: number;
   totalFmv: number;
   totalBuyback: number;
+  refreshKey?: number;
   isPromoSession?: boolean;
   onBuyback: (pullId: string) => Promise<void>;
   onOpenProof: (pullId: string) => void;
@@ -35,6 +47,7 @@ export function CollectionView({
   totalOwned,
   totalFmv,
   totalBuyback,
+  refreshKey = 0,
   isPromoSession = false,
   onBuyback,
   onOpenProof,
@@ -56,6 +69,20 @@ export function CollectionView({
   const [setFilterId, setSetFilterId] = useState<"all" | "spark" | "nova" | "sovereign" | "daily_capsule">("all");
   const [rarityFilter, setRarityFilter] = useState<"all" | PullRecord["card"]["rarity"]>("all");
   const [sortBy, setSortBy] = useState<"newest" | "fmv-desc" | "fmv-asc">("newest");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(12);
+  const [pagedItems, setPagedItems] = useState<PullRecord[] | null>(null);
+  const [pagination, setPagination] = useState<PaginationMeta | null>(null);
+  const [setCounts, setSetCounts] = useState<CollectionSetCounts | null>(null);
+  const [statusCounts, setStatusCounts] = useState<CollectionStatusCounts | null>(null);
+  const [summaryTotals, setSummaryTotals] = useState<{
+    totalOwned: number;
+    totalItems: number;
+    totalFmv: number;
+    totalBuyback: number;
+  } | null>(null);
+  const [pageLoading, setPageLoading] = useState(false);
+  const colReqIdRef = useRef(0);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [err, setErr] = useState("");
   const [showcaseOpen, setShowcaseOpen] = useState(false);
@@ -66,6 +93,64 @@ export function CollectionView({
   const [detailCardId, setDetailCardId] = useState<string | null>(null);
 
   const hasValidWallet = /^0x[0-9a-fA-F]{40}$/.test(walletAddress);
+  const { activeNetwork } = useNetwork();
+
+  useEffect(() => {
+    setPage(1);
+    setPagedItems(null);
+    setPagination(null);
+    setSetCounts(null);
+    setStatusCounts(null);
+    setSummaryTotals(null);
+  }, [activeNetwork, walletAddress]);
+
+  const loadCollectionPage = useCallback(async () => {
+    if (!hasValidWallet) {
+      setPagedItems(null);
+      setPagination(null);
+      setSetCounts(null);
+      setStatusCounts(null);
+      setSummaryTotals(null);
+      return;
+    }
+    const reqId = ++colReqIdRef.current;
+    setPageLoading(true);
+    try {
+      const res = await api.getCollection(walletAddress, {
+        page,
+        pageSize,
+        status: filter,
+        set: setFilterId,
+        rarity: rarityFilter,
+        sortBy,
+      });
+      if (reqId !== colReqIdRef.current) return;
+      if (res.pagination && res.pagination.totalPages > 0 && page > res.pagination.totalPages) {
+        setPage(res.pagination.totalPages);
+        return;
+      }
+      setPagedItems(res.items || []);
+      setPagination(res.pagination ?? null);
+      setSetCounts(res.setCounts ?? null);
+      setStatusCounts(res.statusCounts ?? null);
+      setSummaryTotals({
+        totalOwned: res.totalOwned,
+        totalItems: res.totalItems ?? res.pagination?.total ?? items.length,
+        totalFmv: res.totalPortfolioFmvUsdc,
+        totalBuyback: res.totalBuybackValueUsdc,
+      });
+    } catch {
+      // Keep fallback prop view on transient failure
+    } finally {
+      if (reqId === colReqIdRef.current) {
+        setPageLoading(false);
+      }
+    }
+  }, [activeNetwork, filter, hasValidWallet, items.length, page, pageSize, rarityFilter, setFilterId, sortBy, walletAddress]);
+
+  useEffect(() => {
+    void loadCollectionPage();
+  }, [loadCollectionPage, refreshKey, items.length, totalOwned]);
 
   const loadP0Data = useCallback(async () => {
     if (!hasValidWallet) {
@@ -86,11 +171,11 @@ export function CollectionView({
     } finally {
       setP0Loading(false);
     }
-  }, [hasValidWallet, walletAddress]);
+  }, [activeNetwork, hasValidWallet, walletAddress]);
 
   useEffect(() => {
     void loadP0Data();
-  }, [loadP0Data, items.length, totalOwned]);
+  }, [loadP0Data, refreshKey, items.length, totalOwned]);
 
   const equippedFrameClass = progression?.equippedFrame?.cssClass || null;
 
@@ -103,7 +188,7 @@ export function CollectionView({
   ] as const;
   const RARITY_TABS = ["all", "common", "uncommon", "rare", "epic", "mythic"] as const;
 
-  const visible = items
+  const fallbackVisible = items
     .filter((i) => (filter === "ALL" ? true : i.status === filter))
     .filter((i) => (setFilterId === "all" ? true : i.machineId === setFilterId))
     .filter((i) => (rarityFilter === "all" ? true : i.card.rarity === rarityFilter))
@@ -114,14 +199,20 @@ export function CollectionView({
           ? a.card.fmvUsdc - b.card.fmvUsdc
           : Date.parse(b.createdAt) - Date.parse(a.createdAt),
     );
-  const countBySet = (id: string) => items.filter((i) => id === "all" || i.machineId === id).length;
+  const visible = pagedItems ?? fallbackVisible;
+  const displayOwnedCount = summaryTotals?.totalOwned ?? totalOwned;
+  const displayAllCount = summaryTotals?.totalItems ?? statusCounts?.all ?? items.length;
+  const displayFmv = summaryTotals?.totalFmv ?? totalFmv;
+  const displayBuyback = summaryTotals?.totalBuyback ?? totalBuyback;
+  const countBySet = (id: "all" | "spark" | "nova" | "sovereign" | "daily_capsule") =>
+    setCounts ? setCounts[id] : items.filter((i) => id === "all" || i.machineId === id).length;
 
   const triggerBuyback = async (pullId: string) => {
     setBusyId(pullId);
     setErr("");
     try {
       await onBuyback(pullId);
-      await loadP0Data();
+      await Promise.all([loadCollectionPage(), loadP0Data()]);
     } catch (e) {
       setErr(friendlyError(e, "Buyback failed"));
     } finally {
@@ -234,7 +325,7 @@ export function CollectionView({
         <div style={{ display: "flex", gap: 18, flexWrap: "wrap" }}>
           <div>
             <div style={{ fontSize: 11, color: "var(--t3)" }}>Held Slabs</div>
-            <strong className="mono" style={{ fontSize: 17 }}>{totalOwned}</strong>
+            <strong className="mono" style={{ fontSize: 17 }}>{displayOwnedCount}</strong>
           </div>
           <div>
             <div style={{ fontSize: 11, color: "var(--t3)" }}>Collection Score v1</div>
@@ -244,11 +335,11 @@ export function CollectionView({
           </div>
           <div>
             <div style={{ fontSize: 11, color: "var(--t3)" }}>Portfolio FMV</div>
-            <strong className="mono" style={{ fontSize: 17, color: "var(--accent-2)" }}>${totalFmv.toFixed(4)}</strong>
+            <strong className="mono" style={{ fontSize: 17, color: "var(--accent-2)" }}>${displayFmv.toFixed(4)}</strong>
           </div>
           <div>
             <div style={{ fontSize: 11, color: "var(--t3)" }}>Instant Buyback Liquid</div>
-            <strong className="mono" style={{ fontSize: 17, color: "var(--gold)" }}>${totalBuyback.toFixed(4)}</strong>
+            <strong className="mono" style={{ fontSize: 17, color: "var(--gold)" }}>${displayBuyback.toFixed(4)}</strong>
           </div>
           <div style={{ display: "flex", alignItems: "center" }}>
             <button
@@ -286,7 +377,7 @@ export function CollectionView({
             onClick={() => setSubTab("inventory")}
           >
             <Grid size={14} />
-            <span>Inventory ({items.length})</span>
+            <span>Inventory ({displayAllCount})</span>
           </button>
           <button
             type="button"
@@ -330,7 +421,10 @@ export function CollectionView({
                   role="tab"
                   aria-selected={setFilterId === t.id}
                   data-testid={`collection-set-${t.id}`}
-                  onClick={() => setSetFilterId(t.id)}
+                  onClick={() => {
+                    setSetFilterId(t.id);
+                    setPage(1);
+                  }}
                   className={`nav-tab whitespace-nowrap ${setFilterId === t.id ? "is-active" : ""}`}
                 >
                   <span>{t.label}</span>
@@ -347,7 +441,10 @@ export function CollectionView({
                     key={r}
                     type="button"
                     data-testid={`collection-rarity-${r}`}
-                    onClick={() => setRarityFilter(r)}
+                    onClick={() => {
+                      setRarityFilter(r);
+                      setPage(1);
+                    }}
                     className={`btn btn-sm capitalize ${rarityFilter === r ? "btn-primary" : ""}`}
                   >
                     {r === "all" ? "All Rarities" : r}
@@ -361,16 +458,27 @@ export function CollectionView({
                   <button
                     key={tab}
                     type="button"
+                    data-testid={`collection-status-${tab.toLowerCase()}`}
                     className={`btn btn-sm ${filter === tab ? "btn-primary" : ""}`}
-                    onClick={() => setFilter(tab)}
+                    onClick={() => {
+                      setFilter(tab);
+                      setPage(1);
+                    }}
                   >
-                    {tab === "ALL" ? `All (${items.length})` : tab === "OWNED" ? `Held (${totalOwned})` : "Sold Back"}
+                    {tab === "ALL"
+                      ? `All (${displayAllCount})`
+                      : tab === "OWNED"
+                        ? `Held (${displayOwnedCount})`
+                        : `Sold Back${statusCounts ? ` (${statusCounts.boughtBack})` : ""}`}
                   </button>
                 ))}
                 {/* Sort */}
                 <select
                   value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                  onChange={(e) => {
+                    setSortBy(e.target.value as typeof sortBy);
+                    setPage(1);
+                  }}
                   data-testid="collection-sort"
                   aria-label="Sort collection"
                   className="btn btn-sm"
@@ -386,14 +494,17 @@ export function CollectionView({
 
           {err ? <div style={{ color: "#fda4af", fontSize: 13 }}>{err}</div> : null}
 
-          {loading && items.length === 0 ? (
+          {pagedItems === null && (loading || pageLoading) ? (
             <CollectionGridSkeleton />
           ) : visible.length === 0 ? (
             <div className="panel" style={{ textAlign: "center", color: "var(--t2)", padding: 40 }}>
-              No slabs here yet. Open a Spark, Nova, or Sovereign pack to start your collection!
+              No slabs match your current filters. Open a Spark, Nova, or Sovereign pack or clear filters to inspect your vault.
             </div>
           ) : (
-            <div className="collection-grid">
+            <div
+              className="collection-grid"
+              style={pageLoading ? { opacity: 0.65, transition: "opacity 150ms ease" } : undefined}
+            >
               {visible.map((pull) => (
                 <div
                   key={pull.pullId}
@@ -466,7 +577,11 @@ export function CollectionView({
                       ) : (
                         <span
                           className="mono"
-                          title="Sponsored testnet slab — Collectible only (no USDC buyback)"
+                          title={
+                            pull.fundingSource === "FREE_DAILY" || pull.machineId === "daily_capsule"
+                              ? "Daily Capsule collectible — Excluded from USDC buyback"
+                              : "Sponsored testnet slab — Collectible only (no USDC buyback)"
+                          }
                           style={{
                             flex: 1,
                             height: 32,
@@ -525,6 +640,26 @@ export function CollectionView({
               ))}
             </div>
           )}
+
+          {pagination ? (
+            <PaginationBar
+              page={pagination.page}
+              pageSize={pagination.pageSize}
+              total={pagination.total}
+              totalPages={pagination.totalPages}
+              hasNext={pagination.hasNext}
+              hasPrev={pagination.hasPrev}
+              loading={pageLoading}
+              itemLabel="slabs"
+              pageSizeOptions={[12, 24, 48]}
+              testIdPrefix="collection-pagination"
+              onPageChange={(next) => setPage(next)}
+              onPageSizeChange={(nextSize) => {
+                setPageSize(nextSize);
+                setPage(1);
+              }}
+            />
+          ) : null}
         </>
       )}
 
@@ -554,6 +689,7 @@ export function CollectionView({
           onClose={() => setDetailCardId(null)}
           onBuyback={triggerBuyback}
           onUpdated={() => {
+            void loadCollectionPage();
             void loadP0Data();
             onPortfolioChanged?.();
           }}

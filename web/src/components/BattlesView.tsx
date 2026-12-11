@@ -1,22 +1,31 @@
 import { useEffect, useMemo, useState } from "react";
 import { Bot, CheckCircle2, Crown, Flame, Plus, ShieldCheck, Swords, Users, Wallet } from "lucide-react";
 import type {
+  BattleCounts,
   BattleDetail,
   BattleMode,
   BattleWinRule,
   MachineSummary,
+  PaginationMeta,
   TreasuryStatus,
 } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { cn } from "../utils/cn";
 import { friendlyError } from "../utils/errors";
 import { CardSlab } from "./CardArtwork";
+import { PaginationBar } from "./PaginationBar";
 import { RulesGuideBox } from "./RulesGuideBox";
 import { BattlesSkeleton } from "./SkeletonScreens";
 
 interface BattlesViewProps {
   machines: MachineSummary[];
   battles: BattleDetail[];
+  battlesPagination?: PaginationMeta | null;
+  battlesCounts?: BattleCounts | null;
+  statusFilter?: "ALL" | "OPEN" | "SETTLED";
+  onStatusFilterChange?: (status: "ALL" | "OPEN" | "SETTLED") => void;
+  onPageChange?: (page: number) => void;
+  listLoading?: boolean;
   loading?: boolean;
   walletAddress: string;
   treasury: TreasuryStatus | null;
@@ -85,6 +94,12 @@ function detectBattleTieBreak(battle: BattleDetail | null): TieBreakInfo {
 export function BattlesView({
   machines,
   battles,
+  battlesPagination,
+  battlesCounts,
+  statusFilter = "ALL",
+  onStatusFilterChange,
+  onPageChange,
+  listLoading = false,
   loading = false,
   walletAddress,
   treasury: _treasury,
@@ -101,6 +116,7 @@ export function BattlesView({
   const [winRule, setWinRule] = useState<BattleWinRule>("HIGHEST_FMV");
   const [packsPerPlayer, setPacksPerPlayer] = useState<number>(1);
   const [selectedBattleId, setSelectedBattleId] = useState<string | null>(null);
+  const [pinnedBattle, setPinnedBattle] = useState<BattleDetail | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
@@ -118,15 +134,22 @@ export function BattlesView({
     if (selectedBattleId) {
       const found = battles.find((b) => b.battleId === selectedBattleId);
       if (found) return found;
+      if (pinnedBattle && pinnedBattle.battleId === selectedBattleId) return pinnedBattle;
     }
-    return battles[0] || null;
-  }, [battles, selectedBattleId]);
+    return battles[0] || pinnedBattle || null;
+  }, [battles, pinnedBattle, selectedBattleId]);
 
   const tieBreakInfo = useMemo(() => detectBattleTieBreak(activeBattle), [activeBattle]);
 
   useEffect(() => {
     if (!selectedBattleId && battles.length > 0) {
       setSelectedBattleId(battles[0].battleId);
+      setPinnedBattle(battles[0]);
+      return;
+    }
+    if (selectedBattleId) {
+      const latest = battles.find((b) => b.battleId === selectedBattleId);
+      if (latest) setPinnedBattle(latest);
     }
   }, [battles, selectedBattleId]);
 
@@ -139,6 +162,7 @@ export function BattlesView({
     try {
       const res = await fn();
       setSelectedBattleId(res.battleId);
+      setPinnedBattle(res);
     } catch (err) {
       setErrorMsg(friendlyError(err, fallback));
     } finally {
@@ -160,8 +184,8 @@ export function BattlesView({
   const handleFill = (battleId: string) =>
     run(`fill:${battleId}`, () => onFillBots(battleId), "Could not fill battle with House Bot.");
 
-  const openCount = battles.filter((b) => b.status === "OPEN").length;
-  const settledCount = battles.filter((b) => b.status === "SETTLED").length;
+  const openCount = battlesCounts?.open ?? battles.filter((b) => b.status === "OPEN").length;
+  const settledCount = battlesCounts?.settled ?? battles.filter((b) => b.status === "SETTLED").length;
 
   if (loading && machines.length === 0 && battles.length === 0) {
     return <BattlesSkeleton />;
@@ -556,21 +580,51 @@ export function BattlesView({
 
         {/* Lobbies & history */}
         <aside className="ax-panel ax-split-side" data-testid="battle-list-panel">
-          <div className="ax-panel-head" style={{ marginBottom: 12 }}>
+          <div className="ax-panel-head" style={{ marginBottom: 10 }}>
             <div className="ax-panel-title">
               <span>Lobbies &amp; Recent Duels</span>
             </div>
-            <span className="ax-meta">{battles.length} loaded</span>
+            <span className="ax-meta">{battlesPagination?.total ?? battles.length} total</span>
           </div>
 
-          <div className="ax-list">
+          {onStatusFilterChange ? (
+            <div className="flex flex-wrap gap-1.5 mb-3" role="tablist" aria-label="Battle status filter">
+              {(
+                [
+                  { id: "ALL", label: `All${battlesCounts ? ` (${battlesCounts.all})` : ""}` },
+                  { id: "OPEN", label: `Open${battlesCounts ? ` (${battlesCounts.open})` : ""}` },
+                  { id: "SETTLED", label: `Settled${battlesCounts ? ` (${battlesCounts.settled})` : ""}` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === tab.id}
+                  data-testid={`battle-status-${tab.id.toLowerCase()}`}
+                  onClick={() => onStatusFilterChange(tab.id)}
+                  className={`btn btn-sm ${statusFilter === tab.id ? "btn-primary" : ""}`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          <div
+            className="ax-list"
+            style={listLoading ? { opacity: 0.65, transition: "opacity 150ms ease" } : undefined}
+          >
             {battles.map((b) => (
               <button
                 key={b.battleId}
                 type="button"
                 data-testid={`battle-list-item-${b.battleId}`}
                 className={cn("ax-list-item", activeBattle?.battleId === b.battleId && "is-active")}
-                onClick={() => setSelectedBattleId(b.battleId)}
+                onClick={() => {
+                  setSelectedBattleId(b.battleId);
+                  setPinnedBattle(b);
+                }}
               >
                 <div className="ax-list-row">
                   <span className="is-title">
@@ -592,8 +646,26 @@ export function BattlesView({
                 </div>
               </button>
             ))}
-            {battles.length === 0 && <div className="ax-meta">No battles created yet.</div>}
+            {battles.length === 0 && <div className="ax-meta">No battles match this status.</div>}
           </div>
+
+          {battlesPagination && onPageChange ? (
+            <div className="mt-3">
+              <PaginationBar
+                variant="compact"
+                page={battlesPagination.page}
+                pageSize={battlesPagination.pageSize}
+                total={battlesPagination.total}
+                totalPages={battlesPagination.totalPages}
+                hasNext={battlesPagination.hasNext}
+                hasPrev={battlesPagination.hasPrev}
+                loading={listLoading}
+                itemLabel="battles"
+                testIdPrefix="battles-pagination"
+                onPageChange={onPageChange}
+              />
+            </div>
+          ) : null}
         </aside>
       </div>
     </section>

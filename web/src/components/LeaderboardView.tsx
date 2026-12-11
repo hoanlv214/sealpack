@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Award, Bot, Crown, RefreshCw, Shield, Sparkles, Swords, Trophy } from "lucide-react";
+import { useNetwork } from "../context/NetworkContext";
 import { api, type LeaderboardResponse, type LeaderboardSortBy } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { TIER_META } from "../utils/deckDuelHelpers";
 import { cn } from "../utils/cn";
+import { PaginationBar } from "./PaginationBar";
 import { LeaderboardRowsSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
 
@@ -21,10 +23,17 @@ const SORT_TABS: Array<{ id: LeaderboardSortBy; label: string }> = [
 ];
 
 export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardViewProps) {
+  const { activeNetwork } = useNetwork();
   const [sortBy, setSortBy] = useState<LeaderboardSortBy>("score");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [data, setData] = useState<LeaderboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    setPage(1);
+  }, [activeNetwork]);
 
   const hasValidWallet = Boolean(viewerWallet && /^0x[0-9a-fA-F]{40}$/.test(viewerWallet.trim()));
 
@@ -34,7 +43,8 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
     try {
       const res = await api.getLeaderboard({
         sortBy,
-        limit: 50,
+        page,
+        pageSize,
         wallet: hasValidWallet ? viewerWallet?.trim() : undefined,
       });
       setData(res);
@@ -43,7 +53,7 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
     } finally {
       setLoading(false);
     }
-  }, [sortBy, hasValidWallet, viewerWallet]);
+  }, [activeNetwork, sortBy, page, pageSize, hasValidWallet, viewerWallet]);
 
   useEffect(() => {
     void loadLeaderboard();
@@ -141,7 +151,10 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
               aria-selected={sortBy === t.id}
               data-testid={`leaderboard-sort-${t.id}`}
               className={cn("ax-seg-btn", sortBy === t.id && "is-active")}
-              onClick={() => setSortBy(t.id)}
+              onClick={() => {
+                setSortBy(t.id);
+                setPage(1);
+              }}
             >
               <span>{t.label}</span>
             </button>
@@ -234,6 +247,38 @@ export function LeaderboardView({ viewerWallet, refreshKey = 0 }: LeaderboardVie
           </tbody>
         </table>
       </div>
+
+      {data?.pagination ? (
+        <PaginationBar
+          page={data.pagination.page}
+          pageSize={data.pagination.pageSize}
+          total={data.pagination.total}
+          totalPages={data.pagination.totalPages}
+          hasNext={data.pagination.hasNext}
+          hasPrev={data.pagination.hasPrev}
+          loading={loading}
+          itemLabel="collectors"
+          pageSizeOptions={[20, 50]}
+          testIdPrefix="leaderboard-pagination"
+          onPageChange={(next) => setPage(next)}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+          extraAction={
+            viewer && data.viewerPage && data.viewerPage !== page ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="leaderboard-jump-my-rank"
+                onClick={() => setPage(data.viewerPage!)}
+              >
+                Jump to My Rank (#{viewer.rank})
+              </button>
+            ) : undefined
+          }
+        />
+      ) : null}
     </section>
   );
 }

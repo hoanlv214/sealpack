@@ -1940,6 +1940,15 @@
     box-shadow: 0 28px 80px rgba(0, 0, 0, 0.82);
   }
 
+  .modal-scroll-hidden {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .modal-scroll-hidden::-webkit-scrollbar {
+    display: none;
+  }
+
   .reveal-confetti {
     position: absolute;
     inset: 0;
@@ -3276,7 +3285,7 @@
 
   .ax-table-wrap {
     min-width: 0;
-    overflow: hidden;
+    overflow-x: auto;
     border-radius: 18px;
     border: 1px solid var(--bdr);
     background: var(--bg-card);
@@ -4439,6 +4448,153 @@
   @media (prefers-reduced-motion: reduce) {
     .dd-clash-lane {
       animation: none;
+    }
+  }
+
+  /* ---- Unified Pagination Bar ---- */
+  .ax-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    padding: 10px 14px;
+    border-radius: 14px;
+    border: 1px solid var(--bdr);
+    background: var(--bg-card);
+    min-width: 0;
+  }
+
+  .ax-pagination.is-compact {
+    padding: 8px 10px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.02);
+  }
+
+  .ax-pagination-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    min-width: 0;
+  }
+
+  .ax-pagination-summary {
+    font-size: 11.5px;
+    color: var(--t2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .ax-pagination-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .ax-pagination-pages {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .ax-page-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-width: 34px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 1px solid var(--bdr);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--t2);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ax-page-btn.is-num {
+    min-width: 34px;
+    padding: 0 8px;
+  }
+
+  .ax-pagination.is-compact .ax-page-btn {
+    min-width: 30px;
+    height: 30px;
+    padding: 0 7px;
+    font-size: 11.5px;
+    border-radius: 8px;
+  }
+
+  .ax-page-btn:hover:not(:disabled) {
+    border-color: rgba(199, 242, 132, 0.45);
+    color: var(--t1);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .ax-page-btn.is-active {
+    border-color: rgba(199, 242, 132, 0.6);
+    background: rgba(199, 242, 132, 0.14);
+    color: var(--primary);
+    font-weight: 800;
+  }
+
+  .ax-page-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .ax-page-ellipsis {
+    padding: 0 4px;
+    font-size: 12px;
+    color: var(--t3);
+    user-select: none;
+  }
+
+  .ax-page-mobile-indicator {
+    display: none;
+    font-size: 11.5px;
+    color: var(--t2);
+    padding: 0 6px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .ax-page-select {
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 1px solid var(--bdr);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--t1);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .ax-page-select option {
+    background: #11171d;
+    color: #f8fafc;
+  }
+
+  @media (max-width: 639px) {
+    .ax-pagination-pages {
+      display: none;
+    }
+
+    .ax-page-mobile-indicator {
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .ax-page-btn {
+      min-width: 36px;
+      height: 36px;
     }
   }
 }

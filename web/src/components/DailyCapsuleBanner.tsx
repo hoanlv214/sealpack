@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarCheck2, Clock, Flame, Gift, ShieldAlert, Sparkles, X } from "lucide-react";
 import { toast } from "sonner";
+import { useNetwork } from "../context/NetworkContext";
 import { api, ApiRequestError, type DailyClaimResultDTO, type DailyStatusDTO } from "../services/api";
+import { isValidEvmAddress } from "../services/wallet";
+import { generateIdempotencyKey } from "../utils/deckDuelHelpers";
 import { friendlyError } from "../utils/errors";
 import { CardSlab } from "./CardArtwork";
 
@@ -31,41 +34,74 @@ export function DailyCapsuleBanner({
   onEnsureSession,
   onClaimed,
 }: DailyCapsuleBannerProps) {
+  const { activeNetwork } = useNetwork();
   const [status, setStatus] = useState<DailyStatusDTO | null>(null);
   const [loading, setLoading] = useState(false);
   const [claiming, setClaiming] = useState(false);
   const [revealedClaim, setRevealedClaim] = useState<DailyClaimResultDTO | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const attemptKeyRef = useRef<{ dayUtc: string; key: string } | null>(null);
+  const reqIdRef = useRef(0);
 
-  const hasValidWallet = /^0x[0-9a-fA-F]{40}$/.test(walletAddress);
+  const hasValidWallet = isValidEvmAddress(walletAddress);
 
   const loadStatus = useCallback(async () => {
-    if (!hasValidWallet) {
+    const reqId = ++reqIdRef.current;
+    if (!hasValidWallet || isPromoSession) {
       setStatus(null);
+      setLoading(false);
       return;
     }
     setLoading(true);
     try {
       const res = await api.getDailyStatus(walletAddress);
+      if (reqId !== reqIdRef.current) return;
       setStatus(res.daily);
     } catch {
       // ignore initial read errors cleanly
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [hasValidWallet, walletAddress]);
+  }, [activeNetwork, hasValidWallet, isPromoSession, walletAddress]);
 
   useEffect(() => {
     attemptKeyRef.current = null;
+    setRevealedClaim(null);
     void loadStatus();
   }, [loadStatus]);
 
   useEffect(() => {
     if (!status?.claimedToday) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    setNowMs(Date.now());
+    const resetAtMs = Date.parse(status.nextResetUtcIso);
+    let rolloverTriggered = false;
+    const timer = window.setInterval(() => {
+      const tick = Date.now();
+      setNowMs(tick);
+      if (!rolloverTriggered && Number.isFinite(resetAtMs) && tick >= resetAtMs + 250) {
+        rolloverTriggered = true;
+        attemptKeyRef.current = null;
+        void loadStatus();
+      }
+    }, 1000);
     return () => window.clearInterval(timer);
-  }, [status?.claimedToday]);
+  }, [loadStatus, status?.claimedToday, status?.nextResetUtcIso]);
+
+  useEffect(() => {
+    if (!revealedClaim) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRevealedClaim(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [revealedClaim]);
 
   const handleClaim = async () => {
     if (!isConnected || !hasValidWallet) {
@@ -78,11 +114,7 @@ export function DailyCapsuleBanner({
     }
     const dayKey = status?.todayUtc || new Date().toISOString().slice(0, 10);
     if (!attemptKeyRef.current || attemptKeyRef.current.dayUtc !== dayKey) {
-      const randKey =
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      attemptKeyRef.current = { dayUtc: dayKey, key: randKey };
+      attemptKeyRef.current = { dayUtc: dayKey, key: generateIdempotencyKey("daily") };
     }
     const idempotencyKey = attemptKeyRef.current.key;
     setClaiming(true);
@@ -91,6 +123,7 @@ export function DailyCapsuleBanner({
       await onEnsureSession();
       const res = await api.claimDailyPack(walletAddress, idempotencyKey);
       attemptKeyRef.current = null;
+      setNowMs(Date.now());
       setStatus(res.claim.status);
       setRevealedClaim(res.claim);
       toast.success(
@@ -101,6 +134,7 @@ export function DailyCapsuleBanner({
     } catch (err) {
       if (err instanceof ApiRequestError && err.status === 409 && err.code === "ALREADY_CLAIMED_TODAY") {
         attemptKeyRef.current = null;
+        setNowMs(Date.now());
         const recovered = err.data?.status as DailyStatusDTO | undefined;
         if (recovered && typeof recovered === "object") {
           setStatus(recovered);

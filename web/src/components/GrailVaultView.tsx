@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CheckCircle2, ExternalLink, History, Lock, RefreshCw, ShieldAlert, Sparkles, Unlock, Users } from "lucide-react";
 import { useNetwork } from "../context/NetworkContext";
-import type { TreasuryStatus, VaultState } from "../services/api";
+import type { PaginationMeta, TreasuryStatus, VaultState } from "../services/api";
 import { shortAddr } from "../services/wallet";
 import { CardSlab } from "./CardArtwork";
+import { PaginationBar } from "./PaginationBar";
 import { RulesGuideBox } from "./RulesGuideBox";
 import { GrailVaultSkeleton } from "./SkeletonScreens";
 import { friendlyError } from "../utils/errors";
@@ -11,6 +12,9 @@ import { friendlyError } from "../utils/errors";
 interface GrailVaultViewProps {
   vault: VaultState | null;
   archivedVaults?: VaultState[];
+  archivedPagination?: PaginationMeta | null;
+  archivedLoading?: boolean;
+  onArchivedPageChange?: (page: number) => void;
   treasury: TreasuryStatus | null;
   walletAddress: string;
   onContributeWallet: (vaultId: string, amountUsdc: number) => Promise<void>;
@@ -22,6 +26,9 @@ interface GrailVaultViewProps {
 export function GrailVaultView({
   vault,
   archivedVaults = [],
+  archivedPagination,
+  archivedLoading = false,
+  onArchivedPageChange,
   treasury,
   walletAddress,
   onContributeWallet,
@@ -33,7 +40,12 @@ export function GrailVaultView({
   const [amount, setAmount] = useState(0.5);
   const [busy, setBusy] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
+  const [contribPage, setContribPage] = useState(1);
   const [err, setErr] = useState("");
+
+  useEffect(() => {
+    setContribPage(1);
+  }, [vault?.vaultId]);
 
   if (!vault) {
     return <GrailVaultSkeleton />;
@@ -374,52 +386,69 @@ export function GrailVaultView({
               Be the first to fund this Grail Vault on {networkConfig.arc.chainName}.
             </div>
           ) : (
-            <div style={{ display: "grid", gap: 6, maxHeight: 220, overflowY: "auto" }}>
-              {vault.contributions.map((c) => {
-                const winOddsPct = vault.fundedUsdc > 0 ? (c.amountUsdc / vault.fundedUsdc) * 100 : 0;
-                return (
-                  <div
-                    key={c.contributionId}
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      padding: "8px 10px",
-                      borderRadius: 9,
-                      background: "rgba(255,255,255,0.025)",
-                      fontSize: 12,
-                      gap: 8,
-                    }}
-                  >
-                    <span className="mono">{shortAddr(c.contributorWallet)}</span>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                      <span className="mono" style={{ fontSize: 11, color: "var(--t3)" }}>
-                        {winOddsPct.toFixed(1)}%
-                      </span>
-                      <strong className="mono" style={{ color: "var(--accent-2)" }}>
-                        +${c.amountUsdc.toFixed(2)}
-                      </strong>
-                      <a href={c.arcPayment.explorerUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
-                        Arc Tx ↗
-                      </a>
-                    </div>
-                  </div>
-                );
-              })}
+            <div style={{ display: "grid", gap: 8 }}>
+              <div style={{ display: "grid", gap: 6 }}>
+                {vault.contributions
+                  .slice((contribPage - 1) * 10, contribPage * 10)
+                  .map((c) => {
+                    const winOddsPct = vault.fundedUsdc > 0 ? (c.amountUsdc / vault.fundedUsdc) * 100 : 0;
+                    return (
+                      <div
+                        key={c.contributionId}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          padding: "8px 10px",
+                          borderRadius: 9,
+                          background: "rgba(255,255,255,0.025)",
+                          fontSize: 12,
+                          gap: 8,
+                        }}
+                      >
+                        <span className="mono">{shortAddr(c.contributorWallet)}</span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                          <span className="mono" style={{ fontSize: 11, color: "var(--t3)" }}>
+                            {winOddsPct.toFixed(1)}%
+                          </span>
+                          <strong className="mono" style={{ color: "var(--accent-2)" }}>
+                            +${c.amountUsdc.toFixed(2)}
+                          </strong>
+                          <a href={c.arcPayment.explorerUrl} target="_blank" rel="noopener noreferrer" className="tx-link">
+                            Arc Tx ↗
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+              <PaginationBar
+                variant="compact"
+                page={contribPage}
+                pageSize={10}
+                total={vault.contributions.length}
+                totalPages={Math.ceil(vault.contributions.length / 10)}
+                itemLabel="entries"
+                testIdPrefix="vault-contributors-pagination"
+                onPageChange={setContribPage}
+              />
             </div>
           )}
         </section>
       </div>
 
       {archivedVaults.length > 0 && (
-        <section className="panel" data-testid="archived-vaults-panel">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
+        <section className="panel" data-testid="archived-vaults-panel" style={{ display: "grid", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <History size={16} style={{ color: "var(--gold)" }} />
             <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>
-              Recent Unsealed Crates ({archivedVaults.length})
+              Recent Unsealed Crates ({archivedPagination?.total ?? archivedVaults.length})
             </h3>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div
+            className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"
+            style={archivedLoading ? { opacity: 0.65, transition: "opacity 150ms ease" } : undefined}
+          >
             {archivedVaults.map((arch) => (
               <div
                 key={arch.vaultId}
@@ -456,6 +485,21 @@ export function GrailVaultView({
               </div>
             ))}
           </div>
+          {archivedPagination && onArchivedPageChange ? (
+            <PaginationBar
+              variant="compact"
+              page={archivedPagination.page}
+              pageSize={archivedPagination.pageSize}
+              total={archivedPagination.total}
+              totalPages={archivedPagination.totalPages}
+              hasNext={archivedPagination.hasNext}
+              hasPrev={archivedPagination.hasPrev}
+              loading={archivedLoading}
+              itemLabel="crates"
+              testIdPrefix="archived-vaults-pagination"
+              onPageChange={onArchivedPageChange}
+            />
+          ) : null}
         </section>
       )}
     </div>

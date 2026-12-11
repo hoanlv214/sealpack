@@ -51,11 +51,16 @@ export function CardDetailModal({
   }, [loadDetail]);
 
   useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
   }, [onClose]);
 
   const isViewerOwner = Boolean(
@@ -162,9 +167,11 @@ export function CardDetailModal({
                         color: detail.mintStatus === "MINTED_ONCHAIN" ? "var(--primary)" : "var(--t2)",
                       }}
                     >
-                      {detail.mintStatus === "MINTED_ONCHAIN" && detail.erc721TokenId
-                        ? `ERC-721 #${detail.erc721TokenId}`
-                        : `Mint: ${detail.mintStatus === "NONE" ? "Vaulted (Pre-Mint)" : detail.mintStatus}`}
+                      {detail.fundingSource === "FREE_DAILY" || detail.collectionId === "daily_capsule"
+                        ? "Off-chain Daily Collectible"
+                        : detail.mintStatus === "MINTED_ONCHAIN" && detail.erc721TokenId
+                          ? `ERC-721 #${detail.erc721TokenId}`
+                          : `Mint: ${detail.mintStatus === "NONE" ? "Vaulted (Pre-Mint)" : detail.mintStatus}`}
                     </span>
                     <span
                       className="mono"
@@ -200,7 +207,9 @@ export function CardDetailModal({
                     <strong className="mono" style={{ color: detail.scoreContributionV1.eligible ? "var(--primary)" : "var(--t3)" }}>
                       {detail.scoreContributionV1.eligible
                         ? `+${detail.scoreContributionV1.basePoints} (+${detail.scoreContributionV1.maxWithDuplicateBonus} dup)`
-                        : "0 (Not Held)"}
+                        : detail.fundingSource === "FREE_DAILY" || detail.collectionId === "daily_capsule"
+                          ? "0 (Daily Collectible)"
+                          : "0 (Not Held)"}
                     </strong>
                   </div>
                 </div>

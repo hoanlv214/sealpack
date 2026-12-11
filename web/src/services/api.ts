@@ -115,6 +115,7 @@ export interface PullRecord {
   buybackExpiresAt: string;
   status: OwnershipState;
   ownershipState?: OwnershipState;
+  mintStatus?: "NONE" | "MINT_PENDING" | "MINTED_ONCHAIN";
   isDemoSponsored?: boolean;
   fundingSource?: CardFundingSource;
   arcPayment: {
@@ -265,10 +266,30 @@ export function setStoredAuthSession(session: StoredAuthSession): void {
   }
 }
 
+const authClearedListeners = new Set<() => void>();
+
+export function onAuthSessionCleared(cb: () => void): () => void {
+  authClearedListeners.add(cb);
+  return () => {
+    authClearedListeners.delete(cb);
+  };
+}
+
 export function clearStoredAuthSession(): void {
   try {
     if (typeof window === "undefined") return;
-    window.localStorage.removeItem(authSessionStorageKey());
+    const key = authSessionStorageKey();
+    const hadSession = Boolean(window.localStorage.getItem(key));
+    window.localStorage.removeItem(key);
+    if (hadSession) {
+      for (const listener of authClearedListeners) {
+        try {
+          listener();
+        } catch {
+          // ignore subscriber errors
+        }
+      }
+    }
   } catch {
     // ignore
   }
@@ -353,15 +374,17 @@ export const api = {
     reqJson<{ ok: boolean; codes: AdminPromoCodeDTO[] }>("/api/admin/promo-codes"),
   requestAdminPromoChallenge: (body: {
     wallet: string;
-    action: "CREATE_PROMO_CODE" | "REVOKE_PROMO_CODE";
+    action: "CREATE_PROMO_CODE" | "CREATE_PROMO_CODES_BATCH" | "REVOKE_PROMO_CODE";
     code?: string;
+    quantity?: number;
+    prefix?: string;
     maxUses?: number;
     expiresInHours?: number | null;
     targetCodeHash?: string;
   }) =>
     reqJson<{
       ok: boolean;
-      action: "CREATE_PROMO_CODE" | "REVOKE_PROMO_CODE";
+      action: "CREATE_PROMO_CODE" | "CREATE_PROMO_CODES_BATCH" | "REVOKE_PROMO_CODE";
       summary: string;
       nonce: string;
       wallet: string;
@@ -372,7 +395,10 @@ export const api = {
       body: JSON.stringify(body),
     }),
   createAdminPromoCode: (body: {
-    code: string;
+    action?: "CREATE_PROMO_CODE" | "CREATE_PROMO_CODES_BATCH";
+    code?: string;
+    quantity?: number;
+    prefix?: string;
     maxUses: number;
     expiresInHours?: number | null;
     note?: string;
@@ -380,7 +406,13 @@ export const api = {
     nonce: string;
     signature: string;
   }) =>
-    reqJson<{ ok: boolean; promoCode: AdminPromoCodeDTO }>("/api/admin/promo-codes", {
+    reqJson<{
+      ok: boolean;
+      promoCode: AdminPromoCodeDTO;
+      count?: number;
+      promoCodes?: AdminPromoCodeDTO[];
+      plainCodes?: string[];
+    }>("/api/admin/promo-codes", {
       method: "POST",
       body: JSON.stringify(body),
     }),
@@ -443,16 +475,48 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ pullIds, playerWallet }),
     }),
-  getCollection: (wallet: string) =>
-    reqJson<{
+  getCollection: (
+    wallet: string,
+    params?: {
+      page?: number;
+      pageSize?: number;
+      status?: CollectionFilterStatus;
+      set?: CollectionSetFilter;
+      rarity?: string;
+      sortBy?: CollectionSortBy;
+    },
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
+    if (params?.status && params.status !== "ALL") q.set("status", params.status);
+    if (params?.set && params.set !== "all") q.set("set", params.set);
+    if (params?.rarity && params.rarity !== "all") q.set("rarity", params.rarity);
+    if (params?.sortBy && params.sortBy !== "newest") q.set("sortBy", params.sortBy);
+    const qs = q.toString();
+    return reqJson<{
       ok: boolean;
       wallet: string;
       totalOwned: number;
+      totalItems?: number;
       totalPortfolioFmvUsdc: number;
       totalBuybackValueUsdc: number;
+      setCounts?: CollectionSetCounts;
+      statusCounts?: CollectionStatusCounts;
       items: PullRecord[];
-    }>(`/api/collection/${encodeURIComponent(wallet)}`),
-  getFeed: () => reqJson<{ ok: boolean; items: PullRecord[] }>("/api/feed"),
+      pagination?: PaginationMeta;
+    }>(`/api/collection/${encodeURIComponent(wallet)}${qs ? `?${qs}` : ""}`);
+  },
+  getFeed: (params?: { page?: number; pageSize?: number; machineId?: string }) => {
+    const q = new URLSearchParams();
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
+    if (params?.machineId) q.set("machineId", params.machineId);
+    const qs = q.toString();
+    return reqJson<{ ok: boolean; items: PullRecord[]; pagination?: PaginationMeta }>(
+      `/api/feed${qs ? `?${qs}` : ""}`,
+    );
+  },
   verifyPull: (pullId: string, wallet?: string) =>
     reqJson<{
       ok: boolean;
@@ -516,8 +580,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ cosmeticId, playerWallet }),
     }),
-  getVaults: () =>
-    reqJson<{ ok: boolean; activeVault: VaultState; archivedVaults: VaultState[] }>("/api/vaults"),
+  getVaults: (params?: { archivedPage?: number; archivedPageSize?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.archivedPage) q.set("archivedPage", String(params.archivedPage));
+    if (params?.archivedPageSize) q.set("archivedPageSize", String(params.archivedPageSize));
+    const qs = q.toString();
+    return reqJson<{
+      ok: boolean;
+      activeVault: VaultState;
+      archivedVaults: VaultState[];
+      archivedPagination?: PaginationMeta;
+    }>(`/api/vaults${qs ? `?${qs}` : ""}`);
+  },
   contributeVault: (
     vaultId: string,
     body: { contributorWallet: string; txHash?: string; amountUsdc?: number; demoSponsored?: boolean },
@@ -527,8 +601,20 @@ export const api = {
       body: JSON.stringify(body),
     }),
   resetVault: () => reqJson<{ ok: boolean; vault: VaultState }>("/api/vaults/reset", { method: "POST" }),
-  getBattles: (limit = 30) =>
-    reqJson<{ ok: boolean; battles: BattleDetail[] }>(`/api/battles?limit=${encodeURIComponent(limit)}`),
+  getBattles: (params?: number | { page?: number; pageSize?: number; status?: "ALL" | "OPEN" | "SETTLED" }) => {
+    const opts = typeof params === "number" ? { pageSize: params } : params || {};
+    const q = new URLSearchParams();
+    if (opts.page) q.set("page", String(opts.page));
+    if (opts.pageSize) q.set("pageSize", String(opts.pageSize));
+    if (opts.status && opts.status !== "ALL") q.set("status", opts.status);
+    const qs = q.toString();
+    return reqJson<{
+      ok: boolean;
+      battles: BattleDetail[];
+      counts?: BattleCounts;
+      pagination?: PaginationMeta;
+    }>(`/api/battles${qs ? `?${qs}` : ""}`);
+  },
   getBattleDetail: (battleId: string) =>
     reqJson<{ ok: boolean; battle: BattleDetail }>(`/api/battles/${encodeURIComponent(battleId)}`),
   createBattle: (body: {
@@ -558,20 +644,33 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
-  getLeaderboard: (params?: { sortBy?: LeaderboardSortBy; limit?: number; wallet?: string }) => {
+  getLeaderboard: (params?: {
+    sortBy?: LeaderboardSortBy;
+    page?: number;
+    pageSize?: number;
+    limit?: number;
+    wallet?: string;
+  }) => {
     const q = new URLSearchParams();
     if (params?.sortBy) q.set("sortBy", params.sortBy);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
     if (params?.limit) q.set("limit", String(params.limit));
     if (params?.wallet) q.set("wallet", params.wallet);
     const qs = q.toString();
     return reqJson<{ ok: boolean } & LeaderboardResponse>(`/api/leaderboard${qs ? `?${qs}` : ""}`);
   },
-  fetchGifts: (params?: { wallet?: string; limit?: number }) => {
+  fetchGifts: (params?: { wallet?: string; status?: GiftStatus; page?: number; pageSize?: number; limit?: number }) => {
     const q = new URLSearchParams();
     if (params?.wallet) q.set("wallet", params.wallet);
+    if (params?.status) q.set("status", params.status);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
     if (params?.limit) q.set("limit", String(params.limit));
     const qs = q.toString();
-    return reqJson<{ ok: boolean; gifts: GiftPackDTO[] }>(`/api/gifts${qs ? `?${qs}` : ""}`);
+    return reqJson<{ ok: boolean; gifts: GiftPackDTO[]; pagination?: PaginationMeta }>(
+      `/api/gifts${qs ? `?${qs}` : ""}`,
+    );
   },
   createGiftPack: (body: {
     machineId: "spark" | "nova" | "sovereign";
@@ -596,13 +695,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ senderWallet }),
     }),
-  fetchTrades: (params?: { wallet?: string; status?: TradeStatus; limit?: number }) => {
+  fetchTrades: (params?: { wallet?: string; status?: TradeStatus; page?: number; pageSize?: number; limit?: number }) => {
     const q = new URLSearchParams();
     if (params?.wallet) q.set("wallet", params.wallet);
     if (params?.status) q.set("status", params.status);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
     if (params?.limit) q.set("limit", String(params.limit));
     const qs = q.toString();
-    return reqJson<{ ok: boolean; trades: TradeOfferDTO[] }>(`/api/trades${qs ? `?${qs}` : ""}`);
+    return reqJson<{ ok: boolean; trades: TradeOfferDTO[]; pagination?: PaginationMeta }>(
+      `/api/trades${qs ? `?${qs}` : ""}`,
+    );
   },
   createTradeOffer: (body: {
     proposerWallet: string;
@@ -625,12 +728,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ actorWallet }),
     }),
-  fetchActivityFeed: (params?: { category?: ActivityCategory; limit?: number }) => {
+  fetchActivityFeed: (params?: { category?: ActivityCategory; page?: number; pageSize?: number; limit?: number }) => {
     const q = new URLSearchParams();
     if (params?.category) q.set("category", params.category);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
     if (params?.limit) q.set("limit", String(params.limit));
     const qs = q.toString();
-    return reqJson<{ ok: boolean; events: ActivityEventDTO[] }>(`/api/activity${qs ? `?${qs}` : ""}`);
+    return reqJson<{ ok: boolean; events: ActivityEventDTO[]; pagination?: PaginationMeta }>(
+      `/api/activity${qs ? `?${qs}` : ""}`,
+    );
   },
   getSlabContract: () =>
     reqJson<{ ok: boolean; contract: SlabContractInfo }>("/api/nft/contract"),
@@ -669,8 +776,6 @@ export const api = {
     }),
   getPublicShowcase: (wallet: string) =>
     reqJson<{ ok: boolean; showcase: PublicShowcaseDTO }>(`/api/showcase/${encodeURIComponent(wallet)}`),
-  getRetentionMetrics: () =>
-    reqJson<{ ok: boolean; metrics: RetentionMetricsDTO }>("/api/analytics/retention"),
   getMyDuelDeck: (wallet: string) =>
     reqJson<{ ok: boolean; deck: DuelDeckDTO | null }>(`/api/duels/deck?wallet=${encodeURIComponent(wallet)}`),
   saveDuelDeck: (body: { wallet: string; deckName?: string; cardInstanceIds: string[] }) =>
@@ -707,25 +812,41 @@ export const api = {
     }),
   getDuelDetail: (duelId: string) =>
     reqJson<{ ok: boolean; duel: DuelRecordDTO }>(`/api/duels/${encodeURIComponent(duelId)}`),
-  listDuels: (params?: { wallet?: string; limit?: number }) => {
+  listDuels: (params?: { wallet?: string; mode?: "ALL" | "RANKED" | "PRACTICE"; page?: number; pageSize?: number; limit?: number }) => {
     const q = new URLSearchParams();
     if (params?.wallet) q.set("wallet", params.wallet);
+    if (params?.mode && params.mode !== "ALL") q.set("mode", params.mode);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
     if (params?.limit) q.set("limit", String(params.limit));
     const qs = q.toString();
-    return reqJson<{ ok: boolean; duels: DuelRecordDTO[] }>(`/api/duels${qs ? `?${qs}` : ""}`);
+    return reqJson<{
+      ok: boolean;
+      duels: DuelRecordDTO[];
+      pagination?: PaginationMeta;
+      dailySummary?: DuelDailySummary;
+    }>(`/api/duels${qs ? `?${qs}` : ""}`);
   },
   verifyDuelById: (duelId: string) =>
     reqJson<{ ok: boolean; duelId: string; verification: ReplayVerificationResult }>(
       `/api/duels/${encodeURIComponent(duelId)}/verify`,
     ),
-  getDuelStandings: (params?: { seasonId?: string; limit?: number }) => {
+  getDuelStandings: (params?: { seasonId?: string; page?: number; pageSize?: number; limit?: number; wallet?: string }) => {
     const q = new URLSearchParams();
     if (params?.seasonId) q.set("seasonId", params.seasonId);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
     if (params?.limit) q.set("limit", String(params.limit));
+    if (params?.wallet) q.set("wallet", params.wallet);
     const qs = q.toString();
-    return reqJson<{ ok: boolean; seasonId: string; standings: DuelStandingDTO[]; cached?: boolean }>(
-      `/api/duels/standings${qs ? `?${qs}` : ""}`,
-    );
+    return reqJson<{
+      ok: boolean;
+      seasonId: string;
+      standings: DuelStandingDTO[];
+      viewerStanding?: DuelStandingDTO | null;
+      pagination?: PaginationMeta;
+      cached?: boolean;
+    }>(`/api/duels/standings${qs ? `?${qs}` : ""}`);
   },
 };
 
@@ -1002,11 +1123,53 @@ export interface LeaderboardEntry {
   equippedFrameClass: string | null;
 }
 
+export interface PaginationMeta {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  hasNext: boolean;
+  hasPrev: boolean;
+}
+
+export type CollectionFilterStatus = "ALL" | "OWNED" | "BOUGHT_BACK";
+export type CollectionSetFilter = "all" | "spark" | "nova" | "sovereign" | "daily_capsule";
+export type CollectionSortBy = "newest" | "fmv-desc" | "fmv-asc";
+
+export interface CollectionSetCounts {
+  all: number;
+  spark: number;
+  nova: number;
+  sovereign: number;
+  daily_capsule: number;
+}
+
+export interface CollectionStatusCounts {
+  all: number;
+  owned: number;
+  boughtBack: number;
+}
+
+export interface BattleCounts {
+  all: number;
+  open: number;
+  settled: number;
+}
+
+export interface DuelDailySummary {
+  playDayUtc: string;
+  rankedSettledToday: number;
+  dailyXpDuelsRemaining: number;
+  dailyRatingDuelsRemaining: number;
+}
+
 export interface LeaderboardResponse {
   sortBy: LeaderboardSortBy;
   totalCollectors: number;
   entries: LeaderboardEntry[];
   viewerEntry: LeaderboardEntry | null;
+  viewerPage?: number | null;
+  pagination?: PaginationMeta;
 }
 
 export type GiftStatus = "PENDING" | "CLAIMED" | "OPENED" | "CANCELLED" | "EXPIRED" | "REFUNDED";
@@ -1266,6 +1429,7 @@ export interface DuelDeckDTO {
 export interface DuelStandingDTO {
   seasonId: string;
   wallet: string;
+  rank?: number;
   rating: number;
   peakRating: number;
   tier: DuelTier;
@@ -1428,27 +1592,4 @@ export interface ReplayVerificationResult {
   hashAlgorithm: string;
   storedSha256: string;
   recomputedSha256: string | null;
-}
-
-export interface RetentionMetricsDTO {
-  generatedAt: string;
-  activeWalletsTotal: number;
-  dailyClaimWalletsTotal: number;
-  totalDailyClaims: number;
-  d1EligibleWallets: number;
-  d1RetentionPct: number;
-  d7EligibleWallets: number;
-  d7RetentionPct: number;
-  returningAnyDayPct: number;
-  returningNoSpendWallets: number;
-  paidCardsHeldCount: number;
-  paidCardsWithdrawnCount: number;
-  paidCardsBoughtBackCount: number;
-  holdRatioPct: number;
-  packPullHoldRatioPct: number;
-  maturedPaidCardsCount: number;
-  maturedHoldRatioPct: number;
-  completedBindersCount: number;
-  acceptedP2pTradesCount: number;
-  p2pSwapsPerActiveUser: number;
 }
