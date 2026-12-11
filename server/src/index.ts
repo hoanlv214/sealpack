@@ -16,15 +16,26 @@ import type {
   ActivityCategory,
   BattleMode,
   BattleWinRule,
+  CardInstanceDetailDTO,
   DuelStandingDTO,
+  GiftPackDTO,
   LeaderboardSortBy,
+  PaginationMetaDTO,
   RetentionMetricsDTO,
+  TradeOfferDTO,
   TradeStatus,
 } from "./db/types.js";
+import { parsePaginationParams } from "./db/pagination.js";
 import { ArcUsdcService, type IArcUsdcService } from "./services/arcUsdc.js";
 import { ArcSlabNftService, type IArcSlabNftService } from "./services/arcSlabNft.js";
+import {
+  type DuelCombatLog,
+  type DuelInputSnapshot,
+  verifyReplayConsistency,
+} from "./services/deckDuelEngine.js";
 import { GeminiScoutService, type ScoutContext } from "./services/geminiScout.js";
 import { MorseWalrusService, type IMorseWalrusService } from "./services/morseWalrus.js";
+import { isValidEvmAddress } from "./services/paymentGuards.js";
 import { buildScoutSnapshot } from "./services/scoutAnalytics.js";
 import { SealPackStore } from "./services/store.js";
 import {
@@ -35,7 +46,7 @@ import {
   WalletAuthService,
 } from "./services/walletAuth.js";
 import { DailyAlreadyClaimedError, ShowcaseValidationError } from "./db/retentionSqlRepo.js";
-import { DeckDuelError } from "./db/deckDuelSqlRepo.js";
+import { assertActiveDuelSeason, DeckDuelError } from "./db/deckDuelSqlRepo.js";
 
 export interface NetworkRuntimeContext {
   networkId: NetworkId;
@@ -637,7 +648,11 @@ export function createApp(customDeps?: {
       }
       await ctx.store.ensureInitialized();
       const actionRaw = String(req.body?.action || "").trim().toUpperCase();
-      if (actionRaw !== "CREATE_PROMO_CODE" && actionRaw !== "REVOKE_PROMO_CODE") {
+      if (
+        actionRaw !== "CREATE_PROMO_CODE" &&
+        actionRaw !== "CREATE_PROMO_CODES_BATCH" &&
+        actionRaw !== "REVOKE_PROMO_CODE"
+      ) {
         res.status(400).json({ ok: false, error: "Invalid admin action." });
         return;
       }
@@ -645,6 +660,8 @@ export function createApp(customDeps?: {
       const summary = ctx.walletAuth.buildAdminActionSummary({
         action,
         code: req.body?.code !== undefined ? String(req.body.code) : undefined,
+        quantity: req.body?.quantity !== undefined ? Number(req.body.quantity) : undefined,
+        prefix: req.body?.prefix !== undefined ? String(req.body.prefix) : undefined,
         maxUses: req.body?.maxUses !== undefined ? Number(req.body.maxUses) : undefined,
         expiresInHours:
           req.body?.expiresInHours !== undefined && req.body?.expiresInHours !== null
@@ -712,14 +729,61 @@ export function createApp(customDeps?: {
         return;
       }
       await ctx.store.ensureInitialized();
-      const rawCode = String(req.body?.code || "");
       const maxUses = req.body?.maxUses !== undefined ? Number(req.body.maxUses) : 15;
       const expiresInHours =
         req.body?.expiresInHours !== undefined && req.body?.expiresInHours !== null
           ? Number(req.body.expiresInHours)
           : null;
       const note = req.body?.note !== undefined ? String(req.body.note) : null;
+      const actionHint = String(req.body?.action || "").trim().toUpperCase();
+      const rawQty =
+        req.body?.quantity !== undefined && req.body?.quantity !== null ? Number(req.body.quantity) : undefined;
+      const isBatch = actionHint === "CREATE_PROMO_CODES_BATCH" || (rawQty !== undefined && rawQty > 1);
 
+      const adminHeader = String(req.header("x-admin-key") || "").trim();
+      const hasAdminKey = Boolean(CONFIG.adminApiKey && adminHeader && adminHeader === CONFIG.adminApiKey);
+
+      if (isBatch) {
+        const quantity = rawQty ?? 1;
+        const prefix = req.body?.prefix !== undefined ? String(req.body.prefix) : undefined;
+        const summary = ctx.walletAuth.buildAdminActionSummary({
+          action: "CREATE_PROMO_CODES_BATCH",
+          quantity,
+          prefix,
+          maxUses,
+          expiresInHours,
+        });
+        const adminWallet = hasAdminKey
+          ? String(req.body?.wallet || ctx.arc.getTreasuryAddress?.() || "0x0000000000000000000000000000000000000000")
+              .trim()
+              .toLowerCase()
+          : await ctx.walletAuth.verifyAdminActionSignature({
+              wallet: String(req.body?.wallet || ""),
+              nonce: String(req.body?.nonce || ""),
+              signature: String(req.body?.signature || ""),
+              expectedAction: "CREATE_PROMO_CODES_BATCH",
+              expectedSummary: summary,
+            });
+
+        const created = await ctx.walletAuth.createDynamicPromoCodesBatch({
+          quantity,
+          prefix,
+          maxUses,
+          expiresInHours,
+          note,
+          adminWallet,
+        });
+        res.status(201).json({
+          ok: true,
+          count: created.length,
+          promoCode: created[0].promoCode,
+          promoCodes: created.map((c) => c.promoCode),
+          plainCodes: created.map((c) => c.plainCode),
+        });
+        return;
+      }
+
+      const rawCode = String(req.body?.code || "");
       const summary = ctx.walletAuth.buildAdminActionSummary({
         action: "CREATE_PROMO_CODE",
         code: rawCode,
@@ -727,8 +791,6 @@ export function createApp(customDeps?: {
         expiresInHours,
       });
 
-      const adminHeader = String(req.header("x-admin-key") || "").trim();
-      const hasAdminKey = Boolean(CONFIG.adminApiKey && adminHeader && adminHeader === CONFIG.adminApiKey);
       const adminWallet = hasAdminKey
         ? String(req.body?.wallet || ctx.arc.getTreasuryAddress?.() || "0x0000000000000000000000000000000000000000").trim().toLowerCase()
         : await ctx.walletAuth.verifyAdminActionSignature({
@@ -938,6 +1000,14 @@ export function createApp(customDeps?: {
       const viewerWallet = await resolveOptionalViewerWallet(req, ctx);
       const col = await ctx.store.getCollection(String(req.params.wallet || ""), {
         includeHistorical: !enforceAuth || viewerWallet === targetWallet,
+        page: req.query.page,
+        pageSize: req.query.pageSize,
+        limit: req.query.limit,
+        offset: req.query.offset,
+        status: req.query.status,
+        set: req.query.set,
+        rarity: req.query.rarity,
+        sortBy: req.query.sortBy,
       });
       res.json({ ok: true, ...col });
     } catch (err) {
@@ -948,9 +1018,14 @@ export function createApp(customDeps?: {
   app.get("/api/feed", async (req, res) => {
     try {
       const ctx = ctxOf(req);
-      const limit = Number(req.query.limit || 40);
-      const items = await ctx.store.getFeed(limit);
-      res.json({ ok: true, items });
+      const { items, pagination } = await ctx.store.getFeedPage({
+        page: req.query.page,
+        pageSize: req.query.pageSize,
+        limit: req.query.limit,
+        offset: req.query.offset,
+        machineId: req.query.machineId,
+      });
+      res.json({ ok: true, items, pagination });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -968,20 +1043,71 @@ export function createApp(customDeps?: {
     }
   });
 
+  const redactCardDetailForNonOwner = (card: CardInstanceDetailDTO): CardInstanceDetailDTO => ({
+    ...card,
+    initialOwnerWallet:
+      card.ownershipState === "BOUGHT_BACK" ? "" : card.initialOwnerWallet,
+    salt: "",
+    buybackValueUsdc: 0,
+    buybackExpiresAt: "",
+    ownershipTimeline: card.ownershipTimeline.map((evt) => ({
+      ...evt,
+      payoutId: null,
+      arcTxHash: evt.eventType === "BOUGHT_BACK" ? null : evt.arcTxHash,
+      metadata: {},
+    })),
+    legacyPull: card.legacyPull
+      ? {
+          ...card.legacyPull,
+          salt: "",
+          payerWallet: card.legacyPull.ownerWallet,
+          buybackValueUsdc: 0,
+          boughtBackAt: undefined,
+          arcBuyback: undefined,
+          walrusBuybackProof: undefined,
+          arcPayment: {
+            payer: "",
+            recipient: "",
+            amountUsdc: 0,
+            txHash: "",
+            blockNumber: 0,
+            blockHash: "",
+            explorerUrl: "",
+            sponsored: card.legacyPull.arcPayment.sponsored,
+          },
+        }
+      : null,
+  });
+
   app.get("/api/collection/:wallet/binder", rateLimitRead, async (req, res) => {
     try {
       const ctx = ctxOf(req);
-      const binder = await ctx.store.getBinder(String(req.params.wallet || ""));
+      const targetWallet = String(req.params.wallet || "").trim().toLowerCase();
+      const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
+      const binder = await ctx.store.getBinder(String(req.params.wallet || ""), {
+        includeHistorical: !enforceAuth || viewerWallet === targetWallet,
+      });
       res.json({ ok: true, ...binder });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   });
 
-  app.get("/api/cards/:cardInstanceId", async (req, res) => {
+  app.get("/api/cards/:cardInstanceId", rateLimitRead, async (req, res) => {
     try {
       const ctx = ctxOf(req);
-      const card = await ctx.store.getCardDetail(req.params.cardInstanceId);
+      const rawCard = await ctx.store.getCardDetail(String(req.params.cardInstanceId || ""));
+      const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
+      const ownerLower = rawCard.currentOwnerWallet?.toLowerCase() ?? null;
+      const isOwner =
+        !enforceAuth ||
+        Boolean(
+          viewerWallet &&
+            (viewerWallet === ownerLower ||
+              (rawCard.ownershipState === "BOUGHT_BACK" &&
+                viewerWallet === rawCard.initialOwnerWallet?.toLowerCase())),
+        );
+      const card = isOwner ? rawCard : redactCardDetailForNonOwner(rawCard);
       const wallet = typeof req.query.wallet === "string" ? req.query.wallet : "";
       const viewerVerifyXpClaimed = wallet
         ? await ctx.store.hasViewerClaimedVerifyXp(card.cardInstanceId, wallet)
@@ -1038,7 +1164,10 @@ export function createApp(customDeps?: {
   app.get("/api/vaults", async (req, res) => {
     try {
       const ctx = ctxOf(req);
-      const data = await ctx.store.getVaults();
+      const data = await ctx.store.getVaultsPage({
+        archivedPage: req.query.archivedPage,
+        archivedPageSize: req.query.archivedPageSize,
+      });
       res.json({ ok: true, ...data });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -1093,9 +1222,14 @@ export function createApp(customDeps?: {
   app.get("/api/battles", async (req, res) => {
     try {
       const ctx = ctxOf(req);
-      const limit = req.query.limit ? Number(req.query.limit) : 30;
-      const battles = await ctx.store.listBattles(limit);
-      res.json({ ok: true, battles });
+      const { battles, counts, pagination } = await ctx.store.listBattlesPage({
+        status: req.query.status,
+        page: req.query.page,
+        pageSize: req.query.pageSize,
+        limit: req.query.limit,
+        offset: req.query.offset,
+      });
+      res.json({ ok: true, battles, counts, pagination });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -1195,9 +1329,19 @@ export function createApp(customDeps?: {
     try {
       const ctx = ctxOf(req);
       const sortBy = req.query.sortBy ? (String(req.query.sortBy) as LeaderboardSortBy) : "score";
-      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const page = req.query.page !== undefined ? Number(req.query.page) : undefined;
+      const pageSize = req.query.pageSize !== undefined ? Number(req.query.pageSize) : undefined;
+      const limit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+      const offset = req.query.offset !== undefined ? Number(req.query.offset) : undefined;
       const viewerWallet = req.query.wallet ? String(req.query.wallet) : undefined;
-      const leaderboard = await ctx.store.getLeaderboard({ sortBy, limit, viewerWallet });
+      const leaderboard = await ctx.store.getLeaderboard({
+        sortBy,
+        page,
+        pageSize,
+        limit,
+        offset,
+        viewerWallet,
+      });
       res.json({ ok: true, ...leaderboard });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -1206,15 +1350,42 @@ export function createApp(customDeps?: {
 
   // ===== P2: Gift Packs, P2P Trading & Unified Activity Feed =====
 
-  app.get("/api/gifts", async (req, res) => {
+  app.get("/api/gifts", rateLimitRead, async (req, res) => {
     try {
       const ctx = ctxOf(req);
       const wallet = req.query.wallet ? String(req.query.wallet) : undefined;
-      const limit = req.query.limit ? Number(req.query.limit) : 40;
-      const gifts = await ctx.store.listGifts({ wallet, limit });
-      res.json({ ok: true, gifts });
+      const { gifts: rawGifts, pagination } = await ctx.store.listGiftsPage({
+        wallet,
+        status: req.query.status,
+        page: req.query.page,
+        pageSize: req.query.pageSize,
+        limit: req.query.limit,
+        offset: req.query.offset,
+      });
+      const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
+      const gifts: GiftPackDTO[] = enforceAuth
+        ? rawGifts.map((g) => {
+            const isParticipant =
+              viewerWallet &&
+              (viewerWallet === g.senderWallet.toLowerCase() ||
+                viewerWallet === g.recipientWallet.toLowerCase() ||
+                viewerWallet === g.claimedByWallet?.toLowerCase());
+            return isParticipant
+              ? g
+              : {
+                  ...g,
+                  message: null,
+                  arcTxHash: "",
+                  arcBlockNumber: 0,
+                  arcExplorerUrl: "",
+                  orderId: null,
+                };
+          })
+        : rawGifts;
+      res.json({ ok: true, gifts, pagination });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes("Valid EVM wallet address") ? 400 : 500).json({ ok: false, error: msg });
     }
   });
 
@@ -1285,16 +1456,32 @@ export function createApp(customDeps?: {
     },
   );
 
-  app.get("/api/trades", async (req, res) => {
+  app.get("/api/trades", rateLimitRead, async (req, res) => {
     try {
       const ctx = ctxOf(req);
       const wallet = req.query.wallet ? String(req.query.wallet) : undefined;
-      const status = req.query.status ? (String(req.query.status) as TradeStatus) : undefined;
-      const limit = req.query.limit ? Number(req.query.limit) : 40;
-      const trades = await ctx.store.listTrades({ wallet, status, limit });
-      res.json({ ok: true, trades });
+      const { trades: rawTrades, pagination } = await ctx.store.listTradesPage({
+        wallet,
+        status: req.query.status,
+        page: req.query.page,
+        pageSize: req.query.pageSize,
+        limit: req.query.limit,
+        offset: req.query.offset,
+      });
+      const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
+      const trades: TradeOfferDTO[] = enforceAuth
+        ? rawTrades.map((t) => {
+            const isParticipant =
+              viewerWallet &&
+              (viewerWallet === t.proposerWallet.toLowerCase() ||
+                viewerWallet === t.counterpartyWallet.toLowerCase());
+            return isParticipant ? t : { ...t, note: null };
+          })
+        : rawTrades;
+      res.json({ ok: true, trades, pagination });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes("Valid EVM wallet address") ? 400 : 500).json({ ok: false, error: msg });
     }
   });
 
@@ -1359,15 +1546,20 @@ export function createApp(customDeps?: {
     },
   );
 
-  app.get("/api/activity", async (req, res) => {
+  app.get("/api/activity", rateLimitRead, async (req, res) => {
     try {
       const ctx = ctxOf(req);
       const category = req.query.category
         ? (String(req.query.category) as ActivityCategory)
         : "all";
-      const limit = req.query.limit ? Number(req.query.limit) : 50;
-      const events = await ctx.store.getActivityFeed({ category, limit });
-      res.json({ ok: true, events });
+      const { events, pagination } = await ctx.store.getActivityFeedPage({
+        category,
+        page: req.query.page,
+        pageSize: req.query.pageSize,
+        limit: req.query.limit,
+        offset: req.query.offset,
+      });
+      res.json({ ok: true, events, pagination });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -1451,9 +1643,13 @@ export function createApp(customDeps?: {
     try {
       const ctx = ctxOf(req);
       const qWallet = typeof req.query.wallet === "string" ? req.query.wallet.trim() : "";
+      if (qWallet && !isValidEvmAddress(qWallet)) {
+        res.status(400).json({ ok: false, error: "Valid EVM wallet address (0x...) is required." });
+        return;
+      }
       let targetWallet = qWallet;
       if (!targetWallet) {
-        const viewer = await resolveOptionalViewerWallet(req, ctx);
+        const viewer = await resolveOptionalViewerWallet(req, ctx, true);
         if (viewer) targetWallet = viewer;
       }
       if (!targetWallet) {
@@ -1537,9 +1733,28 @@ export function createApp(customDeps?: {
           res.status(400).json({ ok: false, error: "Authenticated wallet is required." });
           return;
         }
+        if (typeof body.isPublic !== "boolean") {
+          res.status(400).json({
+            ok: false,
+            code: "SHOWCASE_INVALID",
+            error: "isPublic must be a boolean.",
+          });
+          return;
+        }
+        if (
+          (body.displayName !== undefined && body.displayName !== null && typeof body.displayName !== "string") ||
+          (body.bio !== undefined && body.bio !== null && typeof body.bio !== "string")
+        ) {
+          res.status(400).json({
+            ok: false,
+            code: "SHOWCASE_INVALID",
+            error: "displayName and bio must be strings.",
+          });
+          return;
+        }
         const settings = await ctx.store.updateMyShowcaseSettings({
           wallet,
-          isPublic: Boolean(body.isPublic),
+          isPublic: body.isPublic,
           displayName: typeof body.displayName === "string" ? body.displayName : "",
           bio: typeof body.bio === "string" ? body.bio : "",
           featuredCardIds: body.featuredCardIds,
@@ -1579,13 +1794,26 @@ export function createApp(customDeps?: {
   // Phase 3C: 3-Slab Deck Duel HTTP Routes
   // ============================================================================
 
-  const duelStandingsCache = new Map<string, { data: DuelStandingDTO[]; expiresAt: number }>();
-  const duelStandingsInflight = new Map<string, Promise<DuelStandingDTO[]>>();
+  const duelStandingsCache = new Map<
+    string,
+    { data: { standings: DuelStandingDTO[]; pagination: PaginationMetaDTO }; expiresAt: number }
+  >();
+  const duelStandingsInflight = new Map<
+    string,
+    Promise<{ standings: DuelStandingDTO[]; pagination: PaginationMetaDTO }>
+  >();
+  const duelStandingsEpoch = new Map<NetworkId, number>();
   const invalidateDuelStandingsCache = (networkId: NetworkId) => {
+    duelStandingsEpoch.set(networkId, (duelStandingsEpoch.get(networkId) ?? 0) + 1);
     const prefix = `${networkId}:`;
     for (const key of duelStandingsCache.keys()) {
       if (key.startsWith(prefix)) {
         duelStandingsCache.delete(key);
+      }
+    }
+    for (const key of duelStandingsInflight.keys()) {
+      if (key.startsWith(prefix)) {
+        duelStandingsInflight.delete(key);
       }
     }
   };
@@ -1595,7 +1823,9 @@ export function createApp(customDeps?: {
       res.status(err.httpStatus).json({ ok: false, code: err.code, error: err.message });
       return;
     }
-    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    const msg = err instanceof Error ? err.message : String(err);
+    const isWalletInputErr = msg.includes("EVM wallet address");
+    res.status(isWalletInputErr ? 400 : 500).json({ ok: false, error: msg });
   };
 
   app.get(
@@ -1705,10 +1935,9 @@ export function createApp(customDeps?: {
           res.status(400).json({ ok: false, error: "Authenticated wallet is required." });
           return;
         }
-        const seasonId =
-          typeof req.query.seasonId === "string" && req.query.seasonId.trim()
-            ? req.query.seasonId.trim()
-            : undefined;
+        const seasonId = assertActiveDuelSeason(
+          typeof req.query.seasonId === "string" ? req.query.seasonId : undefined,
+        );
         const opponents = await ctx.store.listDuelOpponents({
           challengerWallet: wallet,
           seasonId,
@@ -1748,6 +1977,7 @@ export function createApp(customDeps?: {
           });
           return;
         }
+        const seasonId = assertActiveDuelSeason(typeof body.seasonId === "string" ? body.seasonId : undefined);
         const idempotencyKey =
           req.header("idempotency-key") ||
           (typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined);
@@ -1757,7 +1987,7 @@ export function createApp(customDeps?: {
           matchOfferToken: typeof body.matchOfferToken === "string" ? body.matchOfferToken : undefined,
           defenderWallet: typeof body.defenderWallet === "string" ? body.defenderWallet : undefined,
           usesLoaner: Boolean(body.usesLoaner),
-          seasonId: typeof body.seasonId === "string" ? body.seasonId : undefined,
+          seasonId,
           idempotencyKey,
         });
         if (!result.idempotentReplay && (result.duel.mode === "RANKED_PVP" || result.duel.mode === "RANKED_BOT")) {
@@ -1782,33 +2012,76 @@ export function createApp(customDeps?: {
         return;
       }
       const seasonId = rawSeason;
-      const limit = Math.min(Math.max(1, Number(req.query.limit) || 50), 100);
-      const cacheKey = `${ctx.networkId}:${seasonId}:${limit}`;
+      const parsed = parsePaginationParams(
+        {
+          page: req.query.page,
+          pageSize: req.query.pageSize,
+          limit: req.query.limit,
+          offset: req.query.offset,
+        },
+        { defaultPageSize: 10, legacyDefaultPageSize: 50, maxPageSize: 100 },
+      );
+      const rawViewer =
+        typeof req.query.wallet === "string" ? req.query.wallet.trim() : "";
+      const viewerWallet = rawViewer && isValidEvmAddress(rawViewer) ? rawViewer.toLowerCase() : null;
+
+      const cacheKey = `${ctx.networkId}:${seasonId}:p${parsed.page}:s${parsed.pageSize}:o${parsed.offset}`;
       const nowMs = Date.now();
       const cached = duelStandingsCache.get(cacheKey);
+      let payload: { standings: DuelStandingDTO[]; pagination: PaginationMetaDTO };
+      let fromCache = false;
       if (cached && nowMs < cached.expiresAt) {
-        res.json({ ok: true, seasonId, standings: cached.data, cached: true });
-        return;
+        payload = cached.data;
+        fromCache = true;
+      } else {
+        let inflight = duelStandingsInflight.get(cacheKey);
+        if (!inflight) {
+          const reqEpoch = duelStandingsEpoch.get(ctx.networkId) ?? 0;
+          inflight = ctx.store
+            .getDuelStandingsPage({
+              seasonId,
+              page: parsed.page,
+              pageSize: parsed.pageSize,
+              offset: parsed.offset,
+            })
+            .then((result) => {
+              const entry = { standings: result.standings, pagination: result.pagination };
+              if ((duelStandingsEpoch.get(ctx.networkId) ?? 0) === reqEpoch) {
+                if (duelStandingsCache.size >= 64) {
+                  const oldest = duelStandingsCache.keys().next().value;
+                  if (oldest) duelStandingsCache.delete(oldest);
+                }
+                duelStandingsCache.set(cacheKey, { data: entry, expiresAt: Date.now() + 30_000 });
+              }
+              return entry;
+            })
+            .finally(() => {
+              duelStandingsInflight.delete(cacheKey);
+            });
+          duelStandingsInflight.set(cacheKey, inflight);
+        }
+        payload = await inflight;
       }
-      let inflight = duelStandingsInflight.get(cacheKey);
-      if (!inflight) {
-        inflight = ctx.store
-          .getDuelStandings({ seasonId, limit })
-          .then((data) => {
-            if (duelStandingsCache.size >= 64) {
-              const oldest = duelStandingsCache.keys().next().value;
-              if (oldest) duelStandingsCache.delete(oldest);
-            }
-            duelStandingsCache.set(cacheKey, { data, expiresAt: Date.now() + 30_000 });
-            return data;
-          })
-          .finally(() => {
-            duelStandingsInflight.delete(cacheKey);
-          });
-        duelStandingsInflight.set(cacheKey, inflight);
+
+      let viewerStanding: DuelStandingDTO | null = null;
+      if (viewerWallet) {
+        const inPage = payload.standings.find((s) => s.wallet.toLowerCase() === viewerWallet);
+        viewerStanding =
+          inPage ??
+          (await ctx.store.getDuelStandingForWallet({
+            seasonId,
+            wallet: viewerWallet,
+          }));
       }
-      const standings = await inflight;
-      res.json({ ok: true, seasonId, standings });
+
+      res.json({
+        ok: true,
+        seasonId,
+        standings: payload.standings,
+        pagination: payload.pagination,
+        ...(viewerWallet ? { viewerStanding } : {}),
+        ...(fromCache ? { cached: true } : {}),
+      });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -1818,7 +2091,6 @@ export function createApp(customDeps?: {
     try {
       const ctx = ctxOf(req);
       const qWallet = typeof req.query.wallet === "string" ? req.query.wallet.trim() : "";
-      const limit = req.query.limit ? Number(req.query.limit) : 20;
       const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
 
       if (qWallet) {
@@ -1834,17 +2106,33 @@ export function createApp(customDeps?: {
             return;
           }
         }
-        const duels = await ctx.store.listDuels({
+        const { duels, pagination, dailySummary } = await ctx.store.listDuelsPage({
           wallet: qWallet,
-          limit,
+          mode: req.query.mode,
+          page: req.query.page,
+          pageSize: req.query.pageSize,
+          limit: req.query.limit,
+          offset: req.query.offset,
           includePractice: isOwner,
         });
-        res.json({ ok: true, duels });
+        res.json({
+          ok: true,
+          duels,
+          pagination,
+          ...(isOwner && dailySummary ? { dailySummary } : {}),
+        });
         return;
       }
 
-      const duels = await ctx.store.listDuels({ limit, includePractice: false });
-      res.json({ ok: true, duels });
+      const { duels, pagination } = await ctx.store.listDuelsPage({
+        mode: req.query.mode,
+        page: req.query.page,
+        pageSize: req.query.pageSize,
+        limit: req.query.limit,
+        offset: req.query.offset,
+        includePractice: false,
+      });
+      res.json({ ok: true, duels, pagination });
     } catch (err) {
       sendDeckDuelError(res, err);
     }
@@ -1886,7 +2174,14 @@ export function createApp(customDeps?: {
       const duelId = String(req.params.duelId || "").trim();
       const duel = await resolveVisibleDuel(req, res, ctx, duelId);
       if (!duel) return;
-      const verification = await ctx.store.verifyDuelById(duelId);
+      const verification = verifyReplayConsistency({
+        rulesVersion: duel.rulesVersion,
+        inputSnapshot: duel.inputSnapshot as unknown as DuelInputSnapshot,
+        combatLog: duel.combatLog as unknown as DuelCombatLog,
+        outcome: duel.outcome,
+        tieBreakerUsed: duel.tieBreakerUsed,
+        resultSha256: duel.resultSha256,
+      });
       res.json({ ok: true, duelId, verification });
     } catch (err) {
       sendDeckDuelError(res, err);
@@ -1916,7 +2211,7 @@ export function createApp(customDeps?: {
       try {
         const ctx = ctxOf(req);
         const aReq = req as AuthedRequest;
-        if (enforceAuth && !aReq.isAdminAuth && !ctx.walletAuth.isAdminWallet(aReq.authWallet)) {
+        if (!aReq.isAdminAuth && !ctx.walletAuth.isAdminWallet(aReq.authWallet)) {
           res.status(403).json({
             ok: false,
             code: "ADMIN_WALLET_REQUIRED",

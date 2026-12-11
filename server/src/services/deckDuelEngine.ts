@@ -661,6 +661,10 @@ const ALL_LEGAL_UNORDERED_TRIPLES: ReadonlyArray<readonly [number, number, numbe
   return triples;
 })();
 
+const BOT_STAR_BAND_LOW = ALL_LEGAL_UNORDERED_TRIPLES.filter(([, , , stars]) => stars >= 5 && stars <= 7);
+const BOT_STAR_BAND_MID = ALL_LEGAL_UNORDERED_TRIPLES.filter(([, , , stars]) => stars >= 7 && stars <= 9);
+const BOT_STAR_BAND_HIGH = ALL_LEGAL_UNORDERED_TRIPLES.filter(([, , , stars]) => stars >= 8 && stars <= 10);
+
 const PERMUTATIONS_3: readonly [number, number, number][] = [
   [0, 1, 2],
   [0, 2, 1],
@@ -683,13 +687,9 @@ export function buildHouseBotDeck(
     throw new Error("seedKey is required for buildHouseBotDeck.");
   }
 
-  const [minStars, maxStars] =
-    safeRating < 1000 ? [5, 7] : safeRating < BOT_RATING_CAP ? [7, 9] : [8, 10];
+  const bandTriples =
+    safeRating < 1000 ? BOT_STAR_BAND_LOW : safeRating < BOT_RATING_CAP ? BOT_STAR_BAND_MID : BOT_STAR_BAND_HIGH;
   const mastery = safeRating >= BOT_RATING_CAP ? 3 : 0;
-
-  const bandTriples = ALL_LEGAL_UNORDERED_TRIPLES.filter(
-    ([, , , stars]) => stars >= minStars && stars <= maxStars,
-  );
   const digest = createHash(DECK_DUEL_HASH_ALGORITHM)
     .update(Buffer.from(`sealpack:house_bot_deck:${cleanSeed}`, "utf8"))
     .digest();
@@ -1090,7 +1090,9 @@ export function verifyReplayConsistency(record: {
   tieBreakerUsed: DuelTieBreaker;
   resultSha256: string;
 }): ReplayVerificationResult {
-  const runner = DUEL_ENGINE_REGISTRY[record.rulesVersion];
+  const runner = Object.hasOwn(DUEL_ENGINE_REGISTRY, record.rulesVersion)
+    ? DUEL_ENGINE_REGISTRY[record.rulesVersion]
+    : undefined;
   if (!runner) {
     return {
       consistent: false,
@@ -1105,8 +1107,10 @@ export function verifyReplayConsistency(record: {
     };
   }
 
+  let storedCanonicalInput: string;
   let recomputed: DuelResolutionResult;
   try {
+    storedCanonicalInput = canonicalSerializeDuel(record.inputSnapshot);
     recomputed = runner(record.inputSnapshot);
   } catch (err) {
     return {
@@ -1122,7 +1126,39 @@ export function verifyReplayConsistency(record: {
     };
   }
 
-  const storedCanonicalLog = canonicalSerializeDuel(record.combatLog);
+  let storedCanonicalLog: string;
+  try {
+    storedCanonicalLog = canonicalSerializeDuel(record.combatLog);
+  } catch (err) {
+    return {
+      consistent: false,
+      reason: `INVALID_COMBAT_LOG: ${err instanceof Error ? err.message : String(err)}`,
+      verificationLabel: DUEL_VERIFICATION_LABEL,
+      disclaimer: DUEL_VERIFICATION_DISCLAIMER,
+      rulesVersion: record.rulesVersion,
+      canonicalVersion: DECK_DUEL_CANONICAL_VERSION,
+      hashAlgorithm: DECK_DUEL_HASH_ALGORITHM,
+      storedSha256: record.resultSha256,
+      recomputedSha256: recomputed.resultSha256,
+    };
+  }
+
+  const recomputedCanonicalInput = canonicalSerializeDuel(recomputed.inputSnapshot);
+  if (storedCanonicalInput !== recomputedCanonicalInput) {
+    return {
+      consistent: false,
+      reason:
+        "INPUT_SNAPSHOT_MISMATCH: stored inputSnapshot contains modified or non-canonical fields.",
+      verificationLabel: DUEL_VERIFICATION_LABEL,
+      disclaimer: DUEL_VERIFICATION_DISCLAIMER,
+      rulesVersion: record.rulesVersion,
+      canonicalVersion: DECK_DUEL_CANONICAL_VERSION,
+      hashAlgorithm: DECK_DUEL_HASH_ALGORITHM,
+      storedSha256: record.resultSha256,
+      recomputedSha256: recomputed.resultSha256,
+    };
+  }
+
   const recomputedCanonicalLog = canonicalSerializeDuel(recomputed.combatLog);
 
   if (record.outcome !== recomputed.outcome) {

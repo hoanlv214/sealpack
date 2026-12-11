@@ -9,7 +9,13 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const PROMO_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const PROMO_AVAILABILITY_CACHE_MS = 5_000; // 5 seconds
 
-export type AdminPromoAction = "CREATE_PROMO_CODE" | "REVOKE_PROMO_CODE";
+const MAX_PROMO_BATCH_QUANTITY = 100;
+const PROMO_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 unambiguous chars (bitmask 31)
+
+export type AdminPromoAction =
+  | "CREATE_PROMO_CODE"
+  | "CREATE_PROMO_CODES_BATCH"
+  | "REVOKE_PROMO_CODE";
 
 export interface AuthSessionInfo {
   wallet: string;
@@ -147,7 +153,7 @@ export class WalletAuthService {
   }
 
   isAdminWallet(wallet?: string | null): boolean {
-    if (!wallet || this.isMainnet) return false;
+    if (!wallet) return false;
     return this.adminWallets.has(String(wallet).trim().toLowerCase());
   }
 
@@ -164,6 +170,8 @@ export class WalletAuthService {
   buildAdminActionSummary(params: {
     action: AdminPromoAction;
     code?: string;
+    quantity?: number;
+    prefix?: string;
     maxUses?: number;
     expiresInHours?: number | null;
     targetCodeHash?: string;
@@ -174,11 +182,44 @@ export class WalletAuthService {
       const expHours = this.normalizeExpiresInHours(params.expiresInHours);
       return `CODE=${cleanCode} MAX_USES=${maxUses} EXPIRES=${expHours ? `${expHours}H` : "NEVER"}`;
     }
+    if (params.action === "CREATE_PROMO_CODES_BATCH") {
+      const quantity = this.normalizePromoBatchQuantity(params.quantity);
+      const cleanPrefix = this.normalizePromoPrefix(params.prefix);
+      const maxUses = this.normalizePromoMaxUses(params.maxUses);
+      const expHours = this.normalizeExpiresInHours(params.expiresInHours);
+      return `BATCH_QTY=${quantity} PREFIX=${cleanPrefix} MAX_USES=${maxUses} EXPIRES=${expHours ? `${expHours}H` : "NEVER"}`;
+    }
     const cleanHash = String(params.targetCodeHash || "").trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(cleanHash)) {
       throw new Error("Valid target promo code hash is required for revocation.");
     }
     return `REVOKE=${cleanHash}`;
+  }
+
+  private normalizePromoBatchQuantity(rawQty?: number): number {
+    const val = rawQty === undefined ? 1 : Number(rawQty);
+    if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1 || val > MAX_PROMO_BATCH_QUANTITY) {
+      throw new Error(`Batch quantity must be an integer between 1 and ${MAX_PROMO_BATCH_QUANTITY}.`);
+    }
+    return val;
+  }
+
+  private normalizePromoPrefix(rawPrefix?: string): string {
+    const raw = String(rawPrefix ?? "").trim().toUpperCase().replace(/^[-_]+|[-_]+$/g, "");
+    const clean = raw || "SEAL";
+    if (clean.length < 2 || clean.length > 16 || !/^[A-Z0-9_-]+$/.test(clean)) {
+      throw new Error("Promo prefix must be 2-16 characters using A-Z, 0-9, '-' or '_'.");
+    }
+    return clean;
+  }
+
+  private generateRandomPromoCode(prefix: string): string {
+    const bytes = randomBytes(8);
+    let suffix = "";
+    for (let i = 0; i < bytes.length; i++) {
+      suffix += PROMO_CODE_ALPHABET[bytes[i] & 31];
+    }
+    return `${prefix}-${suffix}`;
   }
 
   private normalizePromoCodeInput(rawCode?: string): string {
@@ -588,6 +629,146 @@ export class WalletAuthService {
     this.memDynamicPromoCodes.set(codeHash, rec);
     this.invalidatePromoCache();
     return this.toDynamicDTO(rec);
+  }
+
+  async createDynamicPromoCodesBatch(params: {
+    quantity: number;
+    prefix?: string;
+    maxUses?: number;
+    expiresInHours?: number | null;
+    note?: string | null;
+    adminWallet: string;
+  }): Promise<Array<{ plainCode: string; promoCode: DynamicPromoCodeDTO }>> {
+    if (this.isMainnet) {
+      throw new Error("Promo Pass is strictly disabled on Mainnet.");
+    }
+    const adminLower = this.normalizeWallet(params.adminWallet).toLowerCase();
+    const quantity = this.normalizePromoBatchQuantity(params.quantity);
+    const prefix = this.normalizePromoPrefix(params.prefix);
+    const maxUses = this.normalizePromoMaxUses(params.maxUses);
+    const expHours = this.normalizeExpiresInHours(params.expiresInHours);
+    const cleanNote = params.note ? String(params.note).trim().slice(0, 120) : null;
+
+    const nowMs = Date.now();
+    const expiresAtMs = expHours ? nowMs + expHours * 3_600_000 : null;
+    const expiresAt = expiresAtMs ? new Date(expiresAtMs).toISOString() : null;
+    const usedBatchHashes = new Set<string>();
+    const results: Array<{ plainCode: string; promoCode: DynamicPromoCodeDTO }> = [];
+
+    const pool = this.getPool();
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        for (let idx = 0; idx < quantity; idx++) {
+          let inserted: {
+            plainCode: string;
+            promoCode: DynamicPromoCodeDTO;
+          } | null = null;
+          for (let attempt = 0; attempt < 20; attempt++) {
+            const candidate = this.generateRandomPromoCode(prefix);
+            const codeHash = sha256Hex(candidate);
+            if (usedBatchHashes.has(codeHash) || this.findEnvPromoByHash(codeHash)) {
+              continue;
+            }
+            const promoLabel = `PASS-${codeHash.slice(0, 6).toUpperCase()}`;
+            const insertRes = await client.query<{
+              code_hash: string;
+              promo_label: string;
+              max_uses: number;
+              used_count: number;
+              note: string | null;
+              created_by_wallet: string;
+              expires_at: Date | null;
+              revoked_at: Date | null;
+              revoked_by_wallet: string | null;
+              created_at: Date;
+            }>(
+              `
+              INSERT INTO sealpack_promo_codes (
+                code_hash, promo_label, max_uses, used_count, note, created_by_wallet, expires_at
+              )
+              VALUES ($1, $2, $3, 0, $4, $5, $6::timestamptz)
+              ON CONFLICT (code_hash) DO NOTHING
+              RETURNING code_hash, promo_label, max_uses, used_count, note, created_by_wallet,
+                        expires_at, revoked_at, revoked_by_wallet, created_at
+              `,
+              [codeHash, promoLabel, maxUses, cleanNote || null, adminLower, expiresAt],
+            );
+            if (insertRes.rows.length > 0) {
+              const r = insertRes.rows[0];
+              usedBatchHashes.add(codeHash);
+              inserted = {
+                plainCode: candidate,
+                promoCode: this.toDynamicDTO({
+                  codeHash: r.code_hash,
+                  promoLabel: r.promo_label,
+                  maxUses: Number(r.max_uses),
+                  usedCount: Number(r.used_count),
+                  note: r.note,
+                  createdByWallet: r.created_by_wallet,
+                  expiresAtMs: r.expires_at ? new Date(r.expires_at).getTime() : null,
+                  revokedAtMs: r.revoked_at ? new Date(r.revoked_at).getTime() : null,
+                  revokedByWallet: r.revoked_by_wallet,
+                  createdAtMs: new Date(r.created_at).getTime(),
+                }),
+              };
+              break;
+            }
+          }
+          if (!inserted) {
+            throw new PromoConflictError("Could not allocate unique random promo codes. Please retry.");
+          }
+          results.push(inserted);
+        }
+        await client.query("COMMIT");
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+      this.invalidatePromoCache();
+      return results;
+    }
+
+    for (let idx = 0; idx < quantity; idx++) {
+      let chosen: { plainCode: string; codeHash: string } | null = null;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const candidate = this.generateRandomPromoCode(prefix);
+        const codeHash = sha256Hex(candidate);
+        if (
+          usedBatchHashes.has(codeHash) ||
+          this.findEnvPromoByHash(codeHash) ||
+          this.memDynamicPromoCodes.has(codeHash)
+        ) {
+          continue;
+        }
+        chosen = { plainCode: candidate, codeHash };
+        break;
+      }
+      if (!chosen) {
+        throw new PromoConflictError("Could not allocate unique random promo codes. Please retry.");
+      }
+      usedBatchHashes.add(chosen.codeHash);
+      const promoLabel = `PASS-${chosen.codeHash.slice(0, 6).toUpperCase()}`;
+      const rec: MemoryDynamicPromoCode = {
+        codeHash: chosen.codeHash,
+        promoLabel,
+        maxUses,
+        usedCount: 0,
+        note: cleanNote || null,
+        createdByWallet: adminLower,
+        expiresAtMs,
+        revokedAtMs: null,
+        revokedByWallet: null,
+        createdAtMs: nowMs,
+      };
+      this.memDynamicPromoCodes.set(chosen.codeHash, rec);
+      results.push({ plainCode: chosen.plainCode, promoCode: this.toDynamicDTO(rec) });
+    }
+    this.invalidatePromoCache();
+    return results;
   }
 
   async revokeDynamicPromoCode(params: {

@@ -291,7 +291,7 @@ export async function getCollectorPortfolioReport(
 
   let binder: { collections: BinderCollectionDTO[]; score?: { totalScore?: number } } | null = null;
   try {
-    binder = await store.getBinder(clean);
+    binder = await store.getBinder(clean, { includeHistorical: false });
   } catch {
     binder = null;
   }
@@ -336,14 +336,19 @@ export async function getCollectorPortfolioReport(
     .slice(0, 5);
 
   const setBinderSummary = (binder?.collections || []).map((col) => {
+    const isFreeDailyCol = col.collectionId === "daily_capsule" || !col.countsTowardSetMilestones;
     const milestones = [25, 50, 75, 100];
-    const nextMilestonePct = milestones.find((m) => col.completionPct < m) ?? null;
+    const nextMilestonePct = !isFreeDailyCol
+      ? (milestones.find((m) => col.completionPct < m) ?? null)
+      : null;
     const cardsNeededForNextMilestone =
-      nextMilestonePct !== null
+      !isFreeDailyCol && nextMilestonePct !== null
         ? Math.max(0, Math.ceil((nextMilestonePct / 100) * col.totalCards) - col.uniqueOwned)
         : 0;
     const duplicateSlots = col.slots.filter((s) => s.ownedCount > 1);
-    const duplicateOwnedCount = duplicateSlots.reduce((acc, s) => acc + (s.ownedCount - 1), 0);
+    const duplicateOwnedCount = isFreeDailyCol
+      ? 0
+      : duplicateSlots.reduce((acc, s) => acc + (s.ownedCount - 1), 0);
 
     return {
       collectionId: col.collectionId,
@@ -354,14 +359,16 @@ export async function getCollectorPortfolioReport(
       nextMilestonePct,
       cardsNeededForNextMilestone,
       duplicateOwnedCount,
-      safeToSellDuplicates: duplicateSlots.slice(0, 5).map((s) => ({
-        cardDefinitionId: s.cardDefinitionId,
-        name: s.name,
-        rarity: s.rarity,
-        fmvUsdc: s.fmvUsdc,
-        copiesOwned: s.ownedCount,
-        exampleInstanceId: s.latestInstanceId || s.primaryInstanceId,
-      })),
+      safeToSellDuplicates: isFreeDailyCol
+        ? []
+        : duplicateSlots.slice(0, 5).map((s) => ({
+            cardDefinitionId: s.cardDefinitionId,
+            name: s.name,
+            rarity: s.rarity,
+            fmvUsdc: s.fmvUsdc,
+            copiesOwned: s.ownedCount,
+            exampleInstanceId: s.latestInstanceId || s.primaryInstanceId,
+          })),
     };
   });
 
@@ -518,9 +525,11 @@ export async function verifyPullProofReport(
   }
 
   const verifiedAt = new Date().toISOString();
+  const isOffchainPromo = Boolean(verification.offchainPromo);
   const data = {
     pullId: verification.pullId,
     verified: verification.verified,
+    offchainPromo: isOffchainPromo,
     commitmentMatch: verification.commitmentMatch,
     sealedBeforePayment: verification.sealedBeforePayment,
     walrusSha256Match: verification.walrusVerification.sha256Match,
@@ -546,36 +555,46 @@ export async function verifyPullProofReport(
     factCard: {
       id: makeFactId("proof"),
       toolName: "verify_pull_proof",
-      title: `Cryptographic Audit · ${verification.pull.card.name}`,
-      sourceType: "ONCHAIN_CRYPTOGRAPHIC",
-      sourceLabel: "Arc RPC + Walrus SHA-256",
-      summary: verification.verified
-        ? `VERIFIED UNRIGGED: Slot #${verification.pull.slotIndex + 1} SHA-256 commitment matched, pre-sealed before Arc block #${verification.pull.arcPayment.blockNumber} payment.`
-        : `PARTIAL / UNVERIFIED: Commitment ${verification.commitmentMatch ? "matched" : "mismatched"}, pre-seal ${verification.sealedBeforePayment ? "ok" : "missing"}, Walrus read ${verification.walrusVerification.source}.`,
-      metrics: [
-        {
-          label: "Overall Proof",
-          value: verification.verified ? "VERIFIED" : "PARTIAL",
-          tone: verification.verified ? "positive" : "warning",
-        },
-        {
-          label: "Slot Commitment",
-          value: verification.commitmentMatch ? "EXACT MATCH" : "MISMATCH",
-          tone: verification.commitmentMatch ? "positive" : "warning",
-        },
-        {
-          label: "Sealed Pre-Pay",
-          value: verification.sealedBeforePayment ? "YES" : "NO",
-          tone: verification.sealedBeforePayment ? "positive" : "warning",
-        },
-        {
-          label: "Walrus Storage",
-          value: verification.walrusVerification.sha256Match
-            ? "SHA-256 MATCH"
-            : verification.walrusVerification.source,
-          tone: verification.walrusVerification.sha256Match ? "positive" : "muted",
-        },
-      ],
+      title: isOffchainPromo
+        ? `Promo Distribution Audit · ${verification.pull.card.name}`
+        : `Cryptographic Audit · ${verification.pull.card.name}`,
+      sourceType: isOffchainPromo ? "DETERMINISTIC_ENGINE" : "ONCHAIN_CRYPTOGRAPHIC",
+      sourceLabel: isOffchainPromo ? "Off-chain Promo CSPRNG" : "Arc RPC + Walrus SHA-256",
+      summary: isOffchainPromo
+        ? "Off-chain Promo Distribution (Server CSPRNG) — Daily Capsule collectibles are $0 check-in rewards and are not pre-sealed on Walrus or eligible for USDC buyback or ERC-721 withdrawal."
+        : verification.verified
+          ? `VERIFIED UNRIGGED: Slot #${verification.pull.slotIndex + 1} SHA-256 commitment matched, pre-sealed before Arc block #${verification.pull.arcPayment.blockNumber} payment.`
+          : `PARTIAL / UNVERIFIED: Commitment ${verification.commitmentMatch ? "matched" : "mismatched"}, pre-seal ${verification.sealedBeforePayment ? "ok" : "missing"}, Walrus read ${verification.walrusVerification.source}.`,
+      metrics: isOffchainPromo
+        ? [
+            { label: "Distribution", value: "OFF-CHAIN PROMO", tone: "muted" },
+            { label: "Pre-Sealed Pool", value: "N/A ($0 Daily)", tone: "muted" },
+            { label: "Walrus Storage", value: verification.walrusVerification.source, tone: "muted" },
+          ]
+        : [
+            {
+              label: "Overall Proof",
+              value: verification.verified ? "VERIFIED" : "PARTIAL",
+              tone: verification.verified ? "positive" : "warning",
+            },
+            {
+              label: "Slot Commitment",
+              value: verification.commitmentMatch ? "EXACT MATCH" : "MISMATCH",
+              tone: verification.commitmentMatch ? "positive" : "warning",
+            },
+            {
+              label: "Sealed Pre-Pay",
+              value: verification.sealedBeforePayment ? "YES" : "NO",
+              tone: verification.sealedBeforePayment ? "positive" : "warning",
+            },
+            {
+              label: "Walrus Storage",
+              value: verification.walrusVerification.sha256Match
+                ? "SHA-256 MATCH"
+                : verification.walrusVerification.source,
+              tone: verification.walrusVerification.sha256Match ? "positive" : "muted",
+            },
+          ],
       verifiedAt,
       details: {
         pullId: verification.pullId,
@@ -644,13 +663,18 @@ export async function evaluateSlabHoldVsBuyback(
 
   if (ownerWallet && /^0x[0-9a-fA-F]{40}$/.test(ownerWallet)) {
     try {
-      const binder = await store.getBinder(ownerWallet);
+      const binder = await store.getBinder(ownerWallet, { includeHistorical: false });
       for (const col of binder.collections) {
         const slot = col.slots.find((s) => s.cardDefinitionId === card.id);
         if (slot) {
           ownedCopiesOfCard = slot.ownedCount;
           isDuplicateInBinder = slot.ownedCount > 1;
-          wouldDropSetCompletion = slot.ownedCount === 1;
+          wouldDropSetCompletion =
+            fundingSource === "FREE_DAILY" ||
+            col.collectionId === "daily_capsule" ||
+            !col.countsTowardSetMilestones
+              ? false
+              : slot.ownedCount === 1;
           setCompletionPct = col.completionPct;
           break;
         }
@@ -690,6 +714,7 @@ export async function evaluateSlabHoldVsBuyback(
     buybackWindowActive,
     hoursUntilBuybackExpiry,
     isDemoSponsored,
+    fundingSource,
     buybackEligible,
     ownedCopiesOfCard,
     isDuplicateInBinder,

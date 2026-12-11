@@ -66,8 +66,8 @@ export function resolveGeminiModel(rawModel?: string): string {
 
 export function parseAdminWallets(raw: string): string[] {
   const seen = new Set<string>();
-  for (const part of String(raw || "").split(",")) {
-    const clean = part.trim().toLowerCase();
+  for (const part of String(raw || "").split(/[,;\s]+/)) {
+    const clean = part.trim().replace(/^['"]+|['"]+$/g, "").toLowerCase();
     if (/^0x[0-9a-f]{40}$/.test(clean) && !seen.has(clean)) {
       seen.add(clean);
     }

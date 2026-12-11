@@ -11,26 +11,37 @@ import {
 } from "../catalog/cards.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { PlayDeckDuelParams } from "../db/deckDuelSqlRepo.js";
+import { buildPaginationMeta, parsePaginationParams } from "../db/pagination.js";
 import type { ReplayVerificationResult } from "./deckDuelEngine.js";
 import type {
   ActivityCategory,
   ActivityEventDTO,
+  BattleCountsDTO,
   BattleDetailDTO,
   BattleFundingMode,
   BattleMode,
   BattleWinRule,
   CardFundingSource,
+  CollectionFilterStatus,
+  CollectionSetCountsDTO,
+  CollectionSetFilter,
+  CollectionSortBy,
+  CollectionStatusCountsDTO,
   DailyClaimResultDTO,
   DailyStatusDTO,
+  DuelDailySummaryDTO,
   DuelDeckDTO,
   DuelOpponentOfferDTO,
   DuelRecordDTO,
   DuelStandingDTO,
   GiftPackDTO,
+  GiftStatus,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
+  MintStatus,
   OnChainVerificationDTO,
   OwnershipState,
+  PaginationMetaDTO,
   PlayDeckDuelResultDTO,
   PublicShowcaseDTO,
   RetentionMetricsDTO,
@@ -99,6 +110,7 @@ export interface PullRecord {
   buybackExpiresAt: string;
   status: "OWNED" | "BOUGHT_BACK" | "BUYBACK_PENDING" | "TRADE_PENDING" | "WITHDRAW_PENDING" | "WITHDRAWN";
   ownershipState?: OwnershipState;
+  mintStatus?: MintStatus;
   isDemoSponsored?: boolean;
   fundingSource?: CardFundingSource;
   arcPayment: ArcPaymentProof;
@@ -147,6 +159,9 @@ export interface PersistedState {
   pulls: PullRecord[];
   activeVault: GrailVaultState;
   archivedVaults: GrailVaultState[];
+  dailyClaims?: Record<string, unknown>;
+  dailyStreaks?: Record<string, unknown>;
+  collectorProfiles?: Record<string, ShowcaseSettingsDTO>;
 }
 
 export interface StoreDeps {
@@ -1297,45 +1312,244 @@ export class SealPackStore {
     return res.pulls[0];
   }
 
+  private static redactCollectionPull(p: PullRecord): PullRecord {
+    return {
+      ...p,
+      salt: "",
+      payerWallet: p.ownerWallet,
+      buybackValueUsdc: 0,
+      boughtBackAt: undefined,
+      arcBuyback: undefined,
+      walrusBuybackProof: undefined,
+      arcPayment: {
+        payer: "",
+        recipient: "",
+        amountUsdc: 0,
+        txHash: "",
+        blockNumber: 0,
+        blockHash: "",
+        explorerUrl: "",
+        sponsored: p.arcPayment.sponsored,
+      },
+    };
+  }
+
   async getCollection(
     wallet: string,
-    opts?: { includeHistorical?: boolean },
+    opts?: {
+      includeHistorical?: boolean;
+      page?: unknown;
+      pageSize?: unknown;
+      limit?: unknown;
+      offset?: unknown;
+      status?: unknown;
+      set?: unknown;
+      rarity?: unknown;
+      sortBy?: unknown;
+    },
   ): Promise<{
     wallet: string;
     totalOwned: number;
+    totalItems: number;
     totalPortfolioFmvUsdc: number;
     totalBuybackValueUsdc: number;
+    setCounts: CollectionSetCountsDTO;
+    statusCounts: CollectionStatusCountsDTO;
     items: PullRecord[];
+    pagination: PaginationMetaDTO;
   }> {
     await this.ensureInitialized();
-    const target = wallet.trim().toLowerCase();
-    // Read authoritative full wallet collection from DB when supported so restart truncation (500 rows) never drops older cards (#13)
+    const target = normalizeEvmAddress(
+      wallet,
+      "Valid EVM wallet address (0x...) is required.",
+    ).toLowerCase();
+    const includeHistorical = opts?.includeHistorical !== false;
+
+    const rawStatus = typeof opts?.status === "string" ? opts.status.trim().toUpperCase() : "ALL";
+    const statusFilter: CollectionFilterStatus =
+      !includeHistorical
+        ? "OWNED"
+        : rawStatus === "OWNED" || rawStatus === "BOUGHT_BACK"
+          ? rawStatus
+          : "ALL";
+    const rawSet = typeof opts?.set === "string" ? opts.set.trim().toLowerCase() : "all";
+    const setFilter: CollectionSetFilter =
+      rawSet === "spark" || rawSet === "nova" || rawSet === "sovereign" || rawSet === "daily_capsule"
+        ? rawSet
+        : "all";
+    const rawRarity = typeof opts?.rarity === "string" ? opts.rarity.trim().toLowerCase() : "all";
+    const rarityFilter: "all" | RarityTier =
+      rawRarity === "common" ||
+      rawRarity === "uncommon" ||
+      rawRarity === "rare" ||
+      rawRarity === "epic" ||
+      rawRarity === "mythic"
+        ? rawRarity
+        : "all";
+    const rawSort = typeof opts?.sortBy === "string" ? opts.sortBy.trim().toLowerCase() : "newest";
+    const sortBy: CollectionSortBy =
+      rawSort === "fmv-desc" || rawSort === "fmv-asc" ? rawSort : "newest";
+
+    const parsed = parsePaginationParams(
+      {
+        page: opts?.page,
+        pageSize: opts?.pageSize,
+        limit: opts?.limit,
+        offset: opts?.offset,
+      },
+      { defaultPageSize: 12, legacyDefaultPageSize: 1000, maxPageSize: 100 },
+    );
+
+    if (this.repo.getWalletCollectionPaged) {
+      const paged = await this.repo.getWalletCollectionPaged({
+        wallet: target,
+        includeHistorical,
+        status: statusFilter,
+        set: setFilter,
+        rarity: rarityFilter,
+        sortBy,
+        limit: parsed.pageSize,
+        offset: parsed.offset,
+      });
+      const visibleItems = includeHistorical
+        ? paged.items
+        : paged.items.map(SealPackStore.redactCollectionPull);
+      return {
+        wallet: paged.wallet,
+        totalOwned: paged.totalOwned,
+        totalItems: paged.totalItems,
+        totalPortfolioFmvUsdc: paged.totalPortfolioFmvUsdc,
+        totalBuybackValueUsdc: includeHistorical ? paged.totalBuybackValueUsdc : 0,
+        setCounts: paged.setCounts,
+        statusCounts: paged.statusCounts,
+        items: visibleItems,
+        pagination: buildPaginationMeta(paged.filteredTotal, parsed.page, parsed.pageSize),
+      };
+    }
+
+    // In-memory / custom mock repo fallback
     const items = this.repo.getWalletCollection
       ? await this.repo.getWalletCollection(target)
-      : this.state!.pulls.filter((p) => p.ownerWallet.toLowerCase() === target);
-    const owned = items.filter((p) => p.status === "OWNED");
-    const visibleItems = opts?.includeHistorical === false ? owned : items;
+      : this.state!.pulls.filter(
+          (p) =>
+            p.ownerWallet.toLowerCase() === target ||
+            (p.status === "BOUGHT_BACK" && p.payerWallet.toLowerCase() === target),
+        );
+    const owned = items.filter((p) => p.ownerWallet.toLowerCase() === target && p.status === "OWNED");
+    const boughtBack = includeHistorical ? items.filter((p) => p.status === "BOUGHT_BACK") : [];
+    const baseItems = includeHistorical ? items : owned;
+
+    const setCounts: CollectionSetCountsDTO = {
+      all: baseItems.length,
+      spark: baseItems.filter((i) => i.machineId === "spark").length,
+      nova: baseItems.filter((i) => i.machineId === "nova").length,
+      sovereign: baseItems.filter((i) => i.machineId === "sovereign").length,
+      daily_capsule: baseItems.filter((i) => i.machineId === "daily_capsule").length,
+    };
+    const statusCounts: CollectionStatusCountsDTO = {
+      all: baseItems.length,
+      owned: owned.length,
+      boughtBack: boughtBack.length,
+    };
+
+    const filtered = baseItems
+      .filter((i) => {
+        if (statusFilter === "OWNED") {
+          return i.ownerWallet.toLowerCase() === target && i.status === "OWNED";
+        }
+        if (statusFilter === "BOUGHT_BACK") {
+          return i.status === "BOUGHT_BACK";
+        }
+        return true;
+      })
+      .filter((i) => (setFilter === "all" ? true : i.machineId === setFilter))
+      .filter((i) => (rarityFilter === "all" ? true : i.card.rarity === rarityFilter))
+      .sort((a, b) => {
+        if (sortBy === "fmv-desc") {
+          return b.card.fmvUsdc - a.card.fmvUsdc || Date.parse(b.createdAt) - Date.parse(a.createdAt);
+        }
+        if (sortBy === "fmv-asc") {
+          return a.card.fmvUsdc - b.card.fmvUsdc || Date.parse(b.createdAt) - Date.parse(a.createdAt);
+        }
+        return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      });
+
+    const pageSlice = filtered.slice(parsed.offset, parsed.offset + parsed.pageSize);
+    const visibleItems = includeHistorical
+      ? pageSlice
+      : pageSlice.map(SealPackStore.redactCollectionPull);
+
     return {
-      wallet,
+      wallet: target,
       totalOwned: owned.length,
+      totalItems: baseItems.length,
       totalPortfolioFmvUsdc: roundUsdc(owned.reduce((acc, p) => acc + p.card.fmvUsdc, 0), 4),
-      totalBuybackValueUsdc: roundUsdc(
-        owned.reduce((acc, p) => {
-          const isReal = resolvePullFundingSource(p) === "REAL_USDC" && p.isDemoSponsored !== true;
-          return isReal && p.buybackValueUsdc > 0 ? acc + p.buybackValueUsdc : acc;
-        }, 0),
-        4,
-      ),
+      totalBuybackValueUsdc: includeHistorical
+        ? roundUsdc(
+            owned.reduce((acc, p) => {
+              const isReal = resolvePullFundingSource(p) === "REAL_USDC" && p.isDemoSponsored !== true;
+              return isReal && p.buybackValueUsdc > 0 ? acc + p.buybackValueUsdc : acc;
+            }, 0),
+            4,
+          )
+        : 0,
+      setCounts,
+      statusCounts,
       items: visibleItems,
+      pagination: buildPaginationMeta(filtered.length, parsed.page, parsed.pageSize),
     };
   }
 
   async getFeed(limit = 40): Promise<PullRecord[]> {
+    const res = await this.getFeedPage({ limit });
+    return res.items;
+  }
+
+  async getFeedPage(params?: {
+    page?: unknown;
+    pageSize?: unknown;
+    limit?: unknown;
+    offset?: unknown;
+    machineId?: unknown;
+  }): Promise<{ items: PullRecord[]; pagination: PaginationMetaDTO }> {
     await this.ensureInitialized();
-    const safeLimit = Math.min(100, Math.max(1, limit));
-    return this.state!.pulls
-      .filter((p) => resolvePullFundingSource(p) !== "FREE_DAILY" && p.machineId !== "daily_capsule")
-      .slice(0, safeLimit);
+    const rawMachine = typeof params?.machineId === "string" ? params.machineId.trim().toLowerCase() : "";
+    const machineId =
+      rawMachine === "spark" || rawMachine === "nova" || rawMachine === "sovereign"
+        ? (rawMachine as MachineId)
+        : undefined;
+    const parsed = parsePaginationParams(
+      {
+        page: params?.page,
+        pageSize: params?.pageSize,
+        limit: params?.limit,
+        offset: params?.offset,
+      },
+      { defaultPageSize: 20, legacyDefaultPageSize: 40, maxPageSize: 100 },
+    );
+
+    if (this.repo.listGlobalPullFeed) {
+      const res = await this.repo.listGlobalPullFeed({
+        machineId,
+        limit: parsed.pageSize,
+        offset: parsed.offset,
+      });
+      return {
+        items: res.items,
+        pagination: buildPaginationMeta(res.total, parsed.page, parsed.pageSize),
+      };
+    }
+
+    const filtered = this.state!.pulls.filter(
+      (p) =>
+        resolvePullFundingSource(p) !== "FREE_DAILY" &&
+        p.machineId !== "daily_capsule" &&
+        (!machineId || p.machineId === machineId),
+    );
+    return {
+      items: filtered.slice(parsed.offset, parsed.offset + parsed.pageSize),
+      pagination: buildPaginationMeta(filtered.length, parsed.page, parsed.pageSize),
+    };
   }
 
   async verifyPull(pullId: string, viewerWallet?: string): Promise<{
@@ -1517,13 +1731,13 @@ export class SealPackStore {
     };
   }
 
-  async getBinder(wallet: string) {
+  async getBinder(wallet: string, opts?: { includeHistorical?: boolean }) {
     await this.ensureInitialized();
-    const clean = normalizeEvmAddress(wallet);
+    const clean = normalizeEvmAddress(wallet, "Valid EVM wallet address (0x...) is required.");
     if (!this.repo.getBinderData) {
       throw new Error("Binder repository not available.");
     }
-    return this.repo.getBinderData(clean, this.state!);
+    return this.repo.getBinderData(clean, this.state!, opts);
   }
 
   async getCardDetail(cardInstanceId: string) {
@@ -1859,6 +2073,58 @@ export class SealPackStore {
     return this.repo.listBattles(safeLimit);
   }
 
+  async listBattlesPage(params?: {
+    status?: unknown;
+    page?: unknown;
+    pageSize?: unknown;
+    limit?: unknown;
+    offset?: unknown;
+  }): Promise<{
+    battles: BattleDetailDTO[];
+    counts: BattleCountsDTO;
+    pagination: PaginationMetaDTO;
+  }> {
+    await this.ensureInitialized();
+    const rawStatus = typeof params?.status === "string" ? params.status.trim().toUpperCase() : "ALL";
+    const statusFilter: "ALL" | "OPEN" | "SETTLED" =
+      rawStatus === "OPEN" || rawStatus === "SETTLED" ? rawStatus : "ALL";
+    const parsed = parsePaginationParams(
+      {
+        page: params?.page,
+        pageSize: params?.pageSize,
+        limit: params?.limit,
+        offset: params?.offset,
+      },
+      { defaultPageSize: 10, legacyDefaultPageSize: 30, maxPageSize: 100 },
+    );
+
+    if (this.repo.listBattlesPage) {
+      const res = await this.repo.listBattlesPage({
+        status: statusFilter,
+        limit: parsed.pageSize,
+        offset: parsed.offset,
+      });
+      return {
+        battles: res.battles,
+        counts: res.counts,
+        pagination: buildPaginationMeta(res.total, parsed.page, parsed.pageSize),
+      };
+    }
+
+    const legacy = this.repo.listBattles ? await this.repo.listBattles(100) : [];
+    const counts: BattleCountsDTO = {
+      all: legacy.length,
+      open: legacy.filter((b) => b.status === "OPEN").length,
+      settled: legacy.filter((b) => b.status === "SETTLED").length,
+    };
+    const filtered = statusFilter === "ALL" ? legacy : legacy.filter((b) => b.status === statusFilter);
+    return {
+      battles: filtered.slice(parsed.offset, parsed.offset + parsed.pageSize),
+      counts,
+      pagination: buildPaginationMeta(filtered.length, parsed.page, parsed.pageSize),
+    };
+  }
+
   async getBattleDetail(battleId: string): Promise<BattleDetailDTO> {
     await this.ensureInitialized();
     if (!this.repo.getBattleDetail) {
@@ -1872,6 +2138,9 @@ export class SealPackStore {
   async getLeaderboard(params: {
     sortBy?: LeaderboardSortBy;
     limit?: number;
+    page?: number;
+    pageSize?: number;
+    offset?: number;
     viewerWallet?: string;
   }): Promise<LeaderboardResponseDTO> {
     await this.ensureInitialized();
@@ -1880,12 +2149,27 @@ export class SealPackStore {
     }
     const validSorts: LeaderboardSortBy[] = ["score", "xp", "battles", "fmv", "duels"];
     const sortBy = params.sortBy && validSorts.includes(params.sortBy) ? params.sortBy : "score";
-    const limit = Math.min(Math.max(1, Number(params.limit) || 50), 100);
+    const parsed = parsePaginationParams(
+      {
+        page: params.page,
+        pageSize: params.pageSize,
+        limit: params.limit,
+        offset: params.offset,
+      },
+      { defaultPageSize: 20, legacyDefaultPageSize: 50, maxPageSize: 100 },
+    );
     const viewerWallet =
       params.viewerWallet && isValidEvmAddress(params.viewerWallet)
         ? params.viewerWallet.trim()
         : undefined;
-    return this.repo.getLeaderboard({ sortBy, limit, viewerWallet });
+    return this.repo.getLeaderboard({
+      sortBy,
+      limit: parsed.pageSize,
+      page: parsed.page,
+      pageSize: parsed.pageSize,
+      offset: parsed.offset,
+      viewerWallet,
+    });
   }
 
   // ===== P2: Gift Packs, P2P Trading & Unified Activity Feed =====
@@ -2117,14 +2401,55 @@ export class SealPackStore {
   }
 
   async listGifts(params?: { wallet?: string; limit?: number }): Promise<GiftPackDTO[]> {
-    await this.ensureInitialized();
-    if (!this.repo.listGifts) return [];
+    const res = await this.listGiftsPage(params);
+    return res.gifts;
+  }
+
+  async listGiftsPage(params?: {
+    wallet?: string;
+    status?: unknown;
+    page?: unknown;
+    pageSize?: unknown;
+    limit?: unknown;
+    offset?: unknown;
+  }): Promise<{ gifts: GiftPackDTO[]; pagination: PaginationMetaDTO }> {
     const wallet =
-      params?.wallet && isValidEvmAddress(params.wallet)
-        ? params.wallet.trim()
+      params?.wallet !== undefined && params.wallet.trim() !== ""
+        ? normalizeEvmAddress(params.wallet, "Valid EVM wallet address (0x...) is required for wallet filter.")
         : undefined;
-    const limit = Math.min(Math.max(1, Number(params?.limit) || 40), 100);
-    return this.repo.listGifts({ wallet, limit });
+    await this.ensureInitialized();
+    const validStatuses: GiftStatus[] = ["PENDING", "CLAIMED", "OPENED", "CANCELLED", "EXPIRED", "REFUNDED"];
+    const rawStatus = typeof params?.status === "string" ? params.status.trim().toUpperCase() : "";
+    const status = validStatuses.includes(rawStatus as GiftStatus) ? (rawStatus as GiftStatus) : undefined;
+    const parsed = parsePaginationParams(
+      {
+        page: params?.page,
+        pageSize: params?.pageSize,
+        limit: params?.limit,
+        offset: params?.offset,
+      },
+      { defaultPageSize: 8, legacyDefaultPageSize: 40, maxPageSize: 100 },
+    );
+
+    if (this.repo.listGiftsPage) {
+      const res = await this.repo.listGiftsPage({
+        wallet,
+        status,
+        limit: parsed.pageSize,
+        offset: parsed.offset,
+      });
+      return {
+        gifts: res.gifts,
+        pagination: buildPaginationMeta(res.total, parsed.page, parsed.pageSize),
+      };
+    }
+
+    const fallback = this.repo.listGifts ? await this.repo.listGifts({ wallet, limit: 100 }) : [];
+    const filtered = status ? fallback.filter((g) => g.status === status) : fallback;
+    return {
+      gifts: filtered.slice(parsed.offset, parsed.offset + parsed.pageSize),
+      pagination: buildPaginationMeta(filtered.length, parsed.page, parsed.pageSize),
+    };
   }
 
   async createTradeOffer(params: {
@@ -2228,29 +2553,104 @@ export class SealPackStore {
     status?: TradeStatus;
     limit?: number;
   }): Promise<TradeOfferDTO[]> {
-    await this.ensureInitialized();
-    if (!this.repo.listTrades) return [];
+    const res = await this.listTradesPage(params);
+    return res.trades;
+  }
+
+  async listTradesPage(params?: {
+    wallet?: string;
+    status?: unknown;
+    page?: unknown;
+    pageSize?: unknown;
+    limit?: unknown;
+    offset?: unknown;
+  }): Promise<{ trades: TradeOfferDTO[]; pagination: PaginationMetaDTO }> {
     const wallet =
-      params?.wallet && isValidEvmAddress(params.wallet)
-        ? params.wallet.trim()
+      params?.wallet !== undefined && params.wallet.trim() !== ""
+        ? normalizeEvmAddress(params.wallet, "Valid EVM wallet address (0x...) is required for wallet filter.")
         : undefined;
+    await this.ensureInitialized();
     const validStatuses: TradeStatus[] = ["OPEN", "ACCEPTED", "CANCELLED", "EXPIRED"];
-    const status = params?.status && validStatuses.includes(params.status) ? params.status : undefined;
-    const limit = Math.min(Math.max(1, Number(params?.limit) || 40), 100);
-    return this.repo.listTrades({ wallet, status, limit });
+    const rawStatus = typeof params?.status === "string" ? params.status.trim().toUpperCase() : "";
+    const status = validStatuses.includes(rawStatus as TradeStatus) ? (rawStatus as TradeStatus) : undefined;
+    const parsed = parsePaginationParams(
+      {
+        page: params?.page,
+        pageSize: params?.pageSize,
+        limit: params?.limit,
+        offset: params?.offset,
+      },
+      { defaultPageSize: 6, legacyDefaultPageSize: 40, maxPageSize: 100 },
+    );
+
+    if (this.repo.listTradesPage) {
+      const res = await this.repo.listTradesPage({
+        wallet,
+        status,
+        limit: parsed.pageSize,
+        offset: parsed.offset,
+      });
+      return {
+        trades: res.trades,
+        pagination: buildPaginationMeta(res.total, parsed.page, parsed.pageSize),
+      };
+    }
+
+    const fallback = this.repo.listTrades ? await this.repo.listTrades({ wallet, status, limit: 100 }) : [];
+    return {
+      trades: fallback.slice(parsed.offset, parsed.offset + parsed.pageSize),
+      pagination: buildPaginationMeta(fallback.length, parsed.page, parsed.pageSize),
+    };
   }
 
   async getActivityFeed(params?: {
     category?: ActivityCategory;
     limit?: number;
   }): Promise<ActivityEventDTO[]> {
+    const res = await this.getActivityFeedPage(params);
+    return res.events;
+  }
+
+  async getActivityFeedPage(params?: {
+    category?: ActivityCategory;
+    page?: unknown;
+    pageSize?: unknown;
+    limit?: unknown;
+    offset?: unknown;
+  }): Promise<{ events: ActivityEventDTO[]; pagination: PaginationMetaDTO }> {
     await this.ensureInitialized();
-    if (!this.repo.getActivityFeed) return [];
     const validCategories: ActivityCategory[] = ["all", "pulls", "battles", "gifts", "trades", "duels"];
     const category =
       params?.category && validCategories.includes(params.category) ? params.category : "all";
-    const limit = Math.min(Math.max(1, Number(params?.limit) || 50), 100);
-    return this.repo.getActivityFeed({ category, limit });
+    const parsed = parsePaginationParams(
+      {
+        page: params?.page,
+        pageSize: params?.pageSize,
+        limit: params?.limit,
+        offset: params?.offset,
+      },
+      { defaultPageSize: 20, legacyDefaultPageSize: 50, maxPageSize: 100, maxOffset: 2000 },
+    );
+
+    if (this.repo.getActivityFeedPage) {
+      const res = await this.repo.getActivityFeedPage({
+        category,
+        limit: parsed.pageSize,
+        offset: parsed.offset,
+      });
+      return {
+        events: res.events,
+        pagination: buildPaginationMeta(res.total, parsed.page, parsed.pageSize),
+      };
+    }
+
+    const fallback = this.repo.getActivityFeed
+      ? await this.repo.getActivityFeed({ category, limit: 100 })
+      : [];
+    return {
+      events: fallback.slice(parsed.offset, parsed.offset + parsed.pageSize),
+      pagination: buildPaginationMeta(fallback.length, parsed.page, parsed.pageSize),
+    };
   }
 
   // ===== P3: On-Chain Arc ERC-721 Graded Slabs =====
@@ -2426,18 +2826,62 @@ export class SealPackStore {
   }
 
   async getVaults() {
+    const res = await this.getVaultsPage({ archivedPage: 1, archivedPageSize: 6 });
+    return {
+      activeVault: res.activeVault,
+      archivedVaults: res.archivedVaults,
+    };
+  }
+
+  async getVaultsPage(params?: {
+    archivedPage?: unknown;
+    archivedPageSize?: unknown;
+  }): Promise<{
+    activeVault: ReturnType<typeof redactGrailVault>;
+    archivedVaults: Array<ReturnType<typeof redactGrailVault>>;
+    archivedPagination: PaginationMetaDTO;
+  }> {
     await this.ensureInitialized();
     const state = this.state!;
-    if (this.repo.loadVaultsSnapshot) {
+    const parsed = parsePaginationParams(
+      {
+        page: params?.archivedPage,
+        pageSize: params?.archivedPageSize,
+      },
+      { defaultPageSize: 6, legacyDefaultPageSize: 6, maxPageSize: 24 },
+    );
+
+    if (this.repo.loadVaultsPage) {
+      const freshPage = await this.repo.loadVaultsPage({
+        archivedLimit: parsed.pageSize,
+        archivedOffset: parsed.offset,
+      });
+      if (freshPage) {
+        state.activeVault = freshPage.activeVault;
+        if (parsed.page === 1) {
+          state.archivedVaults = freshPage.archivedVaults;
+        }
+        return {
+          activeVault: redactGrailVault(freshPage.activeVault),
+          archivedVaults: freshPage.archivedVaults.map((v) => redactGrailVault(v)),
+          archivedPagination: buildPaginationMeta(freshPage.archivedTotal, parsed.page, parsed.pageSize),
+        };
+      }
+    } else if (this.repo.loadVaultsSnapshot) {
       const fresh = await this.repo.loadVaultsSnapshot();
       if (fresh) {
         state.activeVault = fresh.activeVault;
         state.archivedVaults = fresh.archivedVaults;
       }
     }
+
+    const total = state.archivedVaults.length;
     return {
       activeVault: redactGrailVault(state.activeVault),
-      archivedVaults: state.archivedVaults.slice(0, 6).map((v) => redactGrailVault(v)),
+      archivedVaults: state.archivedVaults
+        .slice(parsed.offset, parsed.offset + parsed.pageSize)
+        .map((v) => redactGrailVault(v)),
+      archivedPagination: buildPaginationMeta(total, parsed.page, parsed.pageSize),
     };
   }
 
@@ -2770,7 +3214,7 @@ export class SealPackStore {
 
   async getDailyStatus(wallet: string, nowOverride?: Date): Promise<DailyStatusDTO> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(wallet, "wallet");
+    const cleanWallet = normalizeEvmAddress(wallet, "Valid EVM wallet address (0x...) is required.");
     if (!this.repo.getDailyStatus) {
       throw new Error("Daily Capsule storage is unavailable on this repository.");
     }
@@ -2783,7 +3227,7 @@ export class SealPackStore {
     idempotencyKey?: string | null,
   ): Promise<DailyClaimResultDTO> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(wallet, "wallet");
+    const cleanWallet = normalizeEvmAddress(wallet, "Valid EVM wallet address (0x...) is required.");
     if (!this.repo.claimDailyFreePack) {
       throw new Error("Daily Capsule claim is unavailable on this repository.");
     }
@@ -2801,7 +3245,7 @@ export class SealPackStore {
 
   async getMyShowcaseSettings(wallet: string): Promise<ShowcaseSettingsDTO> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(wallet, "wallet");
+    const cleanWallet = normalizeEvmAddress(wallet, "Valid EVM wallet address (0x...) is required.");
     if (!this.repo.getMyShowcaseSettings) {
       throw new Error("Collector Showcase is unavailable on this repository.");
     }
@@ -2816,7 +3260,7 @@ export class SealPackStore {
     featuredCardIds?: string[];
   }): Promise<ShowcaseSettingsDTO> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(params.wallet, "wallet");
+    const cleanWallet = normalizeEvmAddress(params.wallet, "Valid EVM wallet address (0x...) is required.");
     if (!this.repo.updateMyShowcaseSettings) {
       throw new Error("Collector Showcase is unavailable on this repository.");
     }
@@ -2832,9 +3276,11 @@ export class SealPackStore {
 
   async getPublicShowcase(targetWallet: string, viewerWallet?: string | null): Promise<PublicShowcaseDTO | null> {
     await this.ensureInitialized();
-    const cleanTarget = normalizeEvmAddress(targetWallet, "targetWallet");
+    const cleanTarget = normalizeEvmAddress(targetWallet, "Valid target EVM wallet address (0x...) is required.");
     const cleanViewer =
-      viewerWallet && isValidEvmAddress(viewerWallet) ? normalizeEvmAddress(viewerWallet, "viewerWallet") : null;
+      viewerWallet && isValidEvmAddress(viewerWallet)
+        ? normalizeEvmAddress(viewerWallet, "Valid viewer EVM wallet address (0x...) is required.")
+        : null;
     if (!this.repo.getPublicShowcase) {
       throw new Error("Collector Showcase is unavailable on this repository.");
     }
@@ -2859,7 +3305,7 @@ export class SealPackStore {
 
   async getMyDuelDeck(wallet: string): Promise<DuelDeckDTO | null> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(wallet, "wallet");
+    const cleanWallet = normalizeEvmAddress(wallet, "Valid EVM wallet address (0x...) is required.");
     if (!this.repo.getMyDuelDeck) {
       throw new Error("3-Slab Deck Duel is unavailable on this repository.");
     }
@@ -2872,7 +3318,7 @@ export class SealPackStore {
     cardInstanceIds: string[];
   }): Promise<DuelDeckDTO> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(params.wallet, "wallet");
+    const cleanWallet = normalizeEvmAddress(params.wallet, "Valid EVM wallet address (0x...) is required.");
     if (!this.repo.saveDuelDeck) {
       throw new Error("3-Slab Deck Duel is unavailable on this repository.");
     }
@@ -2885,7 +3331,7 @@ export class SealPackStore {
 
   async setDefenseConsent(params: { wallet: string; enabled: boolean }): Promise<DuelDeckDTO> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(params.wallet, "wallet");
+    const cleanWallet = normalizeEvmAddress(params.wallet, "Valid EVM wallet address (0x...) is required.");
     if (!this.repo.setDefenseConsent) {
       throw new Error("3-Slab Deck Duel is unavailable on this repository.");
     }
@@ -2902,7 +3348,7 @@ export class SealPackStore {
     offerSecretOverride?: string;
   }): Promise<DuelOpponentOfferDTO[]> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(params.challengerWallet, "challengerWallet");
+    const cleanWallet = normalizeEvmAddress(params.challengerWallet, "Valid challenger EVM wallet address (0x...) is required.");
     if (!this.repo.listDuelOpponents) {
       throw new Error("3-Slab Deck Duel is unavailable on this repository.");
     }
@@ -2916,7 +3362,7 @@ export class SealPackStore {
 
   async playDeckDuel(params: PlayDeckDuelParams): Promise<PlayDeckDuelResultDTO> {
     await this.ensureInitialized();
-    const cleanWallet = normalizeEvmAddress(params.challengerWallet, "challengerWallet");
+    const cleanWallet = normalizeEvmAddress(params.challengerWallet, "Valid challenger EVM wallet address (0x...) is required.");
     if (!this.repo.playDeckDuel) {
       throw new Error("3-Slab Deck Duel is unavailable on this repository.");
     }
@@ -2939,18 +3385,69 @@ export class SealPackStore {
     limit?: number;
     includePractice?: boolean;
   }): Promise<DuelRecordDTO[]> {
+    const res = await this.listDuelsPage(params);
+    return res.duels;
+  }
+
+  async listDuelsPage(params: {
+    wallet?: string;
+    mode?: unknown;
+    includePractice?: boolean;
+    page?: unknown;
+    pageSize?: unknown;
+    limit?: unknown;
+    offset?: unknown;
+  }): Promise<{
+    duels: DuelRecordDTO[];
+    pagination: PaginationMetaDTO;
+    dailySummary?: DuelDailySummaryDTO;
+  }> {
     await this.ensureInitialized();
-    if (!this.repo.listDuels) return [];
     const wallet =
       params.wallet && params.wallet.trim()
-        ? normalizeEvmAddress(params.wallet, "wallet")
+        ? normalizeEvmAddress(params.wallet, "Valid EVM wallet address (0x...) is required.")
         : undefined;
-    const limit = Math.min(Math.max(1, Number(params.limit) || 20), 50);
-    return this.repo.listDuels({
-      wallet,
-      limit,
-      includePractice: params.includePractice,
-    });
+    const rawMode = typeof params.mode === "string" ? params.mode.trim().toUpperCase() : "ALL";
+    const modeFilter: "ALL" | "RANKED" | "PRACTICE" =
+      rawMode === "RANKED" || rawMode === "PRACTICE" ? rawMode : "ALL";
+    const parsed = parsePaginationParams(
+      {
+        page: params.page,
+        pageSize: params.pageSize,
+        limit: params.limit,
+        offset: params.offset,
+      },
+      { defaultPageSize: 10, legacyDefaultPageSize: 20, maxPageSize: 50 },
+    );
+
+    if (this.repo.listDuelsPage) {
+      const res = await this.repo.listDuelsPage({
+        wallet,
+        mode: modeFilter,
+        includePractice: params.includePractice,
+        limit: parsed.pageSize,
+        offset: parsed.offset,
+      });
+      return {
+        duels: res.duels,
+        pagination: buildPaginationMeta(res.total, parsed.page, parsed.pageSize),
+        ...(res.dailySummary ? { dailySummary: res.dailySummary } : {}),
+      };
+    }
+
+    const fallback = this.repo.listDuels
+      ? await this.repo.listDuels({ wallet, limit: 50, includePractice: params.includePractice })
+      : [];
+    const filtered =
+      !params.includePractice || modeFilter === "RANKED"
+        ? fallback.filter((d) => d.mode === "RANKED_PVP" || d.mode === "RANKED_BOT")
+        : modeFilter === "PRACTICE"
+          ? fallback.filter((d) => d.mode === "PRACTICE")
+          : fallback;
+    return {
+      duels: filtered.slice(parsed.offset, parsed.offset + parsed.pageSize),
+      pagination: buildPaginationMeta(filtered.length, parsed.page, parsed.pageSize),
+    };
   }
 
   async verifyDuelById(duelId: string): Promise<ReplayVerificationResult | null> {
@@ -2962,10 +3459,66 @@ export class SealPackStore {
   }
 
   async getDuelStandings(params?: { seasonId?: string; limit?: number }): Promise<DuelStandingDTO[]> {
+    const res = await this.getDuelStandingsPage(params);
+    return res.standings;
+  }
+
+  async getDuelStandingsPage(params?: {
+    seasonId?: string;
+    page?: unknown;
+    pageSize?: unknown;
+    limit?: unknown;
+    offset?: unknown;
+  }): Promise<{ standings: DuelStandingDTO[]; total: number; pagination: PaginationMetaDTO }> {
     await this.ensureInitialized();
-    if (!this.repo.getDuelStandings) return [];
     const seasonId = params?.seasonId ? params.seasonId.trim() : undefined;
-    const limit = Math.min(Math.max(1, Number(params?.limit) || 50), 100);
-    return this.repo.getDuelStandings({ seasonId, limit });
+    const parsed = parsePaginationParams(
+      {
+        page: params?.page,
+        pageSize: params?.pageSize,
+        limit: params?.limit,
+        offset: params?.offset,
+      },
+      { defaultPageSize: 10, legacyDefaultPageSize: 50, maxPageSize: 100 },
+    );
+
+    if (this.repo.getDuelStandingsPage) {
+      const res = await this.repo.getDuelStandingsPage({
+        seasonId,
+        limit: parsed.pageSize,
+        offset: parsed.offset,
+      });
+      return {
+        standings: res.standings,
+        total: res.total,
+        pagination: buildPaginationMeta(res.total, parsed.page, parsed.pageSize),
+      };
+    }
+
+    const fallback = this.repo.getDuelStandings ? await this.repo.getDuelStandings({ seasonId, limit: 100 }) : [];
+    const sliced = fallback.slice(parsed.offset, parsed.offset + parsed.pageSize).map((s, idx) => ({
+      ...s,
+      rank: s.rank ?? parsed.offset + idx + 1,
+    }));
+    return {
+      standings: sliced,
+      total: fallback.length,
+      pagination: buildPaginationMeta(fallback.length, parsed.page, parsed.pageSize),
+    };
+  }
+
+  async getDuelStandingForWallet(params: {
+    seasonId?: string;
+    wallet: string;
+  }): Promise<DuelStandingDTO | null> {
+    await this.ensureInitialized();
+    const cleanWallet = normalizeEvmAddress(params.wallet, "Valid EVM wallet address (0x...) is required.");
+    if (this.repo.getDuelStandingForWallet) {
+      return this.repo.getDuelStandingForWallet({
+        seasonId: params.seasonId ? params.seasonId.trim() : undefined,
+        wallet: cleanWallet,
+      });
+    }
+    return null;
   }
 }
