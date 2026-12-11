@@ -194,6 +194,7 @@ export function App() {
 
   const openLegalPage = useCallback((doc: LegalDocId) => {
     setBattleCardId(null);
+    setInspectedDuel(null);
     setItemPageId(null);
     setShowcaseWallet(null);
     const targetPath = doc === "terms" ? "/terms" : "/privacy";

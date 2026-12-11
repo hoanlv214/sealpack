@@ -15,8 +15,8 @@ export const LEGAL_META = {
   // Placeholder governing jurisdiction — update to match your operating entity
   governingJurisdiction: "the State of Delaware, United States",
   arbitrationVenue: "binding individual arbitration (JAMS Streamlined Arbitration Rules or equivalent)",
-  effectiveDate: "December 10, 2026",
-  version: "v1.0",
+  effectiveDate: "December 11, 2026",
+  version: "v1.1",
 } as const;
 
 export interface LegalCallout {
@@ -56,7 +56,7 @@ export const TERMS_OF_USE_DOC: LegalDocumentSpec = {
   title: "Terms of Use",
   shortTitle: "Terms of Use",
   subtitle:
-    "Governing access to the SealPack interface, pre-sealed gacha packs, instant USDC buybacks, Pack Battles, Grail Vault, P2P Exchange, and digital ERC-721 slabs.",
+    "Governing access to the SealPack interface, pre-sealed gacha packs, instant USDC buybacks, Pack Battles, 3-Slab Deck Duel, Grail Vault, P2P Exchange, and digital ERC-721 slabs.",
   effectiveDate: LEGAL_META.effectiveDate,
   version: LEGAL_META.version,
   introNotice:
@@ -98,7 +98,7 @@ export const TERMS_OF_USE_DOC: LegalDocumentSpec = {
       paragraphs: [
         "SealPack is a software interface and settlement coordinator that interacts with public smart contracts (including SealPackVaultRouter and SealPackSlab) and decentralized Walrus/Sui storage via Morse. We are not a bank, broker-dealer, investment advisor, money transmitter, or custodian of your external wallet.",
         "To connect a wallet via Reown AppKit / Wagmi, you must control your own non-custodial cryptographic wallet. You are solely responsible for safeguarding your private keys, seed phrases, hardware devices, and approvals. SealPack cannot recover lost keys or reverse signed blockchain transactions.",
-        "Certain off-chain features (such as P2P swaps, Gift claims, Daily Free Capsules, buyback requests, and Public Showcase settings) require signing an EIP-191 off-chain authentication message to establish a time-limited session (up to 24 hours for wallet sessions, or 2 hours for Promo Pass sessions). These signatures do not move funds on their own, but authorize actions under your connected address.",
+        "Certain off-chain features (such as P2P swaps, Gift claims, Daily Free Capsules, 3-Slab Deck Duel deck saving, Ghost defense consent, match play, buyback requests, and Public Showcase settings) require signing an EIP-191 off-chain authentication message to establish a time-limited session (up to 24 hours for wallet sessions, or 2 hours for Testnet-only Promo Pass sessions). These signatures do not move funds on their own, but authorize actions under your connected address. Promo Pass sessions are demo-only and cannot access real-wallet-gated modules such as Daily Free Capsules, Collector Showcase settings, or 3-Slab Deck Duel.",
       ],
     },
     {
@@ -119,36 +119,36 @@ export const TERMS_OF_USE_DOC: LegalDocumentSpec = {
     {
       id: "economic-isolation",
       number: "5",
-      title: "Economic Isolation: Real USDC vs. Collectible-Only Slabs",
+      title: "Economic Isolation: Real USDC vs. Collectible-Only & Soulbound Slabs",
       paragraphs: [
-        "SealPack enforces strict provenance tracking on every card instance. Only cards pulled through verified real USDC settlement (funding source REAL_USDC) are eligible for instant USDC buybacks.",
+        "SealPack enforces fail-closed provenance tracking on every card instance (REAL_USDC, FREE_DAILY, SPONSORED_DEMO, HOUSE_BOT, and UNKNOWN_LEGACY). Only cards pulled through verified real USDC settlement (funding source REAL_USDC) are eligible for instant USDC buybacks.",
       ],
       table: {
-        headers: ["Provenance / Mode", "How Acquired", "Buyback Eligible?", "P2P Trade & Showcase"],
+        headers: ["Provenance / Mode", "How Acquired", "Buyback Eligible?", "Trade, ERC-721 & Modes"],
         rows: [
           [
             "REAL_USDC",
             "Paid Arc USDC settlement via SealPackVaultRouter (Packs, Grail Vault, Real Battles, Real Gift Packs)",
             "Yes (90%–92% FMV within 7 days, subject to liquidity & caps)",
-            "Yes — transferable, tradeable, withdrawable as ERC-721",
+            "Yes — P2P tradeable, ERC-721 withdrawable, Set Binder, Showcase & Deck Duel",
           ],
           [
-            "Daily Free Capsule",
-            "Free 00:00 UTC daily claim (zero USDC)",
-            "No — strictly Collectible-Only",
-            "Yes (collectible / Set Binder / Showcase)",
+            "Daily Free Capsule (FREE_DAILY)",
+            "Free 00:00 UTC daily claim via off-chain server CSPRNG (real wallet auth required; not Walrus pre-sealed)",
+            "No — strictly Soulbound",
+            "No P2P trade, no ERC-721 mint/withdraw, excluded from Score v1 & Live Feed; eligible for Set Binder, Showcase & up to 3/3 in Deck Duel",
           ],
           [
             "Promo Pass",
-            "Redeemable Testnet demo code (2h session)",
+            "Redeemable Testnet demo code (2h session; disabled on Mainnet)",
             "No — strictly Collectible-Only",
-            "Demo session only",
+            "Demo session only; restricted from Daily Capsules, Showcase & Deck Duel",
           ],
           [
-            "Sponsored Demo / House Bot",
-            "Sponsored Testnet demo or House Bot battle fills",
+            "Sponsored Demo / House Bot / Legacy (UNKNOWN_LEGACY)",
+            "Sponsored Testnet demo, House Bot battle fills, or unverified legacy pulls",
             "No — strictly Collectible-Only",
-            "Excluded from real USDC liquidity",
+            "Excluded from real USDC liquidity and ranked Deck Duel decks",
           ],
         ],
       },
@@ -159,7 +159,7 @@ export const TERMS_OF_USE_DOC: LegalDocumentSpec = {
       title: "Instant Buyback Window, Liquidity Caps & Escrow Refunds",
       paragraphs: [
         "Eligible REAL_USDC cards carry a 7-day Instant Buyback option from the time of reveal at the machine's published rate (90% FMV for Spark and Nova; 92% FMV for Sovereign).",
-        "Instant Buybacks are subject to available uncommitted Treasury liquidity in SealPackVaultRouter as well as single-transaction and rolling 24-hour payout safety caps. Executing an Instant Buyback automatically queues an on-chain burn of the underlying SealPackSlab ERC-721 token (BURN_ARC_ERC721) and settles USDC to your wallet.",
+        "Instant Buybacks require any backing SealPackVaultRouter escrow order to be settled on-chain first, draw strictly from uncommitted available Treasury liquidity (availableLiquidityUsdc6, never locked escrow), and enforce configurable single-transaction ($100 USDC default) and rolling 24-hour ($1,000 USDC default) payout safety caps. Executing an Instant Buyback automatically queues an on-chain burn of the underlying SealPackSlab ERC-721 token (BURN_ARC_ERC721) and settles USDC to your wallet.",
         "If an escrow order paid into SealPackVaultRouter cannot be fulfilled or times out before settlement, you may invoke the permissionless claimRefund function directly on the smart contract (available even if platform operations are paused) to recover your escrowed USDC.",
       ],
     },
@@ -176,15 +176,16 @@ export const TERMS_OF_USE_DOC: LegalDocumentSpec = {
     {
       id: "vault-battles-exchange",
       number: "8",
-      title: "Grail Vault, Pack Battles, Exchange & Progression",
+      title: "Grail Vault, Pack Battles, 3-Slab Deck Duel, Exchange & Progression",
       paragraphs: [
         "Platform game modes and social features operate under the following rules:",
       ],
       bullets: [
         "Crowd-Funded Grail Vault: Multiple collectors pool USDC contributions (starting from $0.05 USDC) toward a pre-sealed 1/1 Mythic crate. Real USDC vaults and Sponsored vaults are strictly isolated. When funding reaches 100%, Walrus unseals rev 1 and selects one winner weighted proportionally by verified contribution share.",
         "Pack Battles: Creators configure 1V1, 3P, or 4P duels under HIGHEST_FMV or LOWEST_FMV (Crazy Mode) rules. Winner-takes-all prizes award all battle pulls to the winning seat. Exact ties break sequentially by: (1) total FMV, (2) highest single-card FMV, and (3) deterministic SHA-256(battleSeed:tie) modulo tied seats. Lobby creators may optionally fill empty seats with House Bots (which produce collectible-only cards if a bot seat wins).",
+        "3-Slab Deck Duel (deck_duel_v2): A zero-USDC asynchronous 3-lane collection-strategy duel using 3 distinct owned slabs within a 10★ star budget (FREE_DAILY permitted up to 3/3; SPONSORED_DEMO and HOUSE_BOT excluded). Duels use non-locking custody snapshots — slabs are never wagered, locked, or transferred. Modes include PRACTICE (Starter Loaner decks allowed; 0 XP, 0 Rating, 0 Mission progress), RANKED_BOT (deterministic House Bot capped at 1100 rating), and RANKED_PVP (async Ghost PvP against opted-in defenders, capped at 1 ranked match per challenger/defender pair per UTC day). Seasonal Challenger Rating (600–3000; 5 ranked rating-eligible duels/day cap) and Match XP (3 settled ranked duels/day cap) are tracked separately from Collection Score v1. Replay Consistency Verification (GET /api/duels/:duelId/verify) validates off-chain SHA-256 consistency between stored inputSnapshot, combatLog, outcome, tieBreakerUsed, and resultSha256 under deck_duel_v2 — it does not represent on-chain or Walrus immutable proof.",
         "P2P Trades & Gift Packs: P2P Trades support atomic swaps of 1 to 6 owned slabs at $0 platform fee; offered slabs lock in TRADE_PENDING escrow until accepted, cancelled, or expired. Sealed Gift Packs may be sent to recipient wallet addresses and include a 7-day sender refund window if unclaimed.",
-        "Daily Free Capsules, Binder & Showcase: Daily Free Capsules reset at 00:00 UTC and award XP and streak cosmetics without USDC cost. Set Binder completion bonuses and Missions reward Score v1 and XP. Public Collector Showcase profiles (#/collector/:wallet) are private by default and opt-in.",
+        "Daily Free Capsules, Binder & Showcase: Daily Free Capsules reset at 00:00 UTC, require a real wallet session, and distribute FREE_DAILY slabs via off-chain server CSPRNG (not Walrus pre-sealed proofs) with zero USDC cost to award XP and streak cosmetics. FREE_DAILY slabs are strictly soulbound (zero USDC buyback, P2P trade, ERC-721 mint/withdraw, Score v1, or Live Feed leakage). Set Binder completion bonuses and Missions reward Score v1 and XP. Public Collector Showcase profiles (#/collector/:wallet) are private by default and opt-in.",
       ],
     },
     {
@@ -214,8 +215,8 @@ export const TERMS_OF_USE_DOC: LegalDocumentSpec = {
       ],
       bullets: [
         "Exploiting smart contract bugs, attempting transaction hash replay, tampering with provenance or liquidity guards, or bypassing rate limits.",
-        "Automated sybil farming, multi-wallet abuse of Daily Free Capsules or Promo Pass codes, wash trading to manipulate leaderboards, or deploying unauthorized bots/scrapers.",
-        "Using Public Collector Showcase display names, bios, or Gift Pack messages to publish unlawful, defamatory, infringing, hateful, phishing, or malicious content.",
+        "Automated sybil farming, multi-wallet abuse of Daily Free Capsules or Promo Pass codes, wash trading or win-trading/rating manipulation in Pack Battles or 3-Slab Deck Duel, or deploying unauthorized bots/scrapers.",
+        "Using Public Collector Showcase display names, bios, custom 3-Slab Deck Duel deck names (1–32 chars), or Gift Pack messages to publish unlawful, defamatory, infringing, hateful, phishing, or malicious content.",
         "SealPack reserves the right to restrict interface access, revoke Promo Pass codes, hide non-compliant Showcase profiles, or pause smart contracts via Pausable security controls when reasonably necessary to protect users or treasury integrity (without blocking permissionless claimRefund escrow recoveries where supported).",
       ],
     },
@@ -226,7 +227,7 @@ export const TERMS_OF_USE_DOC: LegalDocumentSpec = {
       paragraphs: [
         "All software, UI design, trademarks, logos, sound effects, pack visuals, and card artwork created by or licensed to SealPack remain the exclusive property of SealPack Labs and its licensors.",
         "Subject to your compliance with these Terms, when you own a SealPackSlab ERC-721 token, you receive a limited, non-exclusive, non-sublicensable license to display and share the associated digital card artwork for personal, non-commercial collector use and on compatible Web3 marketplaces.",
-        "By publishing an opt-in Public Collector Showcase (display name, bio, pinned slabs) or sending a Gift Pack message, you grant SealPack a worldwide, royalty-free license to host, display, and render that content as part of the Platform until you edit or set your Showcase back to Private.",
+        "By publishing an opt-in Public Collector Showcase (display name, bio, pinned slabs), saving a custom 3-Slab Deck Duel deck name, or sending a Gift Pack message, you grant SealPack a worldwide, royalty-free license to host, display, and render that content as part of the Platform until you edit, disable defense eligibility, or set your Showcase back to Private.",
       ],
     },
     {
@@ -271,7 +272,7 @@ export const PRIVACY_POLICY_DOC: LegalDocumentSpec = {
   title: "Privacy Policy",
   shortTitle: "Privacy Policy",
   subtitle:
-    "How SealPack handles wallet addresses, cryptographic session signatures, on-chain Arc & Walrus records, optional Public Showcase profiles, and AI Pack Scout queries.",
+    "How SealPack handles wallet addresses, cryptographic session signatures, on-chain Arc & Walrus records, optional Public Showcase profiles, 3-Slab Deck Duel defense consent & match replays, and AI Pack Scout queries.",
   effectiveDate: LEGAL_META.effectiveDate,
   version: LEGAL_META.version,
   introNotice:
@@ -304,13 +305,13 @@ export const PRIVACY_POLICY_DOC: LegalDocumentSpec = {
           ],
           [
             "Authentication & Promo Sessions",
-            "5-minute EIP-191 nonce & signature, 24h wallet bearer session token (or 2h Promo Pass session), SHA-256 hash of redeemed Promo codes",
-            "When you sign in with a wallet or activate a Testnet Promo Pass",
+            "5-minute EIP-191 nonce & signature, 24h wallet bearer session token (or 2h Promo Pass session), SHA-256 hash of single/batch Promo codes (never plaintext in DB), promo label, optional admin note, creator/revoker wallet metadata & usage counts",
+            "When you sign in with a wallet, redeem a Promo Pass, or (for admins) issue/revoke Promo codes",
           ],
           [
-            "Optional Collector Content",
-            "Opt-in Public Showcase display name, bio, up to 3 pinned slab IDs, isPublic flag; P2P trade offers; Gift Pack messages",
-            "Provided voluntarily by you in Vault Settings or Exchange",
+            "Optional Collector & Duel Content",
+            "Opt-in Public Showcase display name, bio, up to 3 pinned slab IDs, isPublic flag; 3-Slab Deck Duel saved deckName (1–32 chars), 3 slab pointers, Ghost PvP defense consent (is_defense_eligible, default FALSE), Seasonal Challenger Rating & duel replay snapshots/combat logs; P2P trade offers; Gift Pack messages",
+            "Provided voluntarily by you in Vault Settings, 3-Slab Deck Duel, or Exchange",
           ],
           [
             "AI Pack Scout Prompts",
@@ -319,7 +320,7 @@ export const PRIVACY_POLICY_DOC: LegalDocumentSpec = {
           ],
           [
             "Technical & Security Telemetry",
-            "Ephemeral IP address in bounded in-memory rate limiters, standard HTTP request logs (Vercel / Render), and functional localStorage keys",
+            "Ephemeral IP address in bounded per-process sliding-window rate limiters (auth, write, pack, daily claim, duel play, read, Scout), short-lived in-memory read caches (30s–60s), standard HTTP request logs (Vercel / Render), and functional localStorage keys",
             "Automatically processed for security, anti-abuse, and UI preferences",
           ],
         ],
@@ -340,6 +341,8 @@ export const PRIVACY_POLICY_DOC: LegalDocumentSpec = {
       bullets: [
         "Core Settlement & Ledger Integrity: Verifying Arc USDC deposits, preventing transaction hash replay, enforcing REAL_USDC vs. Collectible-Only provenance isolation, and reconciling asynchronous ERC-721 mint/burn/withdraw and Walrus reveal jobs via our outbox worker.",
         "Game Modes & Social Exchange: Running Grail Vault weighted draws, Pack Battles, atomic P2P slab swaps, Gift Packs, Daily Free Capsules (00:00 UTC), Set Binder progress, Missions, XP, and Leaderboards.",
+        "3-Slab Deck Duel Matching & Replay Consistency: Generating single-use HMAC-SHA256 signed match offers (with Partial Intel masking), executing deterministic 3-lane combat resolution, updating Seasonal Challenger Rating standings, and serving Replay Consistency Verification.",
+        "Internal Aggregate Retention Telemetry: Computing admin-only, 60-second cached aggregate cohort metrics (such as UTC D1/D7 active wallet counts, Hold Ratio, and sender-attributed Gift spend) strictly from internal ledger data without third-party tracking SDKs.",
         "Authentication & Abuse Prevention: Validating EIP-191 signatures, enforcing rate limits against spam/bot traffic, and detecting exploit attempts.",
         "AI Pack Scout Responses: Forwarding your prompt and read-only analytics snapshot/tool results to Google Gemini to answer odds, EV, and proof questions.",
         "Opt-In Showcase & Live Activity: Rendering your Public Collector Showcase when enabled and displaying verifiable pull/battle/vault activity in the Live Feed.",
@@ -348,13 +351,14 @@ export const PRIVACY_POLICY_DOC: LegalDocumentSpec = {
     {
       id: "public-vs-private",
       number: "4",
-      title: "Public Blockchain Ledger vs. Private Collector Showcase",
+      title: "Public Blockchain Ledger vs. Opt-In Showcase & Ghost PvP Defense",
       paragraphs: [
-        "It is important to distinguish between your opt-in Showcase profile and public ledger data:",
+        "It is important to distinguish between opt-in profile/duel features and public ledger data:",
       ],
       bullets: [
         "Collector Showcase (Private by Default): Your display name, bio, and curated 3-slab showcase page (#/collector/:wallet) remain private and return a private state until you explicitly toggle Public and save in My Slabs.",
-        "Public Ledger & Activity Data: Consistent with public blockchains and provable fairness, wallet addresses, pack pulls, Walrus proof artifacts, Leaderboard rankings, active P2P trade offers, and Arc ERC-721 transfers remain publicly readable on-chain and via ledger endpoints.",
+        "3-Slab Deck Duel Ghost PvP Defense (Opt-In, Default FALSE): Ghost defense eligibility is strictly decoupled from your Public Collector Showcase. Saving a 3-slab deck does not expose your deck to challengers unless you explicitly enable Ghost PvP Defense. When opted in, match offers expose only Partial Intel (Lane 1 card only; zero FMV, salt, or private metadata) prior to play, while settled duel records (inputSnapshot, combatLog, resultSha256) and Seasonal Challenger Rating standings are publicly readable and verifiable.",
+        "Public Ledger & Activity Data: Consistent with public blockchains and provable fairness, wallet addresses, paid pack pulls, Walrus proof artifacts, Leaderboard rankings, active P2P trade offers, and Arc ERC-721 transfers remain publicly readable on-chain and via ledger endpoints (note that soulbound FREE_DAILY Daily Capsule pulls are excluded from the global public Live Feed).",
       ],
     },
     {
@@ -415,7 +419,7 @@ export const PRIVACY_POLICY_DOC: LegalDocumentSpec = {
       title: "Data Retention & Blockchain Immutability",
       paragraphs: [
         "Off-chain operational data is retained only as long as needed for security, session management, and ledger consistency: rate-limiter IP windows are transient and held only in memory, EIP-191 nonces expire after 5 minutes, wallet auth tokens expire after 24 hours, and Promo Pass tokens expire after 2 hours.",
-        "You can edit or clear your Public Showcase display name and bio or toggle your Showcase back to Private at any time. Transactional ledger records (pulls, buybacks, battles, trades, and gift claims) are retained to preserve provable-fairness auditability and economic provenance isolation.",
+        "You can edit or clear your Public Showcase display name and bio, toggle your Showcase back to Private, or update your saved 3-Slab Deck name and disable Ghost PvP Defense consent at any time. Transactional ledger records (pulls, buybacks, battles, trades, and gift claims), settled 3-Slab Deck Duel records, and Seasonal Challenger Rating standings are retained to preserve provable-fairness auditability, replay consistency, seasonal ranking integrity, and economic provenance isolation.",
         "Because Arc and Walrus/Sui are decentralized public networks, on-chain transactions, ERC-721 events, and published Walrus commitments are immutable and cannot be altered or erased by SealPack.",
       ],
     },
@@ -425,7 +429,7 @@ export const PRIVACY_POLICY_DOC: LegalDocumentSpec = {
       title: "Your Privacy Rights & Choices",
       paragraphs: [
         "Depending on your jurisdiction (such as the EEA/UK under GDPR, California under CCPA/CPRA, or other regional privacy laws), you may have rights to request access to, correction of, or deletion of off-chain personal information associated with your wallet, or to object to certain processing.",
-        "You can immediately exercise self-service controls by disconnecting your wallet, clearing browser localStorage, revoking token approvals in your wallet, or setting your Collector Showcase to Private.",
+        "You can immediately exercise self-service controls by disconnecting your wallet, clearing browser localStorage, revoking token approvals in your wallet, disabling Ghost PvP Defense in 3-Slab Deck Duel, or setting your Collector Showcase to Private.",
         `To submit an off-chain privacy request, email ${LEGAL_META.privacyEmail} and be prepared to sign an ownership verification message from the relevant wallet address. Note that immutable public blockchain records cannot be deleted.`,
       ],
     },
