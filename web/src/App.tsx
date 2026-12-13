@@ -68,6 +68,85 @@ function resolveLegalDocFromLocation(): LegalDocId | null {
   return null;
 }
 
+interface PendingRipTxRecord {
+  txHash: string;
+  machineId: "spark" | "nova" | "sovereign";
+  quantity: 1 | 3 | 5;
+  wallet: string;
+  turboAutoBuyback: boolean;
+  createdAt: number;
+}
+
+const PENDING_RIP_TTL_MS = 24 * 60 * 60 * 1000;
+
+function pendingRipStorageKey(networkId: string, wallet: string): string {
+  return `sealpack_pending_rip_tx:${networkId}:${wallet.trim().toLowerCase()}`;
+}
+
+function readPendingRipTx(networkId: string, wallet: string): PendingRipTxRecord | null {
+  if (typeof window === "undefined" || !wallet) return null;
+  try {
+    const raw = window.localStorage.getItem(pendingRipStorageKey(networkId, wallet));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingRipTxRecord>;
+    if (
+      !parsed ||
+      typeof parsed.txHash !== "string" ||
+      !parsed.txHash ||
+      typeof parsed.machineId !== "string" ||
+      typeof parsed.createdAt !== "number"
+    ) {
+      window.localStorage.removeItem(pendingRipStorageKey(networkId, wallet));
+      return null;
+    }
+    if (Date.now() - parsed.createdAt > PENDING_RIP_TTL_MS) {
+      window.localStorage.removeItem(pendingRipStorageKey(networkId, wallet));
+      return null;
+    }
+    const qty = parsed.quantity === 3 || parsed.quantity === 5 ? parsed.quantity : 1;
+    return {
+      txHash: parsed.txHash,
+      machineId:
+        parsed.machineId === "nova" || parsed.machineId === "sovereign"
+          ? parsed.machineId
+          : "spark",
+      quantity: qty,
+      wallet: String(parsed.wallet || wallet),
+      turboAutoBuyback: Boolean(parsed.turboAutoBuyback),
+      createdAt: parsed.createdAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePendingRipTx(networkId: string, record: PendingRipTxRecord): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      pendingRipStorageKey(networkId, record.wallet),
+      JSON.stringify(record),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearPendingRipTx(networkId: string, wallet: string): void {
+  if (typeof window === "undefined" || !wallet) return;
+  try {
+    window.localStorage.removeItem(pendingRipStorageKey(networkId, wallet));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isTerminalRipClientError(err: unknown): boolean {
+  if (!(err instanceof ApiRequestError)) return false;
+  if (err.status === 401 || err.status === 429 || err.status >= 500) return false;
+  return err.status >= 400 && err.status < 500 && /already redeemed|not confirmed|mismatch|invalid|replay rejected/i.test(err.message);
+}
+
 export function App() {
   const { activeNetwork, networkConfig, isMainnet, refreshRuntimeConfig } = useNetwork();
   const [activeModule, setActiveModule] = useState<ModuleId>("gacha");
@@ -960,6 +1039,7 @@ export function App() {
     setLandedPulls([]);
     setReelPhase("spinning");
     const toastId = toast.loading("Verifying wallet session...");
+    let submittedTxHash = "";
     try {
       await ensureWalletSession({ verifyServer: true });
       toast.loading("Confirm SealPackVaultRouter escrow tx in your wallet...", { id: toastId });
@@ -971,7 +1051,16 @@ export function App() {
         totalCostUsdc: totalCost,
         fallbackTreasury: treasury.treasuryAddress,
       });
-      toast.loading("Confirming on Arc Testnet (~0.5s)...", { id: toastId });
+      submittedTxHash = txHash;
+      writePendingRipTx(activeNetwork, {
+        txHash,
+        machineId: selectedMachine.config.id,
+        quantity: packQuantity,
+        wallet: walletAddress,
+        turboAutoBuyback: turboMode,
+        createdAt: Date.now(),
+      });
+      toast.loading(`Confirming on ${networkConfig.arc.chainName}...`, { id: toastId });
       const res = await submitPaidActionWithAuthRetry(() =>
         api.ripPack({
           machineId: selectedMachine.config.id,
@@ -979,8 +1068,10 @@ export function App() {
           txHash,
           quantity: packQuantity,
           turboAutoBuyback: turboMode,
+          allowIdempotentRecovery: true,
         }),
       );
+      clearPendingRipTx(activeNetwork, walletAddress);
       const pulledList = res.pulls?.length ? res.pulls : [res.pull];
       const topCard = res.bestPull || pulledList[pulledList.length - 1];
       setLandedPulls(pulledList);
@@ -1000,12 +1091,90 @@ export function App() {
       );
       void refreshAll();
     } catch (err) {
+      if (submittedTxHash && isTerminalRipClientError(err)) {
+        clearPendingRipTx(activeNetwork, walletAddress);
+      }
       setReelPhase("idle");
       const msg = friendlyError(err, "Pack rip failed");
       setRipError(msg);
       toast.error(msg, { id: toastId });
     }
   };
+
+  const pendingRecoveryInFlightRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isConnected || !walletAddress || isPromoSession || initialLoading || machines.length === 0) {
+      return;
+    }
+    if (reelPhase !== "idle") return;
+    const pending = readPendingRipTx(activeNetwork, walletAddress);
+    if (!pending) return;
+
+    const recoveryKey = `${activeNetwork}:${walletAddress.toLowerCase()}:${pending.txHash.toLowerCase()}`;
+    if (pendingRecoveryInFlightRef.current === recoveryKey) return;
+    pendingRecoveryInFlightRef.current = recoveryKey;
+
+    let cancelled = false;
+    const toastId = toast.loading("Recovering pending Arc pack transaction...");
+    void (async () => {
+      try {
+        const res = await submitPaidActionWithAuthRetry(() =>
+          api.ripPack({
+            machineId: pending.machineId,
+            playerWallet: walletAddress,
+            txHash: pending.txHash,
+            quantity: pending.quantity,
+            turboAutoBuyback: pending.turboAutoBuyback,
+            allowIdempotentRecovery: true,
+          }),
+        );
+        clearPendingRipTx(activeNetwork, walletAddress);
+        if (cancelled) return;
+        const pulledList = res.pulls?.length ? res.pulls : [res.pull];
+        const topCard = res.bestPull || pulledList[pulledList.length - 1];
+        setSelectedMachineId(pending.machineId);
+        setLandedPulls(pulledList);
+        setReelPhase("landing");
+        toast.success(
+          res.recovered
+            ? `Recovered pending pull: ${topCard.card.name}`
+            : `Completed pending pull: ${topCard.card.name}`,
+          {
+            id: toastId,
+            description: `Slot #${topCard.slotIndex + 1} · FMV $${topCard.card.fmvUsdc.toFixed(2)} · Arc Block #${topCard.arcPayment.blockNumber}`,
+            action: {
+              label: "Inspect Proof",
+              onClick: () => setProofPullId(topCard.pullId),
+            },
+          },
+        );
+        void refreshAll();
+      } catch (err) {
+        if (isTerminalRipClientError(err)) {
+          clearPendingRipTx(activeNetwork, walletAddress);
+        }
+        toast.dismiss(toastId);
+      } finally {
+        if (pendingRecoveryInFlightRef.current === recoveryKey) {
+          pendingRecoveryInFlightRef.current = null;
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeNetwork,
+    initialLoading,
+    isConnected,
+    isPromoSession,
+    machines.length,
+    reelPhase,
+    refreshAll,
+    submitPaidActionWithAuthRetry,
+    walletAddress,
+  ]);
 
   const handleRipSponsored = async () => {
     if (!selectedMachine) return;

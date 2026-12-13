@@ -378,6 +378,11 @@ export function useSealPackWallet() {
       fallbackTreasury: string;
     }): Promise<string> => {
       if (!targetVaultRouter || !/^0x[0-9a-fA-F]{40}$/.test(targetVaultRouter)) {
+        if (networkConfig.isMainnet) {
+          throw new Error(
+            "Mainnet VaultRouter contract is not configured; unescrowed direct transfers are disabled on Mainnet.",
+          );
+        }
         return sendArcUsdc(params.fallbackTreasury, params.amountUsdc);
       }
       if (!isRealWalletConnected || !wagmiAddress) {

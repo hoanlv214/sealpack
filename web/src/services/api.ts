@@ -95,7 +95,8 @@ export type OwnershipState =
   | "BOUGHT_BACK"
   | "WITHDRAW_PENDING"
   | "WITHDRAWN"
-  | "TRADE_PENDING";
+  | "TRADE_PENDING"
+  | "FROZEN";
 
 export interface PullRecord {
   pullId: string;
@@ -449,6 +450,7 @@ export const api = {
     quantity?: 1 | 3 | 5;
     turboAutoBuyback?: boolean;
     demoSponsored?: boolean;
+    allowIdempotentRecovery?: boolean;
   }) =>
     reqJson<{
       ok: boolean;
@@ -456,6 +458,7 @@ export const api = {
       pulls: PullRecord[];
       bestPull: PullRecord;
       machineStats: MachineSummary["stats"];
+      recovered?: boolean;
     }>("/api/packs/rip", {
       method: "POST",
       body: JSON.stringify(body),
@@ -643,6 +646,11 @@ export const api = {
     reqJson<{ ok: boolean; battle: BattleDetail }>(`/api/battles/${encodeURIComponent(battleId)}/fill-bots`, {
       method: "POST",
       body: JSON.stringify({}),
+    }),
+  cancelBattle: (battleId: string, actorWallet?: string) =>
+    reqJson<{ ok: boolean; battle: BattleDetail }>(`/api/battles/${encodeURIComponent(battleId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify(actorWallet ? { actorWallet } : {}),
     }),
   getLeaderboard: (params?: {
     sortBy?: LeaderboardSortBy;
@@ -930,7 +938,7 @@ export interface CardInstanceDetail {
   buybackExpiresAt: string;
   initialOwnerWallet: string;
   currentOwnerWallet: string | null;
-  ownershipState: "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" | "WITHDRAW_PENDING" | "WITHDRAWN" | "TRADE_PENDING";
+  ownershipState: OwnershipState;
   isDemoSponsored?: boolean;
   fundingSource?: CardFundingSource;
   mintStatus: "NONE" | "MINT_PENDING" | "MINTED_ONCHAIN";

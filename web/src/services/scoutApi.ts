@@ -1,4 +1,5 @@
 import { apiUrl, getActiveNetworkId } from "../config/networkConfig";
+import { getStoredAuthSession } from "./api";
 
 export type ScoutMachineId = "spark" | "nova" | "sovereign";
 
@@ -183,6 +184,9 @@ export async function streamScoutChat(
       "Content-Type": "application/json",
       Accept: "text/event-stream",
       "X-SealPack-Network": getActiveNetworkId(),
+      ...(getStoredAuthSession()?.token
+        ? { Authorization: `Bearer ${getStoredAuthSession()!.token}` }
+        : {}),
     },
     body: JSON.stringify(params),
     signal,
