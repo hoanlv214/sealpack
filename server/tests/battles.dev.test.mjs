@@ -403,7 +403,7 @@ describe("SealPack P1 Pack Battles & Leaderboard DEV Neon Suite", () => {
       machineId: "spark",
       mode: "3P",
       winRule: "LOWEST_FMV",
-      packsPerPlayer: 2,
+      packsPerPlayer: 3,
       playerWallet: wA,
       txHash: randHex(32),
       fillWithBot: false,
@@ -413,7 +413,7 @@ describe("SealPack P1 Pack Battles & Leaderboard DEV Neon Suite", () => {
     const settled = await store.fillBattleBots(lobby.battleId);
     assert.equal(settled.status, "SETTLED");
     assert.equal(settled.participants.length, 3);
-    assert.equal(settled.rounds.length, 6);
+    assert.equal(settled.rounds.length, 9);
     assert.equal(settled.participants[1].isBot, true);
     assert.equal(settled.participants[2].isBot, true);
 

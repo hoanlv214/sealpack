@@ -4,7 +4,7 @@ import type http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { getNetworkConfig, type NetworkId, type NetworkRuntimeConfig } from "../src/config.js";
+import { getNetworkConfig, toPublicNetworkConfig, type NetworkId, type NetworkRuntimeConfig } from "../src/config.js";
 import { createApp, type NetworkRuntimeContext } from "../src/index.js";
 import type { ArcPaymentProof, ArcPayoutReceipt, ArcTreasuryInfo, IArcUsdcService } from "../src/services/arcUsdc.js";
 import type { IArcSlabNftService, SlabContractInfo } from "../src/services/arcSlabNft.js";
@@ -92,6 +92,13 @@ function makeIsolatedNetworkContext(
     },
     morse: {
       ...baseCfg.morse,
+      network: networkId,
+      aggregatorUrl:
+        networkId === "mainnet"
+          ? "https://aggregator.walrus-mainnet.walrus.space"
+          : "https://aggregator.walrus-testnet.walrus.space",
+      suiExplorerUrl:
+        networkId === "mainnet" ? "https://suiscan.xyz/mainnet" : "https://suiscan.xyz/testnet",
       privateKey: "",
     },
     storage: {
@@ -386,7 +393,9 @@ describe("Parallel Dual-Network Configuration & Isolation", () => {
       expect(cfgJson.defaultNetwork).toBe("testnet");
       expect(cfgJson.networks.testnet.arc.chainId).toBe(5042002);
       expect(cfgJson.networks.testnet.arc.faucetUrl).toBe("https://faucet.circle.com");
-      expect(cfgJson.networks.testnet.walrus.network).toBe("testnet");
+      expect(cfgJson.networks.testnet.walrus.network).toBe(
+        getNetworkConfig("testnet").morse.network,
+      );
       expect(cfgJson.networks.mainnet.arc.chainId).toBe(5042);
       expect(cfgJson.networks.mainnet.arc.faucetUrl).toBeNull();
       expect(cfgJson.networks.mainnet.walrus.network).toBe("mainnet");
@@ -472,6 +481,108 @@ describe("Parallel Dual-Network Configuration & Isolation", () => {
     } finally {
       server.close();
       await testnetCtx.store.close();
+      await mainnetCtx.store.close();
+    }
+  });
+
+  it("supports hybrid Arc Testnet (5042002) + Walrus Mainnet in /api/config and /api/health", async () => {
+    const testPath = makeTempStatePath("testnet");
+    const mainPath = makeTempStatePath("mainnet");
+    tempFiles.push(testPath, mainPath);
+
+    const baseCtx = makeIsolatedNetworkContext("testnet", testPath, true);
+    const hybridCfg: NetworkRuntimeConfig = {
+      ...baseCtx.config,
+      displayName: "Arc Testnet + Walrus Mainnet",
+      morse: {
+        ...baseCtx.config.morse,
+        network: "mainnet",
+        publicationSlug: "sealpack-gacha-vault-mainnet",
+        publicationId: "0xmockpub_walrus_mainnet",
+        publisherCapId: "0xmockcap_walrus_mainnet",
+        aggregatorUrl: "https://aggregator.walrus-mainnet.walrus.space",
+        suiExplorerUrl: "https://suiscan.xyz/mainnet",
+      },
+    };
+    const hybridMorse: IMorseWalrusService = {
+      ...baseCtx.morse,
+      async getStatus(): Promise<MorseStatus> {
+        return {
+          network: "mainnet",
+          rpcUrl: "https://fullnode.mainnet.sui.io:443",
+          rpcConnected: true,
+          chainIdentifier: "mainnet-chain",
+          sdkVersion: "0.11.0",
+          morsePackageId: "0x4fc7af5d1e19f96e5fab4e677948214eec35e238b252a106c7d5036dcebdcae2",
+          aggregatorUrl: hybridCfg.morse.aggregatorUrl,
+          suiExplorerUrl: hybridCfg.morse.suiExplorerUrl,
+          publicationSlug: hybridCfg.morse.publicationSlug,
+          publicationId: hybridCfg.morse.publicationId,
+          publisherCapId: hybridCfg.morse.publisherCapId,
+          suiAddress: "0x0a82b5c413e7727449f1753858ade5520de060352d6fe15b94c607c29d6424ee",
+          suiBalanceMist: "6000000000",
+          walBalance: "0",
+          collections: ["pack-pools", "pack-pulls", "grail-vaults"],
+          liveReady: false,
+        };
+      },
+    };
+    const hybridStore = new SealPackStore({
+      arc: baseCtx.arc,
+      morse: hybridMorse,
+      slabNft: baseCtx.slabNft,
+      stateFilePath: testPath,
+      networkConfig: hybridCfg,
+      disableOutboxTimer: true,
+    });
+    const hybridCtx: NetworkRuntimeContext = {
+      ...baseCtx,
+      config: hybridCfg,
+      morse: hybridMorse,
+      store: hybridStore,
+      walletAuth: new WalletAuthService(() => hybridStore.getRawPool(), hybridCfg.arc.chainId),
+      geminiScout: new GeminiScoutService({ store: hybridStore }),
+    };
+    const mainnetCtx = makeIsolatedNetworkContext("mainnet", mainPath, false);
+
+    const { app } = createApp({
+      requireWalletAuth: false,
+      defaultNetwork: "testnet",
+      networkContexts: {
+        testnet: hybridCtx,
+        mainnet: mainnetCtx,
+      },
+    });
+
+    const server = await new Promise<http.Server>((resolveSrv) => {
+      const s = app.listen(0, "127.0.0.1", () => resolveSrv(s));
+    });
+
+    try {
+      const pubHybrid = toPublicNetworkConfig(hybridCfg);
+      expect(pubHybrid.displayName).toBe("Arc Testnet + Walrus Mainnet");
+      expect(pubHybrid.arc.chainId).toBe(5042002);
+      expect(pubHybrid.walrus.network).toBe("mainnet");
+      expect(pubHybrid.walrus.aggregatorUrl).toBe("https://aggregator.walrus-mainnet.walrus.space");
+
+      const addr = server.address() as AddressInfo;
+      const cfgRes = await loopbackRequest({ port: addr.port, path: "/api/config" });
+      expect(cfgRes.status).toBe(200);
+      const cfgJson = JSON.parse(cfgRes.text) as Record<string, any>;
+      expect(cfgJson.networks.testnet.arc.chainId).toBe(5042002);
+
+      const healthRes = await loopbackRequest({
+        port: addr.port,
+        path: "/api/health",
+        headers: { "X-SealPack-Network": "testnet" },
+      });
+      expect(healthRes.status).toBe(200);
+      const healthJson = JSON.parse(healthRes.text) as Record<string, any>;
+      expect(healthJson.treasury.chainId).toBe(5042002);
+      expect(healthJson.morse.network).toBe("mainnet");
+    } finally {
+      server.close();
+      await hybridStore.close();
       await mainnetCtx.store.close();
     }
   });
