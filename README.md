@@ -11,7 +11,7 @@
   <a href="docs/API.md"><strong>API Reference</strong></a>
 </p>
 
-**SealPack** is a provably fair digital trading-card gacha, battle arena, and collector exchange powered by **Arc Testnet** (USDC + custodial ERC-721 slabs) and **Walrus Testnet via Morse** (pre-sealed commitment storage & reveal proofs).
+**SealPack** is a provably fair digital trading-card gacha, battle arena, and collector exchange powered by **Arc Testnet** (unified USDC escrow + custodial ERC-721 slabs) and **Walrus Mainnet via Morse** (pre-sealed commitment storage & reveal proofs).
 
 Every 100-slot pack pool and Crowd-Funded Grail Vault crate is shuffled, salted, commitment-hashed, and Seal-encrypted on Walrus (`rev 0`) **before** any pack is purchased. Cards are revealed and anchored (`rev 1`) only after verified Arc settlement, backed by a PostgreSQL transactional ledger + outbox worker with fail-closed economic isolation.
 
@@ -34,7 +34,7 @@ Every 100-slot pack pool and Crowd-Funded Grail Vault crate is shuffled, salted,
 
 ---
 
-## Live Testnet Artifacts (Arc + Walrus via Morse)
+## Live Artifacts (Arc Testnet + Walrus Mainnet via Morse)
 
 | Artifact | Network / Target | Identifier / Address |
 | :--- | :--- | :--- |
@@ -42,9 +42,12 @@ Every 100-slot pack pool and Crowd-Funded Grail Vault crate is shuffled, salted,
 | **SealPackVaultRouter (Escrow + Buyback)** | Arc Testnet | `0xe0c656c83c4e194121ac7379ddb6ab5beff981e1` |
 | **SealPackSlab ERC-721 (Audited)** | Arc Testnet | `0x05b312154c4763e46934fb1e1e2449833dea5d8f` |
 | **SealPack Relayer / Vault Custodian** | Arc Testnet | `0xf5987818EBBEe812EB730B6a395d66e664412cf5` |
-| **Morse dCMS Publication (`sealpack-gacha-vault`)** | Sui Testnet + Walrus Testnet | `0x8079f1410895dbda1362ae01ddd97527617d8e43144cd013e90c9b029d813286` |
-| **Morse Entry `#2` (`Nova Pack Pool`)** | Walrus Testnet Blob | `BblmamMd3vKiZQAHqcDSPOAtOhyvGjceJnCEXrmieGg` |
-| **Morse Entry `#3` (`Sovereign Pack Pool`)** | Walrus Testnet Blob | `QEEwwE80K3jlwzw9PJt7_T7JIEZo_4w3sfG6zsABATA` |
+| **Morse dCMS Mainnet Publication (`sealpack-gacha-vault-mainnet`)** | Sui Mainnet + Walrus Mainnet | `0x4f2e35dbf5cfad86f4be9b8135237a067a8be1b8eb8b1b0c743561f5acbcafdc` |
+| **Morse `pack-pools` `#0` (`Nova Pack Pool`)** | Walrus Mainnet Blob | `CX8xp-Mep-Sy1KgJVElFFAbIFn7bRPWbsyYcLziXlnI` |
+| **Morse `pack-pools` `#1` (`Sovereign Pack Pool`)** | Walrus Mainnet Blob | `ur17fA8vSvjn93w73TISQKT82ZqSNwV7PotX82bdmaI` |
+| **Morse `pack-pools` `#2` (`Spark Pack Pool`)** | Walrus Mainnet Blob | `36fbk9jk5H9L4fsCaZHMkDrrLgGcsFifZyjVK3mZUZY` |
+| **Morse `grail-vaults` `#0` (`Active Grail Vault Crate`)** | Walrus Mainnet Blob | `kb5rIxjj99gKJBWnIsuCjAoJpVPExRAsteYSw8v00eU` |
+| **Morse `pack-pulls` `#6` / `#7` / `#8` (Live Reveal & Buyback Proofs)** | Walrus Mainnet Blobs | `Q8N3jgenkseFroYUP9uO0QtD7a2fdrQV80e0x6wRt8Q` · `g774v5aiS8MYrepuzUbyQBJDAUgu4jTF1pxjMJ0YZQE` · `9-8Dddc7WSZsTp3P6u1Zot1HfQ8Qm3jpEee84rwlAD8` |
 
 ---
 
@@ -58,7 +61,7 @@ flowchart LR
   Store --> Repo["PostgresRepository / JsonFileRepository"]
   Repo --> PG["Neon PostgreSQL Ledger & Outbox"]
   Outbox["OutboxWorker (Transactional Async)"] --> PG
-  Outbox -->|"Publish / Reveal + SHA-256"| Walrus["Walrus Testnet via Morse SDK"]
+  Outbox -->|"Publish / Reveal + SHA-256"| Walrus["Walrus Mainnet via Morse SDK"]
   Outbox -->|"ERC-721 Mint / Burn / Payout Reconcile"| Arc["Arc Testnet RPC (USDC + SealPackSlab)"]
   API --> Scout["GeminiScoutService (Read-Only SSE Tools)"] --> Gemini["Google Gemini Interactions API"]
 ```
