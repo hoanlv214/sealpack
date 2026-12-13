@@ -60,6 +60,10 @@ services:
         value: "0x05f2725a570608ad692d930256d9e16ecd4bc62bef7de102e411a29e97069afb"
       - key: MORSE_MAINNET_DEFAULT_EPOCHS
         value: "1"
+      - key: MORSE_MAINNET_UPLOAD_RELAY_URL
+        value: https://upload-relay.mainnet.walrus.space
+      - key: MORSE_MAINNET_WRITE_TIMEOUT_MS
+        value: "60000"
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL

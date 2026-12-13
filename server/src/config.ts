@@ -275,6 +275,15 @@ function envFirst(...names: string[]): string {
   return "";
 }
 
+const DEFAULT_MAINNET_UPLOAD_RELAY_URL = "https://upload-relay.mainnet.walrus.space";
+
+function resolveMainnetUploadRelayUrl(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return DEFAULT_MAINNET_UPLOAD_RELAY_URL;
+  if (/^(none|false|disabled)$/i.test(clean)) return "";
+  return clean.replace(/\/$/, "");
+}
+
 function buildRpcList(rawPrimary: string, rawExtras: string, presetRpcs: string[]): string[] {
   const combined = [
     rawPrimary,
@@ -330,7 +339,9 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
             (envFirst("MORSE_MAINNET_ALLOW_PUBLIC_ANCHOR") || "true").toLowerCase() !== "false",
           anchorFreeTrades:
             (envFirst("MORSE_MAINNET_ANCHOR_TRADES") || "false").toLowerCase() === "true",
-          uploadRelayUrl: envFirst("MORSE_MAINNET_UPLOAD_RELAY_URL", "MORSE_UPLOAD_RELAY_URL"),
+          uploadRelayUrl: resolveMainnetUploadRelayUrl(
+            envFirst("MORSE_MAINNET_UPLOAD_RELAY_URL", "MORSE_UPLOAD_RELAY_URL"),
+          ),
           uploadRelayMaxTipMist: Math.max(
             0,
             Number(
@@ -340,8 +351,8 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
           ),
           writeTimeoutMs: Math.max(
             5_000,
-            Number(envFirst("MORSE_MAINNET_WRITE_TIMEOUT_MS", "MORSE_WRITE_TIMEOUT_MS") || 30_000) ||
-              30_000,
+            Number(envFirst("MORSE_MAINNET_WRITE_TIMEOUT_MS", "MORSE_WRITE_TIMEOUT_MS") || 60_000) ||
+              60_000,
           ),
           sealApiKey: envFirst("MORSE_MAINNET_SEAL_API_KEY", "MORSE_SEAL_API_KEY"),
           sealApiKeyName:
@@ -506,12 +517,12 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
       allowPublicAnchor: mainnetAllowAnchor,
       anchorFreeTrades:
         (envFirst("MORSE_MAINNET_ANCHOR_TRADES") || "false").toLowerCase() === "true",
-      uploadRelayUrl: envFirst("MORSE_MAINNET_UPLOAD_RELAY_URL"),
+      uploadRelayUrl: resolveMainnetUploadRelayUrl(envFirst("MORSE_MAINNET_UPLOAD_RELAY_URL")),
       uploadRelayMaxTipMist:
         Math.max(0, Number(envFirst("MORSE_MAINNET_UPLOAD_RELAY_MAX_TIP_MIST") || 10_000_000) || 10_000_000),
       writeTimeoutMs: Math.max(
         5_000,
-        Number(envFirst("MORSE_MAINNET_WRITE_TIMEOUT_MS", "MORSE_WRITE_TIMEOUT_MS") || 30_000) || 30_000,
+        Number(envFirst("MORSE_MAINNET_WRITE_TIMEOUT_MS", "MORSE_WRITE_TIMEOUT_MS") || 60_000) || 60_000,
       ),
       sealApiKey: envFirst("MORSE_MAINNET_SEAL_API_KEY"),
       sealApiKeyName: envFirst("MORSE_MAINNET_SEAL_API_KEY_NAME") || "X-API-Key",
