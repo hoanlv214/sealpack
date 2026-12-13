@@ -16,12 +16,16 @@ services:
         value: "1"
       - key: SEALPACK_DEFAULT_NETWORK
         value: testnet
+      - key: SEALPACK_WALRUS_NETWORK
+        value: mainnet
       - key: SEALPACK_MAINNET_ENABLED
         value: "false"
       - key: REQUIRE_WALLET_AUTH
         value: "true"
       - key: ALLOW_PUBLIC_SPONSORED_DEMO
         value: "false"
+      - key: DECK_DUEL_OFFER_SECRET
+        sync: false
       - key: TESTNET_PROMO_CODES
         sync: false
       - key: SEALPACK_ADMIN_WALLETS
@@ -40,12 +44,22 @@ services:
         value: "0xe0c656c83c4e194121ac7379ddb6ab5beff981e1"
       - key: ARC_TESTNET_SLAB_ERC721_CONTRACT
         value: "0x05b312154c4763e46934fb1e1e2449833dea5d8f"
+      - key: MORSE_NETWORK
+        value: mainnet
       - key: MORSE_TESTNET_PRIVATE_KEY
         sync: false
       - key: MORSE_TESTNET_PUBLICATION_ID
         sync: false
       - key: MORSE_TESTNET_PUBLISHER_CAP_ID
         sync: false
+      - key: MORSE_MAINNET_PUBLICATION_SLUG
+        value: sealpack-gacha-vault-mainnet
+      - key: MORSE_MAINNET_PUBLICATION_ID
+        value: "0x4f2e35dbf5cfad86f4be9b8135237a067a8be1b8eb8b1b0c743561f5acbcafdc"
+      - key: MORSE_MAINNET_PUBLISHER_CAP_ID
+        value: "0x05f2725a570608ad692d930256d9e16ecd4bc62bef7de102e411a29e97069afb"
+      - key: MORSE_MAINNET_DEFAULT_EPOCHS
+        value: "1"
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL

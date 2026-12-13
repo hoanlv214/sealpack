@@ -13,3 +13,4 @@ playwright-report/
 .arc-studio/
 server/contracts/audited/contracts/out/
 server/contracts/audited/contracts/test-integration/last-run.log
+*promo-codes*.txt

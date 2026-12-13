@@ -68,7 +68,7 @@ export const TERMS_OF_USE_DOC: LegalDocumentSpec = {
       title: "Acceptance of Terms & Testnet Status",
       paragraphs: [
         `These Terms of Use ("Terms") form a binding agreement between you ("Collector", "you") and ${LEGAL_META.operatorName} ("SealPack", "we", "us") governing your access to ${LEGAL_META.websiteUrl}, its web interface, APIs, smart contract integrations, and related tools (collectively, the "Platform").`,
-        "SealPack currently operates primarily on Arc Testnet (Chain ID 5042002) and Walrus Testnet via Morse. Testnet USDC, testnet ERC-721 slabs, Daily Free Capsules, Promo Pass pulls, and Sponsored Demo credits are provided strictly for testing, demonstration, and entertainment purposes and carry no guaranteed real-world monetary value.",
+        "SealPack currently operates primarily on Arc Testnet (Chain ID 5042002) with Walrus decentralized commitment storage via Morse. Testnet USDC, testnet ERC-721 slabs, Daily Free Capsules, Promo Pass pulls, and Sponsored Demo credits are provided strictly for testing, demonstration, and entertainment purposes and carry no guaranteed real-world monetary value.",
         "Arc Mainnet (Chain ID 5042) and Walrus Mainnet integrations remain gated behind security audits and explicit activation controls (SEALPACK_MAINNET_ENABLED). When Mainnet is enabled, any live USDC settlement or on-chain slab activity on Mainnet is subject to these Terms in full.",
       ],
       callout: {

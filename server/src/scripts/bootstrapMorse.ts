@@ -19,8 +19,9 @@ console.log(
 const result = await service.bootstrapPublication();
 console.log("Bootstrapped Publication:", JSON.stringify(result, null, 2));
 
-const pubEnvKey = netCfg.isMainnet ? "MORSE_MAINNET_PUBLICATION_ID" : "MORSE_PUBLICATION_ID";
-const capEnvKey = netCfg.isMainnet ? "MORSE_MAINNET_PUBLISHER_CAP_ID" : "MORSE_PUBLISHER_CAP_ID";
+const isMorseMainnet = netCfg.morse.network === "mainnet";
+const pubEnvKey = isMorseMainnet ? "MORSE_MAINNET_PUBLICATION_ID" : "MORSE_PUBLICATION_ID";
+const capEnvKey = isMorseMainnet ? "MORSE_MAINNET_PUBLISHER_CAP_ID" : "MORSE_PUBLISHER_CAP_ID";
 const envPath = resolve(REPO_ROOT, ".env");
 if (existsSync(envPath)) {
   const lines = readFileSync(envPath, "utf8").split(/\r?\n/);

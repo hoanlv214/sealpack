@@ -129,6 +129,7 @@ export interface NetworkRuntimeConfig {
     treasuryPrivateKey: string;
     slabContractAddress: string;
     vaultRouterContractAddress: string;
+    maxSingleBuybackUsdc: number;
     allowPublicSponsoredDemo: boolean;
     promoPassCodes: PromoCodeConfig[];
     adminWallets: string[];
@@ -142,8 +143,10 @@ export interface NetworkRuntimeConfig {
     publisherCapId: string;
     defaultEpochs: number;
     allowPublicAnchor: boolean;
+    anchorFreeTrades: boolean;
     uploadRelayUrl: string;
     uploadRelayMaxTipMist: number;
+    writeTimeoutMs: number;
     sealApiKey: string;
     sealApiKeyName: string;
     aggregatorUrl: string;
@@ -219,6 +222,9 @@ const NETWORK_PRESETS: Record<
     aggregatorUrl: string;
     suiExplorerUrl: string;
     defaultEpochs: number;
+    morsePublicationSlug: string;
+    morsePublicationId: string;
+    morsePublisherCapId: string;
   }
 > = {
   testnet: {
@@ -235,6 +241,9 @@ const NETWORK_PRESETS: Record<
     aggregatorUrl: "https://aggregator.walrus-testnet.walrus.space",
     suiExplorerUrl: "https://suiscan.xyz/testnet",
     defaultEpochs: 3,
+    morsePublicationSlug: "sealpack-gacha-vault",
+    morsePublicationId: "0x8079f1410895dbda1362ae01ddd97527617d8e43144cd013e90c9b029d813286",
+    morsePublisherCapId: "0x00455f174726759caf37dd6d62d098f36f93da42424c21b85a2882318a32a16d",
   },
   mainnet: {
     label: "Mainnet",
@@ -249,7 +258,10 @@ const NETWORK_PRESETS: Record<
     vaultRouterContractAddress: "",
     aggregatorUrl: "https://aggregator.walrus-mainnet.walrus.space",
     suiExplorerUrl: "https://suiscan.xyz/mainnet",
-    defaultEpochs: 1,
+    defaultEpochs: 5,
+    morsePublicationSlug: "sealpack-gacha-vault-mainnet",
+    morsePublicationId: "0x4f2e35dbf5cfad86f4be9b8135237a067a8be1b8eb8b1b0c743561f5acbcafdc",
+    morsePublisherCapId: "0x05f2725a570608ad692d930256d9e16ecd4bc62bef7de102e411a29e97069afb",
   },
 };
 
@@ -292,19 +304,112 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
     );
     const allowPublicSponsoredDemo =
       (envFirst("ALLOW_PUBLIC_SPONSORED_DEMO") || "false").toLowerCase() === "true";
-    const allowPublicAnchor =
-      (envFirst("MORSE_TESTNET_ALLOW_PUBLIC_ANCHOR", "MORSE_ALLOW_PUBLIC_TESTNET_ANCHOR") || "true").toLowerCase() !==
-      "false";
-    const defaultEpochs = Math.max(
-      1,
-      Number(envFirst("MORSE_TESTNET_DEFAULT_EPOCHS", "MORSE_DEFAULT_EPOCHS") || preset.defaultEpochs) ||
-        preset.defaultEpochs,
+    const testnetMorseNetwork = parseNetworkId(
+      envFirst("SEALPACK_WALRUS_NETWORK", "MORSE_TESTNET_NETWORK", "MORSE_NETWORK"),
+      "testnet",
     );
+    const useMainnetWalrus = testnetMorseNetwork === "mainnet";
+    const morsePreset = NETWORK_PRESETS[testnetMorseNetwork];
+
+    const morseConfigForTestnet: NetworkRuntimeConfig["morse"] = useMainnetWalrus
+      ? {
+          network: "mainnet",
+          suiRpcUrl: envFirst("MORSE_MAINNET_SUI_RPC_URL", "MORSE_SUI_RPC_URL"),
+          privateKey: envFirst("MORSE_MAINNET_PRIVATE_KEY", "MORSE_TESTNET_PRIVATE_KEY", "MORSE_PRIVATE_KEY"),
+          publicationSlug:
+            envFirst("MORSE_MAINNET_PUBLICATION_SLUG") || morsePreset.morsePublicationSlug,
+          publicationId:
+            envFirst("MORSE_MAINNET_PUBLICATION_ID") || morsePreset.morsePublicationId,
+          publisherCapId:
+            envFirst("MORSE_MAINNET_PUBLISHER_CAP_ID") || morsePreset.morsePublisherCapId,
+          defaultEpochs: Math.max(
+            1,
+            Number(envFirst("MORSE_MAINNET_DEFAULT_EPOCHS") || 1) || 1,
+          ),
+          allowPublicAnchor:
+            (envFirst("MORSE_MAINNET_ALLOW_PUBLIC_ANCHOR") || "true").toLowerCase() !== "false",
+          anchorFreeTrades:
+            (envFirst("MORSE_MAINNET_ANCHOR_TRADES") || "false").toLowerCase() === "true",
+          uploadRelayUrl: envFirst("MORSE_MAINNET_UPLOAD_RELAY_URL", "MORSE_UPLOAD_RELAY_URL"),
+          uploadRelayMaxTipMist: Math.max(
+            0,
+            Number(
+              envFirst("MORSE_MAINNET_UPLOAD_RELAY_MAX_TIP_MIST", "MORSE_UPLOAD_RELAY_MAX_TIP_MIST") ||
+                10_000_000,
+            ) || 10_000_000,
+          ),
+          writeTimeoutMs: Math.max(
+            5_000,
+            Number(envFirst("MORSE_MAINNET_WRITE_TIMEOUT_MS", "MORSE_WRITE_TIMEOUT_MS") || 30_000) ||
+              30_000,
+          ),
+          sealApiKey: envFirst("MORSE_MAINNET_SEAL_API_KEY", "MORSE_SEAL_API_KEY"),
+          sealApiKeyName:
+            envFirst("MORSE_MAINNET_SEAL_API_KEY_NAME", "MORSE_SEAL_API_KEY_NAME") || "X-API-Key",
+          aggregatorUrl: (envFirst("WALRUS_MAINNET_AGGREGATOR_URL") || morsePreset.aggregatorUrl).replace(
+            /\/$/,
+            "",
+          ),
+          suiExplorerUrl: (envFirst("SUI_MAINNET_EXPLORER_URL") || morsePreset.suiExplorerUrl).replace(
+            /\/$/,
+            "",
+          ),
+          collections,
+        }
+      : {
+          network: "testnet",
+          suiRpcUrl: envFirst("MORSE_TESTNET_SUI_RPC_URL", "MORSE_SUI_RPC_URL"),
+          privateKey: envFirst("MORSE_TESTNET_PRIVATE_KEY", "MORSE_PRIVATE_KEY"),
+          publicationSlug:
+            envFirst("MORSE_TESTNET_PUBLICATION_SLUG", "MORSE_PUBLICATION_SLUG") ||
+            preset.morsePublicationSlug,
+          publicationId:
+            envFirst("MORSE_TESTNET_PUBLICATION_ID", "MORSE_PUBLICATION_ID") ||
+            preset.morsePublicationId,
+          publisherCapId:
+            envFirst("MORSE_TESTNET_PUBLISHER_CAP_ID", "MORSE_PUBLISHER_CAP_ID") ||
+            preset.morsePublisherCapId,
+          defaultEpochs: Math.max(
+            1,
+            Number(envFirst("MORSE_TESTNET_DEFAULT_EPOCHS", "MORSE_DEFAULT_EPOCHS") || preset.defaultEpochs) ||
+              preset.defaultEpochs,
+          ),
+          allowPublicAnchor:
+            (envFirst("MORSE_TESTNET_ALLOW_PUBLIC_ANCHOR", "MORSE_ALLOW_PUBLIC_TESTNET_ANCHOR") || "true").toLowerCase() !==
+            "false",
+          anchorFreeTrades:
+            (envFirst("MORSE_TESTNET_ANCHOR_TRADES") || "true").toLowerCase() !== "false",
+          uploadRelayUrl: envFirst("MORSE_TESTNET_UPLOAD_RELAY_URL", "MORSE_UPLOAD_RELAY_URL"),
+          uploadRelayMaxTipMist: Math.max(
+            0,
+            Number(
+              envFirst("MORSE_TESTNET_UPLOAD_RELAY_MAX_TIP_MIST", "MORSE_UPLOAD_RELAY_MAX_TIP_MIST") ||
+                10_000_000,
+            ) || 10_000_000,
+          ),
+          writeTimeoutMs: Math.max(
+            5_000,
+            Number(envFirst("MORSE_TESTNET_WRITE_TIMEOUT_MS", "MORSE_WRITE_TIMEOUT_MS") || 25_000) ||
+              25_000,
+          ),
+          sealApiKey: envFirst("MORSE_TESTNET_SEAL_API_KEY", "MORSE_SEAL_API_KEY"),
+          sealApiKeyName:
+            envFirst("MORSE_TESTNET_SEAL_API_KEY_NAME", "MORSE_SEAL_API_KEY_NAME") || "X-API-Key",
+          aggregatorUrl: (envFirst("WALRUS_TESTNET_AGGREGATOR_URL") || preset.aggregatorUrl).replace(
+            /\/$/,
+            "",
+          ),
+          suiExplorerUrl: (envFirst("SUI_TESTNET_EXPLORER_URL") || preset.suiExplorerUrl).replace(
+            /\/$/,
+            "",
+          ),
+          collections,
+        };
 
     return {
       id: "testnet",
       label: preset.label,
-      displayName: preset.displayName,
+      displayName: useMainnetWalrus ? "Arc Testnet + Walrus Mainnet" : preset.displayName,
       isMainnet: false,
       enabled: true,
       statusLabel: "Live",
@@ -327,6 +432,10 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
         vaultRouterContractAddress:
           envFirst("ARC_TESTNET_VAULT_ROUTER_CONTRACT", "ARC_VAULT_ROUTER_CONTRACT") ||
           preset.vaultRouterContractAddress,
+        maxSingleBuybackUsdc: Math.max(
+          1,
+          Number(envFirst("ARC_TESTNET_MAX_SINGLE_BUYBACK_USDC") || 25) || 25,
+        ),
         allowPublicSponsoredDemo,
         promoPassCodes: parsePromoPassCodes(
           envFirst("TESTNET_PROMO_CODES", "SEALPACK_TESTNET_PROMO_CODES"),
@@ -335,29 +444,7 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
           envFirst("SEALPACK_ADMIN_WALLETS", "ADMIN_WALLETS"),
         ),
       },
-      morse: {
-        network: "testnet",
-        suiRpcUrl: envFirst("MORSE_TESTNET_SUI_RPC_URL", "MORSE_SUI_RPC_URL"),
-        privateKey: envFirst("MORSE_TESTNET_PRIVATE_KEY", "MORSE_PRIVATE_KEY"),
-        publicationSlug:
-          envFirst("MORSE_TESTNET_PUBLICATION_SLUG", "MORSE_PUBLICATION_SLUG") || "sealpack-gacha-vault",
-        publicationId: envFirst("MORSE_TESTNET_PUBLICATION_ID", "MORSE_PUBLICATION_ID"),
-        publisherCapId: envFirst("MORSE_TESTNET_PUBLISHER_CAP_ID", "MORSE_PUBLISHER_CAP_ID"),
-        defaultEpochs,
-        allowPublicAnchor,
-        uploadRelayUrl: envFirst("MORSE_TESTNET_UPLOAD_RELAY_URL", "MORSE_UPLOAD_RELAY_URL"),
-        uploadRelayMaxTipMist:
-          Math.max(
-            0,
-            Number(envFirst("MORSE_TESTNET_UPLOAD_RELAY_MAX_TIP_MIST", "MORSE_UPLOAD_RELAY_MAX_TIP_MIST") || 10_000_000) ||
-              10_000_000,
-          ),
-        sealApiKey: envFirst("MORSE_TESTNET_SEAL_API_KEY", "MORSE_SEAL_API_KEY"),
-        sealApiKeyName: envFirst("MORSE_TESTNET_SEAL_API_KEY_NAME", "MORSE_SEAL_API_KEY_NAME") || "X-API-Key",
-        aggregatorUrl: (envFirst("WALRUS_TESTNET_AGGREGATOR_URL") || preset.aggregatorUrl).replace(/\/$/, ""),
-        suiExplorerUrl: (envFirst("SUI_TESTNET_EXPLORER_URL") || preset.suiExplorerUrl).replace(/\/$/, ""),
-        collections,
-      },
+      morse: morseConfigForTestnet,
       storage: {
         databaseUrl: envFirst("TESTNET_DATABASE_URL", "DATABASE_URL", "POSTGRES_URL"),
         databaseUrlUnpooled: envFirst("TESTNET_DATABASE_URL_UNPOOLED", "DATABASE_URL_UNPOOLED"),
@@ -400,6 +487,10 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
       treasuryPrivateKey: envFirst("ARC_MAINNET_TREASURY_PRIVATE_KEY"),
       slabContractAddress: envFirst("ARC_MAINNET_SLAB_ERC721_CONTRACT") || preset.slabContractAddress,
       vaultRouterContractAddress: envFirst("ARC_MAINNET_VAULT_ROUTER_CONTRACT") || preset.vaultRouterContractAddress,
+      maxSingleBuybackUsdc: Math.max(
+        1,
+        Number(envFirst("ARC_MAINNET_MAX_SINGLE_BUYBACK_USDC") || 25) || 25,
+      ),
       allowPublicSponsoredDemo: false,
       promoPassCodes: [],
       adminWallets: parseAdminWallets(envFirst("SEALPACK_MAINNET_ADMIN_WALLETS")),
@@ -408,14 +499,20 @@ function buildNetworkConfig(id: NetworkId): NetworkRuntimeConfig {
       network: "mainnet",
       suiRpcUrl: envFirst("MORSE_MAINNET_SUI_RPC_URL"),
       privateKey: envFirst("MORSE_MAINNET_PRIVATE_KEY"),
-      publicationSlug: envFirst("MORSE_MAINNET_PUBLICATION_SLUG") || "sealpack-gacha-vault-mainnet",
-      publicationId: envFirst("MORSE_MAINNET_PUBLICATION_ID"),
-      publisherCapId: envFirst("MORSE_MAINNET_PUBLISHER_CAP_ID"),
+      publicationSlug: envFirst("MORSE_MAINNET_PUBLICATION_SLUG") || preset.morsePublicationSlug,
+      publicationId: envFirst("MORSE_MAINNET_PUBLICATION_ID") || preset.morsePublicationId,
+      publisherCapId: envFirst("MORSE_MAINNET_PUBLISHER_CAP_ID") || preset.morsePublisherCapId,
       defaultEpochs: mainnetDefaultEpochs,
       allowPublicAnchor: mainnetAllowAnchor,
+      anchorFreeTrades:
+        (envFirst("MORSE_MAINNET_ANCHOR_TRADES") || "false").toLowerCase() === "true",
       uploadRelayUrl: envFirst("MORSE_MAINNET_UPLOAD_RELAY_URL"),
       uploadRelayMaxTipMist:
         Math.max(0, Number(envFirst("MORSE_MAINNET_UPLOAD_RELAY_MAX_TIP_MIST") || 10_000_000) || 10_000_000),
+      writeTimeoutMs: Math.max(
+        5_000,
+        Number(envFirst("MORSE_MAINNET_WRITE_TIMEOUT_MS", "MORSE_WRITE_TIMEOUT_MS") || 30_000) || 30_000,
+      ),
       sealApiKey: envFirst("MORSE_MAINNET_SEAL_API_KEY"),
       sealApiKeyName: envFirst("MORSE_MAINNET_SEAL_API_KEY_NAME") || "X-API-Key",
       aggregatorUrl: (envFirst("WALRUS_MAINNET_AGGREGATOR_URL") || preset.aggregatorUrl).replace(/\/$/, ""),
