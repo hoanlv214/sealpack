@@ -74,6 +74,22 @@ function buildCliCmd(network: NetworkId, pubId: string, collection: string, entr
   return `morse${netFlag} entry read ${entryId} -P ${pubId} -C ${collection}`;
 }
 
+async function withWriteTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  const safeMs = Math.max(1_000, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${safeMs}ms`)), safeMs);
+        (timer as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export class MorseWalrusService implements IMorseWalrusService {
   private readonly netCfg: NetworkRuntimeConfig;
   private writeQueue: Promise<unknown> = Promise.resolve();
@@ -373,23 +389,28 @@ export class MorseWalrusService implements IMorseWalrusService {
         const ctx = await this.ensureWriteReady();
         if (!ctx) throw new Error("Morse write disabled");
 
+        const writeTimeoutMs = m.writeTimeoutMs || 25_000;
         const useEncryptedSeal = m.network === "testnet" || Boolean(m.sealApiKey);
         if (useEncryptedSeal) {
           const seal = DefaultSealAdapter.fromMorseConfig(ctx.cfg, {}, ctx.client);
           const nonce = new Uint8Array(randomBytes(16));
           const sealId = buildPublisherSealId(ctx.publicationId, nonce);
-          const result = await addEncryptedEntryFromBytes(ctx.adapter, ctx.cfg, {
-            walrus: ctx.walrusWriter,
-            seal,
-            publicationId: ctx.publicationId,
-            publisherCapId: ctx.publisherCapId,
-            collectionName: collection,
-            name: entryName.slice(0, 240),
-            plaintext: bytes,
-            contentType: "application/json",
-            sealId,
-            upload: { epochs: m.defaultEpochs, deletable: true },
-          });
+          const result = await withWriteTimeout(
+            addEncryptedEntryFromBytes(ctx.adapter, ctx.cfg, {
+              walrus: ctx.walrusWriter,
+              seal,
+              publicationId: ctx.publicationId,
+              publisherCapId: ctx.publisherCapId,
+              collectionName: collection,
+              name: entryName.slice(0, 240),
+              plaintext: bytes,
+              contentType: "application/json",
+              sealId,
+              upload: { epochs: m.defaultEpochs, deletable: true },
+            }),
+            writeTimeoutMs,
+            `Morse sealEntry(${entryName})`,
+          );
           return {
             mode: "live_walrus_morse",
             publicationSlug: m.publicationSlug,
@@ -419,16 +440,20 @@ export class MorseWalrusService implements IMorseWalrusService {
             sealedAt: now,
           }),
         );
-        const result = await addEntryFromBytes(ctx.adapter, ctx.cfg, {
-          walrus: ctx.walrusWriter,
-          publicationId: ctx.publicationId,
-          publisherCapId: ctx.publisherCapId,
-          collectionName: collection,
-          name: entryName.slice(0, 240),
-          bytes: commitmentBytes,
-          contentType: "application/json",
-          upload: { epochs: m.defaultEpochs, deletable: true },
-        });
+        const result = await withWriteTimeout(
+          addEntryFromBytes(ctx.adapter, ctx.cfg, {
+            walrus: ctx.walrusWriter,
+            publicationId: ctx.publicationId,
+            publisherCapId: ctx.publisherCapId,
+            collectionName: collection,
+            name: entryName.slice(0, 240),
+            bytes: commitmentBytes,
+            contentType: "application/json",
+            upload: { epochs: m.defaultEpochs, deletable: true },
+          }),
+          writeTimeoutMs,
+          `Morse sealCommitment(${entryName})`,
+        );
         return {
           mode: "live_walrus_morse",
           publicationSlug: m.publicationSlug,
@@ -472,18 +497,27 @@ export class MorseWalrusService implements IMorseWalrusService {
       try {
         const ctx = await this.ensureWriteReady();
         if (!ctx) throw new Error("Morse write disabled");
-        const upload = await ctx.walrusWriter.uploadBlob(bytes, {
-          epochs: m.defaultEpochs,
-          deletable: true,
-        });
-        const pubRes = await publishDirect(ctx.adapter, ctx.cfg, {
-          publicationId: ctx.publicationId,
-          publisherCapId: ctx.publisherCapId,
-          collectionName: collection,
-          entryId,
-          blobObjectId: upload.blobObjectId,
-          contentType: "application/json",
-        });
+        const writeTimeoutMs = m.writeTimeoutMs || 25_000;
+        const upload = await withWriteTimeout(
+          ctx.walrusWriter.uploadBlob(bytes, {
+            epochs: m.defaultEpochs,
+            deletable: true,
+          }),
+          writeTimeoutMs,
+          `Morse uploadBlob(entry-${entryId})`,
+        );
+        const pubRes = await withWriteTimeout(
+          publishDirect(ctx.adapter, ctx.cfg, {
+            publicationId: ctx.publicationId,
+            publisherCapId: ctx.publisherCapId,
+            collectionName: collection,
+            entryId,
+            blobObjectId: upload.blobObjectId,
+            contentType: "application/json",
+          }),
+          writeTimeoutMs,
+          `Morse publishDirect(entry-${entryId})`,
+        );
         return {
           mode: "live_walrus_morse",
           publicationSlug: m.publicationSlug,
@@ -527,16 +561,20 @@ export class MorseWalrusService implements IMorseWalrusService {
       try {
         const ctx = await this.ensureWriteReady();
         if (!ctx) throw new Error("Morse write disabled");
-        const result = await addEntryFromBytes(ctx.adapter, ctx.cfg, {
-          walrus: ctx.walrusWriter,
-          publicationId: ctx.publicationId,
-          publisherCapId: ctx.publisherCapId,
-          collectionName: collection,
-          name: entryName.slice(0, 240),
-          bytes,
-          contentType: "application/json",
-          upload: { epochs: m.defaultEpochs, deletable: true },
-        });
+        const result = await withWriteTimeout(
+          addEntryFromBytes(ctx.adapter, ctx.cfg, {
+            walrus: ctx.walrusWriter,
+            publicationId: ctx.publicationId,
+            publisherCapId: ctx.publisherCapId,
+            collectionName: collection,
+            name: entryName.slice(0, 240),
+            bytes,
+            contentType: "application/json",
+            upload: { epochs: m.defaultEpochs, deletable: true },
+          }),
+          m.writeTimeoutMs || 25_000,
+          `Morse publishPublicEntry(${entryName})`,
+        );
         return {
           mode: "live_walrus_morse",
           publicationSlug: m.publicationSlug,

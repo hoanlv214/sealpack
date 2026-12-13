@@ -102,7 +102,8 @@ export type DeckCardOwnershipState =
   | "BOUGHT_BACK"
   | "WITHDRAW_PENDING"
   | "WITHDRAWN"
-  | "TRADE_PENDING";
+  | "TRADE_PENDING"
+  | "FROZEN";
 
 export interface CatalogCombatCard {
   cardDefinitionId: string;

@@ -66,7 +66,10 @@ export interface VerifyInboundPaymentOptions {
   expectedMachineId?: number;
   expectedPackCount?: number;
   expectedRecipient?: string;
+  expectedRefId?: string;
   minRefundBufferSec?: number;
+  /** When true, rejects overpayments in addition to underpayments (M3). */
+  exactAmount?: boolean;
 }
 
 export interface ArcPaymentProof {
@@ -177,6 +180,7 @@ export interface IArcUsdcService {
   ): Promise<ArcPayoutReceipt>;
   executeSponsoredDemoPayment(amountUsdc: number, nonce?: number): Promise<ArcPaymentProof>;
   getPendingNonce?(address?: string): Promise<number>;
+  getConfirmedNonce?(address?: string): Promise<number>;
   prepareSignedBuybackTransfer?(params: {
     toAddress: string;
     amountUsdc: number;
@@ -212,14 +216,14 @@ export class ArcUsdcService implements IArcUsdcService {
       chain: this.chain,
       pollingInterval: 300,
       transport: fallback(
-        this.netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 20_000, retryCount: 2 })),
+        this.netCfg.arc.rpcUrls.map((url) => http(url, { timeout: 12_000, retryCount: 1 })),
       ),
     });
     this.defaultPublicClient = this.publicClient;
     this.pinnedPublicClient = createPublicClient({
       chain: this.chain,
       pollingInterval: 300,
-      transport: fallback([http(this.netCfg.arc.rpcUrls[0], { timeout: 20_000, retryCount: 1 })]),
+      transport: fallback([http(this.netCfg.arc.rpcUrls[0], { timeout: 12_000, retryCount: 1 })]),
     });
   }
 
@@ -403,17 +407,37 @@ export class ArcUsdcService implements IArcUsdcService {
     };
   }
 
+  private assertValidBuybackAmount(amountUsdc: number): number {
+    if (!Number.isFinite(amountUsdc)) {
+      throw new Error("Buyback payout amount must be a finite number.");
+    }
+    const cleanAmount = Math.round(amountUsdc * 1_000_000) / 1_000_000;
+    const cap = this.netCfg.arc.maxSingleBuybackUsdc;
+    if (cleanAmount <= 0 || cleanAmount > cap) {
+      throw new Error(`Buyback payout amount ${cleanAmount} USDC out of safe range (0 < amount <= ${cap}).`);
+    }
+    return cleanAmount;
+  }
+
   async verifyInboundPayment(
     txHash: string,
     minAmountUsdc: number,
     expectedPayer?: string,
     options?: VerifyInboundPaymentOptions,
   ): Promise<ArcPaymentProof> {
+    if (!Number.isFinite(minAmountUsdc) || minAmountUsdc <= 0) {
+      throw new Error("Minimum required inbound payment amount must be a positive finite USDC value.");
+    }
     const hash = txHash.trim() as `0x${string}`;
     if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) {
       throw new Error("Invalid Arc transaction hash format.");
     }
     const routerAddr = this.getVaultRouterAddress();
+    if (this.netCfg.isMainnet && !routerAddr) {
+      throw new Error(
+        "Mainnet payments strictly require ARC_MAINNET_VAULT_ROUTER_CONTRACT escrow; direct unescrowed treasury transfers are disabled on Mainnet.",
+      );
+    }
     const treasury = this.getTreasuryAddress().toLowerCase();
     const minAtomic6 = parseUnits(Math.max(0, minAmountUsdc).toFixed(6), 6);
     const receipt = await this.publicClient.waitForTransactionReceipt({
@@ -434,6 +458,7 @@ export class ArcUsdcService implements IArcUsdcService {
       let matchedKind: number | undefined;
       let matchedMachineId: number | undefined;
       let matchedPackCount: number | undefined;
+      let matchedRefId: `0x${string}` | undefined;
       let matchedRefundAfter: number | undefined;
       const giftRecipientsByOrder = new Map<string, string>();
 
@@ -453,6 +478,7 @@ export class ArcUsdcService implements IArcUsdcService {
               amountUsdc6: bigint;
               machineId: number;
               packCount: number;
+              refId?: `0x${string}`;
               refundAfter: bigint;
             };
             orderEscrowedCount += 1;
@@ -462,6 +488,7 @@ export class ArcUsdcService implements IArcUsdcService {
             matchedKind = Number(args.kind);
             matchedMachineId = Number(args.machineId);
             matchedPackCount = Number(args.packCount);
+            matchedRefId = args.refId;
             matchedRefundAfter = Number(args.refundAfter);
           } else if (decoded.eventName === "GiftPackEscrowed") {
             const args = decoded.args as {
@@ -499,6 +526,7 @@ export class ArcUsdcService implements IArcUsdcService {
         packCount: number | bigint;
         amountUsdc6: bigint;
         refundAfter: bigint | number;
+        refId?: string;
         recipient: string;
       };
 
@@ -520,6 +548,11 @@ export class ArcUsdcService implements IArcUsdcService {
       if (authoritativeAtomic6 < minAtomic6) {
         throw new Error(
           `Arc VaultRouter order ${matchedOrderId} escrowed ${matchedAmount.toFixed(6)} USDC, required ${minAmountUsdc.toFixed(6)} USDC.`,
+        );
+      }
+      if (options?.exactAmount && authoritativeAtomic6 !== minAtomic6) {
+        throw new Error(
+          `Arc VaultRouter order ${matchedOrderId} escrowed ${matchedAmount.toFixed(6)} USDC, exact required ${minAmountUsdc.toFixed(6)} USDC (overpayment rejected).`,
         );
       }
       if (expectedPayer && matchedPayer.toLowerCase() !== expectedPayer.trim().toLowerCase()) {
@@ -547,9 +580,19 @@ export class ArcUsdcService implements IArcUsdcService {
           `Arc VaultRouter order ${matchedOrderId} has packCount=${authoritativePackCount}, expected ${options.expectedPackCount}.`,
         );
       }
+      if (options?.expectedRefId) {
+        const expectedRefHash = normalizeBytes32(options.expectedRefId).toLowerCase();
+        const authoritativeRefId = String(onChainOrder.refId ?? matchedRefId ?? "").toLowerCase();
+        if (!authoritativeRefId || authoritativeRefId !== expectedRefHash) {
+          throw new Error(
+            `Arc VaultRouter order ${matchedOrderId} refId (${authoritativeRefId || "none"}) does not match expected target (${expectedRefHash}).`,
+          );
+        }
+      }
 
       const orderRefundAfter = Number(onChainOrder.refundAfter ?? matchedRefundAfter ?? 0);
-      const minBufferSec = options?.minRefundBufferSec ?? 120;
+      // H1: Default refund buffer is 50% of the contract's 3600s default escrowTimeout (1800s)
+      const minBufferSec = options?.minRefundBufferSec ?? 1800;
       const nowSec = Math.floor(Date.now() / 1000);
       if (!Number.isFinite(orderRefundAfter) || orderRefundAfter <= nowSec + minBufferSec) {
         throw new Error(
@@ -635,6 +678,14 @@ export class ArcUsdcService implements IArcUsdcService {
     if (matchedAtomic6 > 0n ? matchedAtomic6 < minAtomic6 : matchedNativeAtomic18 < minAtomic18) {
       throw new Error(
         `Arc payment ${hash} delivered ${matchedAmount.toFixed(6)} USDC to treasury ${treasury}, required ${minAmountUsdc.toFixed(6)} USDC.`,
+      );
+    }
+    if (
+      options?.exactAmount &&
+      (matchedAtomic6 > 0n ? matchedAtomic6 !== minAtomic6 : matchedNativeAtomic18 !== minAtomic18)
+    ) {
+      throw new Error(
+        `Arc payment ${hash} delivered ${matchedAmount.toFixed(6)} USDC to treasury ${treasury}, exact required ${minAmountUsdc.toFixed(6)} USDC (overpayment rejected).`,
       );
     }
 
@@ -792,19 +843,18 @@ export class ArcUsdcService implements IArcUsdcService {
     if (!account) {
       throw new Error(`Treasury private key is not configured for ${this.netCfg.arc.chainName} buyback.`);
     }
-    const cleanAmount = Math.round(amountUsdc * 1_000_000) / 1_000_000;
-    if (cleanAmount <= 0 || cleanAmount > 25) {
-      throw new Error(`Buyback payout amount ${cleanAmount} USDC out of safe range.`);
-    }
+    const cleanAmount = this.assertValidBuybackAmount(amountUsdc);
 
     const routerAddr = this.getVaultRouterAddress();
 
     return this.withWriteLock(async () => {
       const rawValue = parseUnits(cleanAmount.toFixed(6), 6);
       if (routerAddr) {
-        const pullIdHash = keccak256(
-          stringToBytes(opts?.payoutId || `bb_direct_${Date.now().toString(36)}_${toAddress.toLowerCase()}`),
-        );
+        const cleanPayoutId = String(opts?.payoutId || "").trim();
+        if (!cleanPayoutId) {
+          throw new Error("Deterministic payoutId is required for VaultRouter executeBuyback replay protection.");
+        }
+        const pullIdHash = keccak256(stringToBytes(cleanPayoutId));
         const walrusAnchor = normalizeBytes32(opts?.walrusRevealSha256 || opts?.payoutId || "sealpack-buyback");
         let lastError: unknown;
         for (const rpcUrl of this.netCfg.arc.rpcUrls) {
@@ -919,6 +969,18 @@ export class ArcUsdcService implements IArcUsdcService {
     return Number(count);
   }
 
+  async getConfirmedNonce(address?: string): Promise<number> {
+    const target = (address || this.getTreasuryAddress()) as `0x${string}`;
+    if (!target || target === "0x0000000000000000000000000000000000000000") {
+      return 0;
+    }
+    const count = await this.publicClient.getTransactionCount({
+      address: target,
+      blockTag: "latest",
+    });
+    return Number(count);
+  }
+
   async prepareSignedBuybackTransfer(params: {
     toAddress: string;
     amountUsdc: number;
@@ -933,20 +995,20 @@ export class ArcUsdcService implements IArcUsdcService {
     if (!account) {
       throw new Error(`Treasury private key is not configured for ${this.netCfg.arc.chainName} buyback.`);
     }
-    const cleanAmount = Math.round(params.amountUsdc * 1_000_000) / 1_000_000;
-    if (cleanAmount <= 0 || cleanAmount > 25) {
-      throw new Error(`Buyback payout amount ${cleanAmount} USDC out of safe range.`);
-    }
+    const cleanAmount = this.assertValidBuybackAmount(params.amountUsdc);
 
     const rawValue = parseUnits(cleanAmount.toFixed(6), 6);
     const routerAddr = this.getVaultRouterAddress();
     const targetContract = routerAddr ?? this.netCfg.arc.usdcAddress;
+    if (routerAddr && !String(params.payoutId || "").trim()) {
+      throw new Error("Deterministic payoutId is required for VaultRouter executeBuyback signing.");
+    }
     const data = routerAddr
       ? encodeFunctionData({
           abi: SEALPACK_VAULT_ROUTER_ABI,
           functionName: "executeBuyback",
           args: [
-            keccak256(stringToBytes(params.payoutId || `bb_${params.nonce}_${params.toAddress.toLowerCase()}`)),
+            keccak256(stringToBytes(String(params.payoutId).trim())),
             params.toAddress as `0x${string}`,
             rawValue,
             normalizeBytes32(params.walrusRevealSha256 || params.payoutId || "sealpack-buyback"),

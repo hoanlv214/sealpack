@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import cors from "cors";
@@ -20,6 +21,7 @@ import type {
   DuelStandingDTO,
   GiftPackDTO,
   LeaderboardSortBy,
+  OutboxJobType,
   PaginationMetaDTO,
   RetentionMetricsDTO,
   TradeOfferDTO,
@@ -35,6 +37,8 @@ import {
 } from "./services/deckDuelEngine.js";
 import { GeminiScoutService, type ScoutContext } from "./services/geminiScout.js";
 import { MorseWalrusService, type IMorseWalrusService } from "./services/morseWalrus.js";
+import type { BackfillScope } from "./services/backfillReconciler.js";
+import type { OutboxLane } from "./services/outboxWorker.js";
 import { isValidEvmAddress } from "./services/paymentGuards.js";
 import { buildScoutSnapshot } from "./services/scoutAnalytics.js";
 import { SealPackStore } from "./services/store.js";
@@ -90,6 +94,43 @@ function buildNetworkContext(netCfg: NetworkRuntimeConfig): NetworkRuntimeContex
     walletAuth,
     geminiScout,
   };
+}
+
+function safeSecretEquals(supplied: string, expected: string): boolean {
+  if (!supplied || !expected) return false;
+  const hashA = createHash("sha256").update(supplied, "utf8").digest();
+  const hashB = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(hashA, hashB);
+}
+
+function resolveAuthDomain(req: express.Request): string | undefined {
+  // Security Audit M4: Never echo an arbitrary attacker Origin header into the wallet
+  // sign-in challenge message. Only trust Origin if it is explicitly allowlisted via
+  // CORS_ALLOWED_ORIGINS or matches PUBLIC_API_BASE_URL; otherwise fall back to our
+  // configured public API host (or WalletAuthService's default domain).
+  const originHeader = String(req.header("origin") || "").trim().replace(/\/$/, "");
+  const allowedOriginSet = new Set<string>(
+    [...CONFIG.corsAllowedOrigins, CONFIG.publicApiBaseUrl]
+      .map((u) => u.trim().replace(/\/$/, "").toLowerCase())
+      .filter(Boolean),
+  );
+  if (originHeader && allowedOriginSet.has(originHeader.toLowerCase())) {
+    try {
+      const host = new URL(originHeader).host;
+      if (host) return host;
+    } catch {
+      // fall through to configured public API host
+    }
+  }
+  if (CONFIG.publicApiBaseUrl) {
+    try {
+      const host = new URL(CONFIG.publicApiBaseUrl).host;
+      if (host) return host;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return undefined;
 }
 
 function createBoundedRateLimiter(opts: {
@@ -186,6 +227,21 @@ export function createApp(customDeps?: {
       testnet: buildNetworkContext(getNetworkConfig("testnet")),
       mainnet: buildNetworkContext(getNetworkConfig("mainnet")),
     };
+    // Fail-closed Mainnet pre-flight isolation check on real runtime contexts
+    if (contexts.mainnet.config.enabled) {
+      const mainRouter = contexts.mainnet.config.arc.vaultRouterContractAddress.trim();
+      const mainDb = contexts.mainnet.config.storage.databaseUrl.trim();
+      const testDb = contexts.testnet.config.storage.databaseUrl.trim();
+      const hasValidRouter = /^0x[0-9a-fA-F]{40}$/.test(mainRouter);
+      const hasIsolatedDb = Boolean(mainDb) && mainDb !== testDb;
+      if (!hasValidRouter || !hasIsolatedDb) {
+        console.error(
+          "[SealPack:CRITICAL] Mainnet disabled fail-closed: ARC_MAINNET_VAULT_ROUTER_CONTRACT and an isolated MAINNET_DATABASE_URL (distinct from Testnet) are required.",
+        );
+        contexts.mainnet.config.enabled = false;
+        contexts.mainnet.config.statusLabel = "Coming Soon · Mainnet Misconfigured";
+      }
+    }
   }
 
   const defaultCtx = contexts[defaultNetwork];
@@ -193,7 +249,18 @@ export function createApp(customDeps?: {
   const enforceAuth = customDeps?.requireWalletAuth ?? CONFIG.requireWalletAuth;
 
   const app = express();
+  app.disable("x-powered-by");
   app.set("trust proxy", CONFIG.trustProxy === "false" ? false : Number(CONFIG.trustProxy) || 1);
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    if (req.secure || req.header("x-forwarded-proto") === "https") {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    next();
+  });
   app.use(
     cors(
       CONFIG.corsAllowedOrigins.length > 0
@@ -261,6 +328,28 @@ export function createApp(customDeps?: {
     windowMs: 60_000,
     errorMsg: "AI Scout rate limit exceeded (max 20 requests/min).",
   });
+  const rateLimitScoutHourlyIp = createBoundedRateLimiter({
+    maxHits: 60 * rlScale,
+    windowMs: 3_600_000,
+    errorMsg: "AI Scout hourly rate limit exceeded (max 60 requests/hour).",
+  });
+  const scoutGlobalHits: number[] = [];
+  const scoutGlobalHourlyCap = Math.max(
+    1,
+    (Number(process.env.SCOUT_GLOBAL_HOURLY_CAP || 300) || 300) * rlScale,
+  );
+  const rateLimitScoutGlobal: express.RequestHandler = (_req, res, next) => {
+    const now = Date.now();
+    while (scoutGlobalHits.length > 0 && now - scoutGlobalHits[0] >= 3_600_000) {
+      scoutGlobalHits.shift();
+    }
+    if (scoutGlobalHits.length >= scoutGlobalHourlyCap) {
+      res.status(429).json({ ok: false, error: "AI Scout global hourly capacity reached. Please retry later." });
+      return;
+    }
+    scoutGlobalHits.push(now);
+    next();
+  };
   const rateLimitDailyClaim = createBoundedRateLimiter({
     maxHits: 10 * rlScale,
     windowMs: 60_000,
@@ -373,6 +462,9 @@ export function createApp(customDeps?: {
     next();
   });
 
+  const isAuthEnforcedFor = (ctx: NetworkRuntimeContext): boolean =>
+    enforceAuth || (ctx.config.isMainnet && customDeps?.requireWalletAuth !== false);
+
   const requireWalletAuth = (
     getTargetWallet?: (req: express.Request) => string | undefined,
     options?: { allowAdminKey?: boolean; allowPromoSession?: boolean },
@@ -381,12 +473,13 @@ export function createApp(customDeps?: {
       const nReq = req as AuthedRequest;
       const ctx = ctxOf(req);
       const adminHeader = String(req.header("x-admin-key") || "").trim();
-      if (options?.allowAdminKey && CONFIG.adminApiKey && adminHeader && adminHeader === CONFIG.adminApiKey) {
+      if (options?.allowAdminKey && safeSecretEquals(adminHeader, CONFIG.adminApiKey)) {
         nReq.isAdminAuth = true;
         next();
         return;
       }
-      if (!enforceAuth) {
+      const effectiveEnforceAuth = isAuthEnforcedFor(ctx);
+      if (!effectiveEnforceAuth) {
         next();
         return;
       }
@@ -453,7 +546,7 @@ export function createApp(customDeps?: {
         return;
       }
       if (!req.body?.demoSponsored) {
-        if (enforceAuth) {
+        if (isAuthEnforcedFor(ctx)) {
           // Preserve explicit PROMO_SPONSORED_ONLY error when a Promo Pass attempts a paid USDC route
           if (req.header("authorization")) {
             try {
@@ -516,7 +609,7 @@ export function createApp(customDeps?: {
       const ctx = ctxOf(req);
       await ctx.store.ensureInitialized();
       const { wallet } = req.body || {};
-      const issued = await ctx.walletAuth.issueNonce(String(wallet || ""));
+      const issued = await ctx.walletAuth.issueNonce(String(wallet || ""), resolveAuthDomain(req));
       res.json({ ok: true, ...issued });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -741,7 +834,7 @@ export function createApp(customDeps?: {
       const isBatch = actionHint === "CREATE_PROMO_CODES_BATCH" || (rawQty !== undefined && rawQty > 1);
 
       const adminHeader = String(req.header("x-admin-key") || "").trim();
-      const hasAdminKey = Boolean(CONFIG.adminApiKey && adminHeader && adminHeader === CONFIG.adminApiKey);
+      const hasAdminKey = safeSecretEquals(adminHeader, CONFIG.adminApiKey);
 
       if (isBatch) {
         const quantity = rawQty ?? 1;
@@ -843,7 +936,7 @@ export function createApp(customDeps?: {
       });
 
       const adminHeader = String(req.header("x-admin-key") || "").trim();
-      const hasAdminKey = Boolean(CONFIG.adminApiKey && adminHeader && adminHeader === CONFIG.adminApiKey);
+      const hasAdminKey = safeSecretEquals(adminHeader, CONFIG.adminApiKey);
       const adminWallet = hasAdminKey
         ? String(req.body?.wallet || ctx.arc.getTreasuryAddress?.() || "0x0000000000000000000000000000000000000000").trim().toLowerCase()
         : await ctx.walletAuth.verifyAdminActionSignature({
@@ -869,6 +962,107 @@ export function createApp(customDeps?: {
       res.status(status).json({ ok: false, error: msg });
     }
   });
+
+  app.get(
+    "/api/admin/outbox/status",
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    async (req, res) => {
+      try {
+        const ctx = ctxOf(req);
+        const aReq = req as AuthedRequest;
+        if (!aReq.isAdminAuth && !ctx.walletAuth.isAdminWallet(aReq.authWallet)) {
+          res.status(403).json({
+            ok: false,
+            code: "ADMIN_WALLET_REQUIRED",
+            error: "Connected wallet is not authorized as a SealPack Admin.",
+          });
+          return;
+        }
+        const status = await ctx.store.getOutboxStatus();
+        res.json({ ok: true, network: ctx.networkId, ...status });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.post(
+    "/api/admin/backfill/run",
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    async (req, res) => {
+      try {
+        const ctx = ctxOf(req);
+        const aReq = req as AuthedRequest;
+        if (!aReq.isAdminAuth && !ctx.walletAuth.isAdminWallet(aReq.authWallet)) {
+          res.status(403).json({
+            ok: false,
+            code: "ADMIN_WALLET_REQUIRED",
+            error: "Connected wallet is not authorized as a SealPack Admin.",
+          });
+          return;
+        }
+        const body = req.body || {};
+        const scopes = Array.isArray(body.scopes)
+          ? (body.scopes.map((s: unknown) => String(s).trim().toLowerCase()) as BackfillScope[])
+          : undefined;
+        const report = await ctx.store.runBackfill({
+          dryRun: Boolean(body.dryRun),
+          scopes,
+          limit: body.limit !== undefined ? Number(body.limit) : undefined,
+          staleNonceSeconds:
+            body.staleNonceSeconds !== undefined ? Number(body.staleNonceSeconds) : undefined,
+          staleMintSeconds:
+            body.staleMintSeconds !== undefined ? Number(body.staleMintSeconds) : undefined,
+          stalePayoutSeconds:
+            body.stalePayoutSeconds !== undefined ? Number(body.stalePayoutSeconds) : undefined,
+          resetWalrusCircuit: Boolean(body.resetWalrusCircuit),
+        });
+        res.json({ ok: true, network: ctx.networkId, report });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.post(
+    "/api/admin/outbox/requeue-dead-letter",
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    async (req, res) => {
+      try {
+        const ctx = ctxOf(req);
+        const aReq = req as AuthedRequest;
+        if (!aReq.isAdminAuth && !ctx.walletAuth.isAdminWallet(aReq.authWallet)) {
+          res.status(403).json({
+            ok: false,
+            code: "ADMIN_WALLET_REQUIRED",
+            error: "Connected wallet is not authorized as a SealPack Admin.",
+          });
+          return;
+        }
+        const body = req.body || {};
+        const laneRaw = typeof body.lane === "string" ? body.lane.trim().toLowerCase() : undefined;
+        const lane: OutboxLane | undefined =
+          laneRaw === "arc" || laneRaw === "walrus" ? laneRaw : undefined;
+        const jobTypes = Array.isArray(body.jobTypes)
+          ? (body.jobTypes.map((t: unknown) => String(t).trim().toUpperCase()) as OutboxJobType[])
+          : undefined;
+        const result = await ctx.store.requeueDeadLetterJobs({
+          lane,
+          jobTypes,
+          limit: body.limit !== undefined ? Number(body.limit) : undefined,
+          includeFailClosed: Boolean(body.includeFailClosed),
+          resetWalrusCircuit:
+            body.resetWalrusCircuit !== undefined ? Boolean(body.resetWalrusCircuit) : true,
+        });
+        res.json({ ok: true, network: ctx.networkId, ...result });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
   app.get("/api/health", async (req, res) => {
     try {
@@ -937,7 +1131,8 @@ export function createApp(customDeps?: {
     async (req, res) => {
     try {
       const ctx = ctxOf(req);
-      const { machineId, txHash, playerWallet, quantity, turboAutoBuyback, demoSponsored } = req.body || {};
+      const { machineId, txHash, playerWallet, quantity, turboAutoBuyback, demoSponsored, allowIdempotentRecovery } =
+        req.body || {};
       const result = await ctx.store.ripPack({
         machineId,
         txHash,
@@ -945,6 +1140,7 @@ export function createApp(customDeps?: {
         quantity: quantity !== undefined ? Number(quantity) : 1,
         turboAutoBuyback: Boolean(turboAutoBuyback),
         demoSponsored: Boolean(demoSponsored),
+        allowIdempotentRecovery: Boolean(allowIdempotentRecovery),
       });
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -999,7 +1195,7 @@ export function createApp(customDeps?: {
       const targetWallet = String(req.params.wallet || "").trim().toLowerCase();
       const viewerWallet = await resolveOptionalViewerWallet(req, ctx);
       const col = await ctx.store.getCollection(String(req.params.wallet || ""), {
-        includeHistorical: !enforceAuth || viewerWallet === targetWallet,
+        includeHistorical: !isAuthEnforcedFor(ctx) || viewerWallet === targetWallet,
         page: req.query.page,
         pageSize: req.query.pageSize,
         limit: req.query.limit,
@@ -1085,7 +1281,7 @@ export function createApp(customDeps?: {
       const targetWallet = String(req.params.wallet || "").trim().toLowerCase();
       const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
       const binder = await ctx.store.getBinder(String(req.params.wallet || ""), {
-        includeHistorical: !enforceAuth || viewerWallet === targetWallet,
+        includeHistorical: !isAuthEnforcedFor(ctx) || viewerWallet === targetWallet,
       });
       res.json({ ok: true, ...binder });
     } catch (err) {
@@ -1100,7 +1296,7 @@ export function createApp(customDeps?: {
       const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
       const ownerLower = rawCard.currentOwnerWallet?.toLowerCase() ?? null;
       const isOwner =
-        !enforceAuth ||
+        !isAuthEnforcedFor(ctx) ||
         Boolean(
           viewerWallet &&
             (viewerWallet === ownerLower ||
@@ -1325,6 +1521,30 @@ export function createApp(customDeps?: {
     },
   );
 
+  // Security Audit M3: Allow creator/admin (or participant on stale OPEN battle) to cancel and refund seats
+  app.post(
+    "/api/battles/:battleId/cancel",
+    rateLimitWrite,
+    requireWalletAuth((req) => req.body?.actorWallet || req.body?.playerWallet, {
+      allowAdminKey: true,
+      allowPromoSession: true,
+    }),
+    async (req, res) => {
+      try {
+        const aReq = req as AuthedRequest;
+        const bodyActor = String(req.body?.actorWallet || req.body?.playerWallet || "").trim() || undefined;
+        const battle = await ctxOf(req).store.cancelBattle({
+          battleId: String(req.params.battleId || ""),
+          actorWallet: aReq.isAdminAuth ? bodyActor : aReq.authWallet || bodyActor,
+          isAdmin: Boolean(aReq.isAdminAuth),
+        });
+        res.json({ ok: true, battle });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
   app.get("/api/leaderboard", rateLimitRead, async (req, res) => {
     try {
       const ctx = ctxOf(req);
@@ -1363,7 +1583,7 @@ export function createApp(customDeps?: {
         offset: req.query.offset,
       });
       const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
-      const gifts: GiftPackDTO[] = enforceAuth
+      const gifts: GiftPackDTO[] = isAuthEnforcedFor(ctx)
         ? rawGifts.map((g) => {
             const isParticipant =
               viewerWallet &&
@@ -1469,7 +1689,7 @@ export function createApp(customDeps?: {
         offset: req.query.offset,
       });
       const viewerWallet = await resolveOptionalViewerWallet(req, ctx, true);
-      const trades: TradeOfferDTO[] = enforceAuth
+      const trades: TradeOfferDTO[] = isAuthEnforcedFor(ctx)
         ? rawTrades.map((t) => {
             const isParticipant =
               viewerWallet &&
@@ -2271,7 +2491,21 @@ export function createApp(customDeps?: {
     }
   });
 
-  app.post("/api/ai/scout/chat", rateLimitScout, async (req, res) => {
+  const requireMainnetScoutAuth: express.RequestHandler = (req, res, next) => {
+    const ctx = ctxOf(req);
+    if (ctx.config.isMainnet && (enforceAuth || customDeps?.requireWalletAuth !== false)) {
+      return requireWalletAuth(undefined, { allowPromoSession: false })(req, res, next);
+    }
+    next();
+  };
+
+  app.post(
+    "/api/ai/scout/chat",
+    rateLimitScout,
+    rateLimitScoutHourlyIp,
+    rateLimitScoutGlobal,
+    requireMainnetScoutAuth,
+    async (req, res) => {
     const ctx = ctxOf(req);
     const body = req.body || {};
     const message = typeof body.message === "string" ? body.message.trim() : "";
@@ -2356,12 +2590,17 @@ const isEntrypoint = Boolean(
   process.argv[1] && pathToFileURL(resolve(process.argv[1])).href.toLowerCase() === import.meta.url.toLowerCase(),
 );
 if (isEntrypoint) {
-  const { app, store } = createApp();
+  const { app, store, contexts } = createApp();
   (async () => {
     let lastErr: unknown;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
         await store.ensureInitialized();
+        const enabledContexts = Object.values(contexts).filter((c) => c.config.enabled);
+        for (const netCtx of enabledContexts) {
+          await netCtx.store.ensureInitialized();
+          void netCtx.store.runStartupRecovery();
+        }
         const storage = await store.getStorageHealth();
         console.log(`[SealPack] Storage backend: ${storage.backend} (${storage.target})`);
         const httpServer = app.listen(CONFIG.port, CONFIG.host, () => {
@@ -2374,7 +2613,8 @@ if (isEntrypoint) {
           shuttingDown = true;
           console.log(`[SealPack] Received ${signal}, shutting down cleanly...`);
           await new Promise<void>((res) => httpServer.close(() => res()));
-          await store.close().catch(() => {});
+          const uniqueStores = Array.from(new Set([store, ...enabledContexts.map((c) => c.store)]));
+          await Promise.allSettled(uniqueStores.map((s) => s.close()));
           process.exit(0);
         };
         process.once("SIGINT", () => void shutdown("SIGINT"));

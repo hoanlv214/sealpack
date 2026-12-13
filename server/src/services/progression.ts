@@ -25,7 +25,7 @@ export interface OwnedCardForScore {
   collectionId: string;
   cardDefinitionId: string;
   rarity: RarityTier;
-  ownershipState: "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" | "WITHDRAW_PENDING" | "WITHDRAWN" | "TRADE_PENDING";
+  ownershipState: "OWNED" | "BUYBACK_PENDING" | "BOUGHT_BACK" | "WITHDRAW_PENDING" | "WITHDRAWN" | "TRADE_PENDING" | "FROZEN";
 }
 
 export interface SetScoreBreakdown {

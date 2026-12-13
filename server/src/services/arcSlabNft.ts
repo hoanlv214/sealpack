@@ -64,9 +64,67 @@ export interface SlabOnChainVerification {
   tokenExplorerUrl: string;
 }
 
+export interface SlabOnChainMintLookup {
+  minted: boolean;
+  tokenId: string | null;
+  burned: boolean;
+  contractAddress: string;
+}
+
+/**
+ * Thrown when an ERC-721 transaction was definitively rejected BEFORE hitting the RPC mempool
+ * (e.g. local simulation revert, invalid args). Safe to revert pending card state.
+ */
+export class SlabPreBroadcastError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SlabPreBroadcastError";
+  }
+}
+
+/**
+ * Thrown once a transaction may have been broadcast (transport ambiguity on send or ANY error
+ * after writeContract returned a txHash). Only definitiveRevert=true guarantees on-chain revert.
+ */
+export class SlabTxBroadcastError extends Error {
+  readonly txHash: string;
+  readonly definitiveRevert: boolean;
+  constructor(message: string, txHash: string, definitiveRevert = false) {
+    super(message);
+    this.name = "SlabTxBroadcastError";
+    this.txHash = txHash ? txHash.toLowerCase() : "";
+    this.definitiveRevert = definitiveRevert;
+  }
+}
+
+const AMBIGUOUS_BROADCAST_SEND_RE =
+  /timed?\s*out|replacement|already known|already imported|fetch failed|500|502|503|504|429|network|socket|econn|nonce too low/i;
+
+export function classifySlabTxError(err: unknown): {
+  txBroadcasted: boolean;
+  definitiveRevert: boolean;
+  txHash: string | null;
+} {
+  if (err instanceof SlabPreBroadcastError) {
+    return { txBroadcasted: false, definitiveRevert: false, txHash: null };
+  }
+  if (err instanceof SlabTxBroadcastError) {
+    return {
+      txBroadcasted: true,
+      definitiveRevert: err.definitiveRevert,
+      txHash: err.txHash || null,
+    };
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  // Fail-closed for untyped mock/provider errors: transport/mempool ambiguity MUST stay locked (H3)
+  const ambiguous = /reverted|timed?\s*out|replacement|already known|already imported|fetch failed|500|502|503|504|429|network|socket|econn|nonce too low/i.test(msg);
+  return { txBroadcasted: ambiguous, definitiveRevert: false, txHash: null };
+}
+
 export interface IArcSlabNftService {
   getContractInfo(): SlabContractInfo;
   getPendingNonce(address?: string): Promise<number>;
+  getOnChainTokenIdForCard?(cardInstanceId: string, contractAddress?: string): Promise<SlabOnChainMintLookup>;
   mintVaultedSlab(params: {
     cardInstanceId: string;
     vaultId: string;
@@ -83,6 +141,7 @@ export interface IArcSlabNftService {
   }): Promise<SlabTxReceipt>;
   burnVaultedSlab(params: { tokenId: string; nonce: number; contractAddress?: string }): Promise<SlabTxReceipt>;
   verifyOnChainOwner(params: { tokenId: string; contractAddress?: string }): Promise<SlabOnChainVerification>;
+  getTransactionReceiptStatus?(txHash: string): Promise<"CONFIRMED" | "REVERTED" | "UNKNOWN">;
 }
 
 const SUPPORTS_INTERFACE_ABI = [
@@ -209,27 +268,46 @@ export class ArcSlabNftService implements IArcSlabNftService {
     });
 
     const walrusBytes32 = normalizeBytes32(params.walrusSha256);
-    const txHash = await walletClient.writeContract({
-      address: contractAddress,
-      abi: SEALPACK_SLAB_ABI,
-      functionName: "mintVaulted",
-      args: [
-        account.address,
-        params.cardInstanceId,
-        params.vaultId,
-        params.gradingId,
-        walrusBytes32,
-        params.tokenUri,
-      ],
-      nonce: params.nonce,
-    });
+    let txHash: `0x${string}`;
+    try {
+      txHash = await walletClient.writeContract({
+        address: contractAddress,
+        abi: SEALPACK_SLAB_ABI,
+        functionName: "mintVaulted",
+        args: [
+          account.address,
+          params.cardInstanceId,
+          params.vaultId,
+          params.gradingId,
+          walrusBytes32,
+          params.tokenUri,
+        ],
+        nonce: params.nonce,
+      });
+    } catch (sendErr) {
+      const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+      if (AMBIGUOUS_BROADCAST_SEND_RE.test(msg)) {
+        throw new SlabTxBroadcastError(`ERC-721 mintVaulted broadcast ambiguous: ${msg}`, "", false);
+      }
+      throw new SlabPreBroadcastError(msg);
+    }
 
-    const receipt = await this.publicClient.waitForTransactionReceipt({
-      hash: txHash,
-      timeout: 45_000,
-    });
+    let receipt;
+    try {
+      receipt = await this.publicClient.waitForTransactionReceipt({
+        hash: txHash,
+        timeout: 45_000,
+      });
+    } catch (waitErr) {
+      const msg = waitErr instanceof Error ? waitErr.message : String(waitErr);
+      throw new SlabTxBroadcastError(
+        `ERC-721 mintVaulted tx ${txHash} broadcast but confirmation ambiguous: ${msg}`,
+        txHash,
+        false,
+      );
+    }
     if (receipt.status !== "success") {
-      throw new Error(`ERC-721 mintVaulted tx ${txHash} reverted.`);
+      throw new SlabTxBroadcastError(`ERC-721 mintVaulted tx ${txHash} reverted.`, txHash, true);
     }
 
     let tokenIdStr: string | null = null;
@@ -252,17 +330,26 @@ export class ArcSlabNftService implements IArcSlabNftService {
     }
 
     if (!tokenIdStr) {
-      const cardHash = keccak256(stringToBytes(params.cardInstanceId));
-      const tid = await this.publicClient.readContract({
-        address: contractAddress,
-        abi: SEALPACK_SLAB_ABI,
-        functionName: "tokenByCardHash",
-        args: [cardHash],
-      });
-      if (!tid || tid === 0n) {
-        throw new Error(`Mint tx ${txHash} succeeded but tokenId could not be resolved.`);
+      try {
+        const cardHash = keccak256(stringToBytes(params.cardInstanceId));
+        const tid = await this.publicClient.readContract({
+          address: contractAddress,
+          abi: SEALPACK_SLAB_ABI,
+          functionName: "tokenByCardHash",
+          args: [cardHash],
+        });
+        if (!tid || tid === 0n) {
+          throw new SlabTxBroadcastError(`Mint tx ${txHash} succeeded but tokenId could not be resolved.`, txHash, false);
+        }
+        tokenIdStr = tid.toString();
+      } catch (lookupErr) {
+        if (lookupErr instanceof SlabTxBroadcastError) throw lookupErr;
+        throw new SlabTxBroadcastError(
+          `Mint tx ${txHash} succeeded but tokenId lookup failed: ${lookupErr instanceof Error ? lookupErr.message : String(lookupErr)}`,
+          txHash,
+          false,
+        );
       }
-      tokenIdStr = tid.toString();
     }
 
     const contractLower = contractAddress.toLowerCase();
@@ -297,19 +384,39 @@ export class ArcSlabNftService implements IArcSlabNftService {
     const recipientCode = await this.publicClient.getCode({ address: recipientAddr }).catch(() => "0x");
     const isContractRecipient = Boolean(recipientCode && recipientCode !== "0x");
     const useSafeWithdraw = isContractRecipient ? await this.supportsSafeWithdraw(contractAddress) : false;
-    const txHash = await walletClient.writeContract({
-      address: contractAddress,
-      abi: SEALPACK_SLAB_ABI,
-      functionName: useSafeWithdraw ? "safeWithdrawToWallet" : "withdrawToWallet",
-      args: [BigInt(params.tokenId), recipientAddr],
-      nonce: params.nonce,
-    });
-    const receipt = await this.publicClient.waitForTransactionReceipt({
-      hash: txHash,
-      timeout: 45_000,
-    });
+    const fnName = useSafeWithdraw ? "safeWithdrawToWallet" : "withdrawToWallet";
+    let txHash: `0x${string}`;
+    try {
+      txHash = await walletClient.writeContract({
+        address: contractAddress,
+        abi: SEALPACK_SLAB_ABI,
+        functionName: fnName,
+        args: [BigInt(params.tokenId), recipientAddr],
+        nonce: params.nonce,
+      });
+    } catch (sendErr) {
+      const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+      if (AMBIGUOUS_BROADCAST_SEND_RE.test(msg)) {
+        throw new SlabTxBroadcastError(`ERC-721 ${fnName} broadcast ambiguous: ${msg}`, "", false);
+      }
+      throw new SlabPreBroadcastError(msg);
+    }
+    let receipt;
+    try {
+      receipt = await this.publicClient.waitForTransactionReceipt({
+        hash: txHash,
+        timeout: 45_000,
+      });
+    } catch (waitErr) {
+      const msg = waitErr instanceof Error ? waitErr.message : String(waitErr);
+      throw new SlabTxBroadcastError(
+        `ERC-721 ${fnName} tx ${txHash} broadcast but confirmation ambiguous: ${msg}`,
+        txHash,
+        false,
+      );
+    }
     if (receipt.status !== "success") {
-      throw new Error(`ERC-721 ${useSafeWithdraw ? "safeWithdrawToWallet" : "withdrawToWallet"} tx ${txHash} reverted.`);
+      throw new SlabTxBroadcastError(`ERC-721 ${fnName} tx ${txHash} reverted.`, txHash, true);
     }
     return {
       txHash: txHash.toLowerCase(),
@@ -329,19 +436,38 @@ export class ArcSlabNftService implements IArcSlabNftService {
       ),
     });
 
-    const txHash = await walletClient.writeContract({
-      address: contractAddress,
-      abi: SEALPACK_SLAB_ABI,
-      functionName: "burnVaulted",
-      args: [BigInt(params.tokenId)],
-      nonce: params.nonce,
-    });
-    const receipt = await this.publicClient.waitForTransactionReceipt({
-      hash: txHash,
-      timeout: 45_000,
-    });
+    let txHash: `0x${string}`;
+    try {
+      txHash = await walletClient.writeContract({
+        address: contractAddress,
+        abi: SEALPACK_SLAB_ABI,
+        functionName: "burnVaulted",
+        args: [BigInt(params.tokenId)],
+        nonce: params.nonce,
+      });
+    } catch (sendErr) {
+      const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+      if (AMBIGUOUS_BROADCAST_SEND_RE.test(msg)) {
+        throw new SlabTxBroadcastError(`ERC-721 burnVaulted broadcast ambiguous: ${msg}`, "", false);
+      }
+      throw new SlabPreBroadcastError(msg);
+    }
+    let receipt;
+    try {
+      receipt = await this.publicClient.waitForTransactionReceipt({
+        hash: txHash,
+        timeout: 45_000,
+      });
+    } catch (waitErr) {
+      const msg = waitErr instanceof Error ? waitErr.message : String(waitErr);
+      throw new SlabTxBroadcastError(
+        `ERC-721 burnVaulted tx ${txHash} broadcast but confirmation ambiguous: ${msg}`,
+        txHash,
+        false,
+      );
+    }
     if (receipt.status !== "success") {
-      throw new Error(`ERC-721 burnVaulted tx ${txHash} reverted.`);
+      throw new SlabTxBroadcastError(`ERC-721 burnVaulted tx ${txHash} reverted.`, txHash, true);
     }
     return {
       txHash: txHash.toLowerCase(),
@@ -402,5 +528,52 @@ export class ArcSlabNftService implements IArcSlabNftService {
       contractExplorerUrl: `${this.netCfg.arc.explorerUrl}/address/${contractLower}`,
       tokenExplorerUrl: `${this.netCfg.arc.explorerUrl}/token/${contractLower}/instance/${params.tokenId}`,
     };
+  }
+
+  async getOnChainTokenIdForCard(
+    cardInstanceId: string,
+    contractAddress?: string,
+  ): Promise<SlabOnChainMintLookup> {
+    const target = this.resolveContractAddress(contractAddress);
+    const cardHash = keccak256(stringToBytes(cardInstanceId));
+    const tokenIdBig = await this.publicClient.readContract({
+      address: target,
+      abi: SEALPACK_SLAB_ABI,
+      functionName: "tokenByCardHash",
+      args: [cardHash],
+    });
+    if (!tokenIdBig || tokenIdBig === 0n) {
+      return {
+        minted: false,
+        tokenId: null,
+        burned: false,
+        contractAddress: target.toLowerCase(),
+      };
+    }
+    const prov = await this.publicClient.readContract({
+      address: target,
+      abi: SEALPACK_SLAB_ABI,
+      functionName: "slabProvenance",
+      args: [tokenIdBig],
+    });
+    return {
+      minted: true,
+      tokenId: tokenIdBig.toString(),
+      burned: Boolean(prov[4]),
+      contractAddress: target.toLowerCase(),
+    };
+  }
+
+  async getTransactionReceiptStatus(txHash: string): Promise<"CONFIRMED" | "REVERTED" | "UNKNOWN"> {
+    const clean = txHash.trim() as `0x${string}`;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(clean)) return "UNKNOWN";
+    try {
+      const receipt = await this.publicClient.getTransactionReceipt({ hash: clean });
+      if (receipt.status === "success") return "CONFIRMED";
+      if (receipt.status === "reverted") return "REVERTED";
+      return "UNKNOWN";
+    } catch {
+      return "UNKNOWN";
+    }
   }
 }

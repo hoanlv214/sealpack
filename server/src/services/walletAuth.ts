@@ -157,9 +157,19 @@ export class WalletAuthService {
     return this.adminWallets.has(String(wallet).trim().toLowerCase());
   }
 
-  private buildSignInMessage(wallet: string, nonce: string, issuedAt: string): string {
+  private buildSignInMessage(
+    wallet: string,
+    nonce: string,
+    issuedAt: string,
+    domain?: string,
+  ): string {
+    const cleanDomain = String(domain || "")
+      .trim()
+      .replace(/[^a-zA-Z0-9.:-]/g, "")
+      .slice(0, 120);
     return [
       "SealPack Vault Sign-In",
+      ...(cleanDomain ? [`Domain: ${cleanDomain}`] : []),
       `Wallet: ${wallet.toLowerCase()}`,
       `Chain ID: ${this.chainId}`,
       `Nonce: ${nonce}`,
@@ -399,7 +409,10 @@ export class WalletAuthService {
     };
   }
 
-  async issueNonce(walletInput: string): Promise<{
+  async issueNonce(
+    walletInput: string,
+    domain?: string,
+  ): Promise<{
     nonce: string;
     wallet: string;
     message: string;
@@ -412,7 +425,7 @@ export class WalletAuthService {
     const issuedAt = new Date(nowMs).toISOString();
     const expiresAtMs = nowMs + NONCE_TTL_MS;
     const expiresAt = new Date(expiresAtMs).toISOString();
-    const message = this.buildSignInMessage(walletLower, nonce, issuedAt);
+    const message = this.buildSignInMessage(walletLower, nonce, issuedAt, domain);
     await this.storeNonce(nonce, walletLower, message, expiresAt, expiresAtMs);
     return { nonce, wallet: walletLower, message, expiresAt };
   }

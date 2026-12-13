@@ -128,8 +128,18 @@ export async function computeMachineEvReport(
       .filter((d) => d.fmvUsdc >= config.packPriceUsdc)
       .reduce((acc, d) => acc + d.remainingCopies, 0);
 
-    const breakEvenProbabilityPct =
-      totalRemainingCopies > 0
+    // G2-2: In the deep sniper zone (<=25 slots) never derive odds from the live remaining deck;
+    // fall back to the static base distribution so nothing about the remaining slots leaks.
+    const deepZoneForOdds = stats.remainingCount > 0 && stats.remainingCount <= 25;
+    const baseTotalCopies = config.cards.reduce((acc, c) => acc + c.poolCopies, 0);
+    const baseBreakEvenCopies = config.cards
+      .filter((c) => c.fmvUsdc >= config.packPriceUsdc)
+      .reduce((acc, c) => acc + c.poolCopies, 0);
+    const breakEvenProbabilityPct = deepZoneForOdds
+      ? baseTotalCopies > 0
+        ? roundUsdc((baseBreakEvenCopies / baseTotalCopies) * 100, 2)
+        : 0
+      : totalRemainingCopies > 0
         ? roundUsdc((breakEvenCopies / totalRemainingCopies) * 100, 2)
         : 0;
 
@@ -145,10 +155,13 @@ export async function computeMachineEvReport(
     const mythicRow = stats.odds.find((o) => o.rarity === "mythic");
     const epicRow = stats.odds.find((o) => o.rarity === "epic");
 
-    const topRemainingChaseCards = distribution
-      .filter((d) => (d.rarity === "mythic" || d.rarity === "epic") && d.remainingCopies > 0)
-      .sort((a, b) => b.fmvUsdc - a.fmvUsdc)
-      .slice(0, 6);
+    const inDeepSniperZone = stats.remainingCount > 0 && stats.remainingCount <= 25;
+    const topRemainingChaseCards = inDeepSniperZone
+      ? []
+      : distribution
+          .filter((d) => (d.rarity === "mythic" || d.rarity === "epic") && d.remainingCopies > 0)
+          .sort((a, b) => b.fmvUsdc - a.fmvUsdc)
+          .slice(0, 6);
 
     const depletionPct =
       stats.totalSlots > 0

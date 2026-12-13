@@ -40,6 +40,7 @@ import type {
   LeaderboardSortBy,
   MintStatus,
   OnChainVerificationDTO,
+  OutboxJobType,
   OwnershipState,
   PaginationMetaDTO,
   PlayDeckDuelResultDTO,
@@ -54,6 +55,8 @@ import {
   JsonFileRepository,
   PostgresRepository,
   type IStateRepository,
+  type OutboxDiagnosticsDTO,
+  type PoolSealOutboxInput,
   type StorageHealth,
 } from "../db/repository.js";
 import {
@@ -66,9 +69,19 @@ import {
   type VerifyInboundPaymentOptions,
 } from "./arcUsdc.js";
 import type { NoncePurpose } from "../db/slabNftSqlRepo.js";
-import { ArcSlabNftService, type IArcSlabNftService } from "./arcSlabNft.js";
+import { ArcSlabNftService, classifySlabTxError, type IArcSlabNftService } from "./arcSlabNft.js";
 import type { IMorseWalrusService, WalrusReadVerification } from "./morseWalrus.js";
-import { OutboxWorker } from "./outboxWorker.js";
+import {
+  OutboxWorker,
+  type OutboxLane,
+  type OutboxWorkerOptions,
+  type OutboxWorkerStatusDTO,
+} from "./outboxWorker.js";
+import {
+  BackfillReconciler,
+  type BackfillReportDTO,
+  type BackfillRunOptions,
+} from "./backfillReconciler.js";
 import {
   assertNoMixedFundingFlags,
   assertPaymentPayerMatches,
@@ -108,12 +121,13 @@ export interface PullRecord {
   buybackRate: number;
   buybackValueUsdc: number;
   buybackExpiresAt: string;
-  status: "OWNED" | "BOUGHT_BACK" | "BUYBACK_PENDING" | "TRADE_PENDING" | "WITHDRAW_PENDING" | "WITHDRAWN";
+  status: "OWNED" | "BOUGHT_BACK" | "BUYBACK_PENDING" | "TRADE_PENDING" | "WITHDRAW_PENDING" | "WITHDRAWN" | "FROZEN";
   ownershipState?: OwnershipState;
   mintStatus?: MintStatus;
   isDemoSponsored?: boolean;
   fundingSource?: CardFundingSource;
   arcPayment: ArcPaymentProof;
+  vaultOrderIds?: `0x${string}`[];
   arcBuyback?: ArcPayoutReceipt;
   walrusPoolSeal?: WalrusSealAnchor;
   walrusPullProof?: WalrusSealAnchor;
@@ -172,6 +186,7 @@ export interface StoreDeps {
   repo?: IStateRepository;
   disableOutboxTimer?: boolean;
   networkConfig?: NetworkRuntimeConfig;
+  outboxWorkerOptions?: OutboxWorkerOptions;
 }
 
 export class SealPackStore {
@@ -181,6 +196,7 @@ export class SealPackStore {
   private slabNft: IArcSlabNftService;
   private repo: IStateRepository;
   private outboxWorker: OutboxWorker;
+  private backfillReconciler: BackfillReconciler;
   private disableOutboxTimer: boolean;
   private state: PersistedState | null = null;
   private initPromise: Promise<void> | null = null;
@@ -188,6 +204,7 @@ export class SealPackStore {
   private inflightTxHashes = new Set<string>();
   private inflightBuybacks = new Set<string>();
   private inflightVaultOps = new Set<string>();
+  private inflightBattleOps = new Set<string>();
   private machineLocks = new Map<MachineId, Promise<unknown>>();
   private pendingWalrusAnchors = new Map<string, Promise<void>>();
 
@@ -214,11 +231,24 @@ export class SealPackStore {
       {
         onPullsUpdated: (pulls) => this.syncPullsIntoMemory(pulls),
         onVaultUpdated: (vault) => this.syncVaultIntoMemory(vault),
+        onPoolUpdated: (pool) => this.syncPoolIntoMemory(pool),
         buildBuybackPayload: (ctx) => buildBuybackAnchorPayload(ctx, this.netCfg),
       },
       undefined,
       this.slabNft,
       this.netCfg,
+      deps.outboxWorkerOptions,
+    );
+
+    this.backfillReconciler = new BackfillReconciler(
+      this.repo,
+      this.arc,
+      this.slabNft,
+      this.outboxWorker,
+      this.netCfg,
+      {
+        buildPoolSealPayload: (pool) => this.buildPoolSealPayload(pool),
+      },
     );
   }
 
@@ -246,6 +276,29 @@ export class SealPackStore {
     }
   }
 
+  private syncPoolIntoMemory(pool: MachinePool): void {
+    if (!this.state) return;
+    const current = this.state.pools[pool.machineId];
+    if (current && current.poolId === pool.poolId) {
+      current.walrusSeal = {
+        ...(pool.walrusSeal || current.walrusSeal),
+        sealedAt: current.walrusSeal?.sealedAt || pool.walrusSeal?.sealedAt || current.createdAt,
+      } as WalrusSealAnchor;
+    }
+    for (const pull of this.state.pulls) {
+      if (
+        pull.poolId === pool.poolId &&
+        pool.walrusSeal &&
+        (!pull.walrusPoolSeal || pull.walrusPoolSeal.mode !== "live_walrus_morse")
+      ) {
+        pull.walrusPoolSeal = {
+          ...pool.walrusSeal,
+          sealedAt: pull.walrusPoolSeal?.sealedAt || pool.walrusSeal.sealedAt,
+        };
+      }
+    }
+  }
+
   private kickSlabMints(cardInstanceIds: string[]): void {
     if (!this.slabNft.getContractInfo().enabled || !this.repo.claimNextOutboxJob) return;
     const ids = cardInstanceIds.slice();
@@ -262,6 +315,9 @@ export class SealPackStore {
   }
 
   private kickOutboxAnchor(keys: string[], jobId: string): void {
+    if (this.outboxWorker.isWalrusCircuitOpen()) {
+      return;
+    }
     const p = this.outboxWorker
       .processNextJob(jobId)
       .then(() => undefined)
@@ -385,8 +441,376 @@ export class SealPackStore {
     }
   }
 
-  async processOutboxOnce(): Promise<number> {
-    return this.outboxWorker.processAllPending(20);
+  private async settleEscrowedOrderStrict(payment: ArcPaymentProof, anchorRef: string): Promise<void> {
+    if (!payment.orderId || payment.sponsored || !this.arc.settleEscrowedOrder) return;
+    const routerAddr = this.arc.getVaultRouterAddress?.() || payment.recipient;
+    let allocated: { fromAddress: string; nonce?: number } = { fromAddress: "", nonce: undefined };
+    try {
+      allocated = await this.allocateRelayerNonce("VAULT_SETTLE", payment.orderId, routerAddr);
+      const settled = await this.arc.settleEscrowedOrder(payment.orderId, anchorRef, allocated.nonce);
+      await this.markRelayerNonce(allocated.fromAddress, allocated.nonce, "CONFIRMED", settled.txHash);
+      if (this.repo.completeVaultSettlementJob) {
+        await this.repo.completeVaultSettlementJob(payment.orderId).catch(() => {});
+      }
+    } catch (err) {
+      if (err instanceof BroadcastAmbiguousError) {
+        await this.markRelayerNonce(allocated.fromAddress, allocated.nonce, "UNKNOWN", err.txHash);
+        if (this.arc.getEscrowedOrderStatus) {
+          try {
+            const st = await this.arc.getEscrowedOrderStatus(payment.orderId);
+            if (st.status === 2) {
+              await this.repo.completeVaultSettlementJob?.(payment.orderId).catch(() => {});
+              return;
+            }
+          } catch {
+            // fail-closed below
+          }
+        }
+        // G1: Never strand user funds. Durable refund job resolves on-chain status:
+        // status=1 -> relayerRefund, status=2 (settle actually landed) -> idempotent payout, status=3 -> no-op.
+        await this.refundOrScheduleRejectedPayment(payment, `settle_ambiguous:${anchorRef}`, true).catch((qErr) => {
+          console.error(
+            `[SealPackStore:SECURITY_ALERT] Failed to queue refund for ambiguous settle ${payment.orderId}:`,
+            qErr instanceof Error ? qErr.message : qErr,
+          );
+        });
+        throw new Error(
+          `Escrow settlement confirmation ambiguous for order ${payment.orderId} (tx ${err.txHash}); fulfillment cancelled and refund scheduled.`,
+        );
+      }
+      await this.markRelayerNonce(allocated.fromAddress, allocated.nonce, "FAILED");
+      await this.refundOrScheduleRejectedPayment(payment, `settle_failed:${anchorRef}`, false).catch(() => {});
+      throw new Error(
+        `Escrow settlement failed for order ${payment.orderId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async refundOrScheduleRejectedPayment(
+    payment: ArcPaymentProof,
+    reason: string,
+    alreadySettled: boolean,
+  ): Promise<void> {
+    if (payment.sponsored || !payment.orderId) return;
+    const orderId = payment.orderId;
+    if (!alreadySettled) {
+      if (!this.arc.relayerRefundOrder) return;
+      try {
+        if (this.arc.getEscrowedOrderStatus) {
+          const st = await this.arc.getEscrowedOrderStatus(orderId);
+          if (st.status !== 1) return;
+        }
+        const routerAddr = this.arc.getVaultRouterAddress?.() || payment.recipient;
+        const alloc = await this.allocateRelayerNonce("VAULT_REFUND", orderId, routerAddr);
+        try {
+          const refTx = await this.arc.relayerRefundOrder(orderId, reason.slice(0, 120), alloc.nonce);
+          await this.markRelayerNonce(alloc.fromAddress, alloc.nonce, "CONFIRMED", refTx.txHash);
+        } catch (e) {
+          if (e instanceof BroadcastAmbiguousError) {
+            await this.markRelayerNonce(alloc.fromAddress, alloc.nonce, "UNKNOWN", e.txHash);
+          } else {
+            await this.markRelayerNonce(alloc.fromAddress, alloc.nonce, "FAILED");
+          }
+          throw e;
+        }
+      } catch (err) {
+        console.warn(`[SealPackStore] Best-effort relayerRefund skipped (${orderId}):`, err instanceof Error ? err.message : err);
+      }
+      return;
+    }
+
+    if (this.repo.enqueueRejectedOrderRefundJob) {
+      const jobId = await this.repo.enqueueRejectedOrderRefundJob({
+        orderId,
+        recipientWallet: payment.payer,
+        amountUsdc: payment.amountUsdc,
+        reason: reason.slice(0, 120),
+      });
+      await this.outboxWorker.processNextJob(jobId).catch((err) => {
+        console.warn(`[SealPackStore] Rejected-order refund ${jobId} deferred to outbox:`, err instanceof Error ? err.message : err);
+      });
+    } else if (this.arc.executeBuybackPayout && payment.amountUsdc > 0) {
+      if (!this.arc.getVaultRouterAddress?.()) {
+        console.error(
+          `[SealPackStore:SECURITY_ALERT] Refund for ${orderId} requires manual review: direct-treasury mode has no idempotent payout path.`,
+        );
+        return;
+      }
+      try {
+        await this.arc.executeBuybackPayout(payment.payer, payment.amountUsdc, {
+          payoutId: `rejected_refund_${orderId.toLowerCase()}`,
+          walrusRevealSha256: `rejected:${orderId.toLowerCase()}`,
+        });
+      } catch (err) {
+        console.warn(`[SealPackStore] Fallback rejected-order refund failed (${orderId}):`, err instanceof Error ? err.message : err);
+      }
+    }
+  }
+
+  private async assertVaultOrdersSettled(
+    cardInstanceIds: string[],
+    actorWallet: string,
+    actionLabel: string,
+  ): Promise<void> {
+    const state = this.state!;
+    const orderIdsToVerify = new Set<`0x${string}`>();
+    const allVaults = [state.activeVault, ...(state.archivedVaults || [])].filter(Boolean);
+
+    for (const id of cardInstanceIds) {
+      const memPull = state.pulls.find((p) => p.pullId === id);
+      if (memPull?.arcPayment?.orderId) {
+        orderIdsToVerify.add(memPull.arcPayment.orderId.toLowerCase() as `0x${string}`);
+      }
+      for (const oid of memPull?.vaultOrderIds || []) {
+        if (oid && /^0x[0-9a-fA-F]{64}$/.test(oid)) {
+          orderIdsToVerify.add(oid.toLowerCase() as `0x${string}`);
+        }
+      }
+      if (memPull?.poolId?.startsWith("vault_")) {
+        const v = allVaults.find((x) => x.vaultId === memPull.poolId);
+        for (const c of v?.contributions || []) {
+          if (c.arcPayment?.orderId && /^0x[0-9a-fA-F]{64}$/.test(c.arcPayment.orderId)) {
+            orderIdsToVerify.add(c.arcPayment.orderId.toLowerCase() as `0x${string}`);
+          }
+        }
+      }
+    }
+    if (this.repo.getVaultOrderIdsForCards) {
+      const dbOrderIds = await this.repo.getVaultOrderIdsForCards(cardInstanceIds);
+      for (const oid of dbOrderIds) {
+        if (oid && /^0x[0-9a-fA-F]{64}$/.test(oid)) {
+          orderIdsToVerify.add(oid.toLowerCase() as `0x${string}`);
+        }
+      }
+    }
+    if (orderIdsToVerify.size === 0) return;
+
+    const freezeOrderLocallyAndInDb = async (orderIdHex: `0x${string}`) => {
+      console.error(`[SealPackStore:SECURITY_ALERT] Escrow order ${orderIdHex} is REFUNDED on-chain during ${actionLabel}; freezing cards!`);
+      const res = await this.repo.freezeCardsForRefundedOrder?.({
+        orderId: orderIdHex,
+        reason: `Detected REFUNDED escrow order during ${actionLabel}`,
+      });
+      const frozenSet = new Set(res?.frozenCardInstanceIds || []);
+      const vaultIdsWithOrder = new Set(
+        allVaults
+          .filter((v) =>
+            (v.contributions || []).some((c) => c.arcPayment?.orderId?.toLowerCase() === orderIdHex),
+          )
+          .map((v) => v.vaultId),
+      );
+      for (const p of state.pulls) {
+        const matches =
+          frozenSet.has(p.pullId) ||
+          p.arcPayment?.orderId?.toLowerCase() === orderIdHex ||
+          (p.vaultOrderIds || []).some((x) => x.toLowerCase() === orderIdHex) ||
+          (p.poolId && vaultIdsWithOrder.has(p.poolId));
+        if (matches && p.status !== "BOUGHT_BACK" && p.status !== "WITHDRAWN") {
+          p.status = "FROZEN";
+          p.ownershipState = "FROZEN";
+        }
+      }
+    };
+
+    if (this.arc.getEscrowedOrderStatus) {
+      for (const orderIdHex of orderIdsToVerify) {
+        let orderSt = await this.arc.getEscrowedOrderStatus(orderIdHex);
+        if (orderSt.status === 3) {
+          await freezeOrderLocallyAndInDb(orderIdHex);
+          throw new Error(
+            `Escrow order ${orderIdHex} is not settled on-chain (REFUNDED); card(s) have been frozen and ${actionLabel} is blocked.`,
+          );
+        }
+        if (orderSt.status === 1) {
+          await this.settleEscrowedOrderReliable(
+            {
+              payer: actorWallet || orderSt.payer || "",
+              recipient: this.arc.getVaultRouterAddress?.() || "",
+              amountUsdc: 0,
+              txHash: "",
+              blockNumber: 0,
+              blockHash: "",
+              explorerUrl: "",
+              sponsored: false,
+              orderId: orderIdHex,
+            },
+            `pre-action:${orderIdHex}`,
+          );
+          orderSt = await this.arc.getEscrowedOrderStatus(orderIdHex);
+          if (orderSt.status === 3) {
+            await freezeOrderLocallyAndInDb(orderIdHex);
+            throw new Error(
+              `Escrow order ${orderIdHex} is not settled on-chain (REFUNDED); card(s) have been frozen and ${actionLabel} is blocked.`,
+            );
+          }
+        }
+        if (orderSt.status !== 2) {
+          throw new Error(
+            `Escrow order ${orderIdHex} is not settled on-chain yet (status=${orderSt.status}); ${actionLabel} is paused until settlement completes.`,
+          );
+        }
+      }
+    } else if (this.repo.hasPendingVaultSettlement) {
+      const pendingOrders = await this.repo.hasPendingVaultSettlement(Array.from(orderIdsToVerify));
+      for (const oid of pendingOrders) {
+        const orderIdHex = oid as `0x${string}`;
+        await this.settleEscrowedOrderReliable(
+          {
+            payer: actorWallet,
+            recipient: this.arc.getVaultRouterAddress?.() || "",
+            amountUsdc: 0,
+            txHash: "",
+            blockNumber: 0,
+            blockHash: "",
+            explorerUrl: "",
+            sponsored: false,
+            orderId: orderIdHex,
+          },
+          `pre-action:${orderIdHex}`,
+        );
+        const stillPending = await this.repo.hasPendingVaultSettlement([orderIdHex]);
+        if (stillPending.length > 0) {
+          throw new Error(
+            `Escrow order ${orderIdHex} is not settled on-chain yet; ${actionLabel} is paused until settlement completes.`,
+          );
+        }
+      }
+    }
+  }
+
+  private async assertSlabCustodyBeforeBuyback(cardInstanceIds: string[]): Promise<void> {
+    const info = this.slabNft.getContractInfo();
+    if (!info.enabled || !info.vaultCustodian) return;
+    const vaultLower = info.vaultCustodian.toLowerCase();
+
+    let custodyRows: Array<{
+      cardInstanceId: string;
+      mintStatus: MintStatus;
+      erc721Contract: string | null;
+      erc721TokenId: string | null;
+      ownershipState: OwnershipState;
+    }> = [];
+
+    if (this.repo.getSlabCustodyInfoForCards) {
+      custodyRows = await this.repo.getSlabCustodyInfoForCards(cardInstanceIds);
+    } else if (this.repo.getCardDetail && this.state) {
+      for (const id of cardInstanceIds) {
+        const d = await this.repo.getCardDetail(id, this.state);
+        if (d) {
+          custodyRows.push({
+            cardInstanceId: d.cardInstanceId,
+            mintStatus: d.mintStatus,
+            erc721Contract: d.erc721Contract,
+            erc721TokenId: d.erc721TokenId,
+            ownershipState: d.ownershipState,
+          });
+        }
+      }
+    }
+
+    for (const row of custodyRows) {
+      if (row.ownershipState === "FROZEN") {
+        throw new Error(`Card ${row.cardInstanceId} is frozen due to refunded escrow payment; buyback is blocked.`);
+      }
+      if (row.mintStatus !== "MINTED_ONCHAIN" || !row.erc721TokenId) continue;
+      const onChain = await this.slabNft.verifyOnChainOwner({
+        tokenId: row.erc721TokenId,
+        contractAddress: row.erc721Contract || info.contractAddress || undefined,
+      });
+      if (onChain.burned || !onChain.onChainOwner || onChain.onChainOwner.toLowerCase() !== vaultLower) {
+        throw new Error(
+          `Cannot execute buyback for card ${row.cardInstanceId}: on-chain ERC-721 #${row.erc721TokenId} is no longer held by vault custodian (owner=${onChain.burned ? "burned" : onChain.onChainOwner || "unknown"}).`,
+        );
+      }
+    }
+  }
+
+  async processOutboxOnce(opts?: { ignoreCircuitBreaker?: boolean }): Promise<number> {
+    return this.outboxWorker.processAllPending(20, opts);
+  }
+
+  getOutboxWorkerStatus(): OutboxWorkerStatusDTO {
+    return this.outboxWorker.getStatus();
+  }
+
+  resetWalrusCircuit(): void {
+    this.outboxWorker.resetWalrusCircuit();
+  }
+
+  async runStartupRecovery(): Promise<BackfillReportDTO | null> {
+    await this.ensureInitialized();
+    return this.backfillReconciler.runStartupRecovery();
+  }
+
+  async getOutboxStatus(): Promise<{
+    worker: OutboxWorkerStatusDTO;
+    diagnostics: OutboxDiagnosticsDTO | null;
+  }> {
+    await this.ensureInitialized();
+    const diagnostics = this.repo.getOutboxDiagnostics
+      ? await this.repo.getOutboxDiagnostics()
+      : null;
+    return {
+      worker: this.outboxWorker.getStatus(),
+      diagnostics,
+    };
+  }
+
+  async runBackfill(
+    opts?: BackfillRunOptions & { resetWalrusCircuit?: boolean },
+  ): Promise<BackfillReportDTO> {
+    await this.ensureInitialized();
+    if (opts?.resetWalrusCircuit) {
+      this.outboxWorker.resetWalrusCircuit();
+    }
+    return this.backfillReconciler.runBackfill(opts);
+  }
+
+  async requeueDeadLetterJobs(params?: {
+    lane?: OutboxLane;
+    jobTypes?: OutboxJobType[];
+    limit?: number;
+    includeFailClosed?: boolean;
+    resetWalrusCircuit?: boolean;
+  }): Promise<{ requeuedJobIds: string[]; status: OutboxWorkerStatusDTO }> {
+    await this.ensureInitialized();
+    if (params?.resetWalrusCircuit !== false) {
+      this.outboxWorker.resetWalrusCircuit();
+    }
+    let effectiveTypes = params?.jobTypes;
+    if ((!effectiveTypes || effectiveTypes.length === 0) && params?.lane) {
+      effectiveTypes =
+        params.lane === "arc"
+          ? [
+              "SETTLE_VAULT_ORDER",
+              "RECONCILE_ARC_PAYOUT",
+              "REFUND_GIFT_ORDER",
+              "WITHDRAW_ARC_ERC721",
+              "BURN_ARC_ERC721",
+              "MINT_ARC_ERC721",
+            ]
+          : [
+              "ANCHOR_WALRUS_POOL_SEAL",
+              "ANCHOR_WALRUS_VAULT_SEAL",
+              "ANCHOR_WALRUS_REVEAL",
+              "ANCHOR_WALRUS_BUYBACK",
+              "ANCHOR_WALRUS_BATTLE",
+              "ANCHOR_WALRUS_GIFT",
+              "ANCHOR_WALRUS_TRADE",
+              "ANCHOR_WALRUS_VAULT_REVEAL",
+            ];
+    }
+    const res = this.repo.requeueDeadLetterJobs
+      ? await this.repo.requeueDeadLetterJobs({
+          jobTypes: effectiveTypes,
+          limit: params?.limit,
+          includeFailClosed: params?.includeFailClosed,
+        })
+      : { requeuedJobIds: [] };
+    return {
+      requeuedJobIds: res.requeuedJobIds,
+      status: this.outboxWorker.getStatus(),
+    };
   }
 
   async getStorageHealth(): Promise<StorageHealth> {
@@ -398,6 +822,7 @@ export class SealPackStore {
   }
 
   async close(): Promise<void> {
+    this.backfillReconciler.stop();
     this.outboxWorker.stop();
     await this.flushPendingAnchors();
     await this.repo.close();
@@ -449,8 +874,8 @@ export class SealPackStore {
     return staged;
   }
 
-  private async sealPoolToWalrus(pool: MachinePool): Promise<MachinePool> {
-    const sealPayload = {
+  private buildPoolSealPayload(pool: MachinePool): Record<string, unknown> {
+    return {
       schema: "sealpack.pool-deck.v1",
       poolId: pool.poolId,
       machineId: pool.machineId,
@@ -466,6 +891,30 @@ export class SealPackStore {
         commitment: s.commitment,
       })),
     };
+  }
+
+  private stagePoolForAsyncSeal(pool: MachinePool): PoolSealOutboxInput {
+    const collection = this.netCfg.morse.collections.packPools;
+    const entryName = `${pool.poolId}`;
+    const sealPayload = this.buildPoolSealPayload(pool);
+    const staged = buildStagedWalrusAnchor(collection, entryName, sealPayload, this.netCfg);
+    // Use pool.createdAt so sealedBeforePayment remains true once Walrus anchors in background
+    staged.sealedAt = pool.createdAt;
+    pool.walrusSeal = staged;
+    return {
+      jobId: `job_walpool_${pool.poolId}`.slice(0, 120),
+      idempotencyKey: `walrus_pool_seal:${pool.poolId}`,
+      machineId: pool.machineId,
+      poolId: pool.poolId,
+      collection,
+      entryName,
+      receiptContentSha256: staged.contentSha256,
+      sealPayload,
+    };
+  }
+
+  private async sealPoolToWalrus(pool: MachinePool): Promise<MachinePool> {
+    const sealPayload = this.buildPoolSealPayload(pool);
     pool.walrusSeal = await this.morse.sealEntry(
       this.netCfg.morse.collections.packPools,
       `${pool.poolId}`,
@@ -501,6 +950,7 @@ export class SealPackStore {
         this.state = loaded;
         if (this.repo.kind === "postgres" && !this.disableOutboxTimer) {
           this.outboxWorker.start(3000);
+          this.backfillReconciler.start(5 * 60_000);
         }
         return;
       }
@@ -524,6 +974,10 @@ export class SealPackStore {
         archivedVaults: [],
       };
       await this.repo.saveFullState(this.state);
+      if (this.repo.kind === "postgres" && !this.disableOutboxTimer) {
+        this.outboxWorker.start(3000);
+        this.backfillReconciler.start(5 * 60_000);
+      }
     })();
 
     try {
@@ -542,7 +996,15 @@ export class SealPackStore {
 
     const nextBatch = (state.batchCounters[machineId] || 1) + 1;
     state.batchCounters[machineId] = nextBatch;
-    const fresh = await this.sealPoolToWalrus(generateMachinePool(machineId, nextBatch));
+    const candidate = generateMachinePool(machineId, nextBatch);
+    if (this.repo.claimNextOutboxJob) {
+      const poolSealOutbox = this.stagePoolForAsyncSeal(candidate);
+      state.pools[machineId] = candidate;
+      await this.repo.savePool(candidate, state, poolSealOutbox);
+      this.kickOutboxAnchor([`pool:${candidate.poolId}`], poolSealOutbox.jobId);
+      return candidate;
+    }
+    const fresh = await this.sealPoolToWalrus(candidate);
     state.pools[machineId] = fresh;
     await this.repo.savePool(fresh, state);
     return fresh;
@@ -552,23 +1014,66 @@ export class SealPackStore {
     return this.withMachineLock(machineId, () => this.ensurePoolRestockedUnlocked(machineId));
   }
 
-  private async ensurePoolCapacity(machineId: MachineId, neededSlots: number): Promise<MachinePool> {
+  private async preparePoolsForAtomicDraw(
+    machineId: MachineId,
+    neededSlots: number,
+  ): Promise<{
+    activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
+  }> {
     return this.withMachineLock(machineId, async () => {
       await this.ensureInitialized();
       const state = this.state!;
+      if (this.repo.getPoolSnapshot) {
+        const dbPool = await this.repo.getPoolSnapshot(machineId);
+        if (dbPool) {
+          state.pools[machineId] = dbPool;
+          state.batchCounters[machineId] = Math.max(state.batchCounters[machineId] || 1, dbPool.batchNumber);
+        }
+      }
       const current = state.pools[machineId];
       const remainingCount = current.slots.filter((s) => !s.opened).length;
-      if (remainingCount >= neededSlots) return current;
+      if (remainingCount >= neededSlots) {
+        return { activePool: current };
+      }
 
-      // Only roll over to a fresh batch when the current pool truly cannot satisfy the requested atomic draw,
-      // and serialize the restock inside the per-machine lock so concurrent callers never double-restock (#7).
+      // M1: Prepare overflowPool WITHOUT discarding or replacing activePool's remaining slots.
       const nextBatch = (state.batchCounters[machineId] || 1) + 1;
       state.batchCounters[machineId] = nextBatch;
-      const fresh = await this.sealPoolToWalrus(generateMachinePool(machineId, nextBatch));
-      state.pools[machineId] = fresh;
-      await this.repo.savePool(fresh, state);
-      return fresh;
+      const candidate = generateMachinePool(machineId, nextBatch);
+      if (this.repo.claimNextOutboxJob) {
+        const overflowPoolSealOutbox = this.stagePoolForAsyncSeal(candidate);
+        return { activePool: current, overflowPool: candidate, overflowPoolSealOutbox };
+      }
+      const fresh = await this.sealPoolToWalrus(candidate);
+      return { activePool: current, overflowPool: fresh };
     });
+  }
+
+  static sanitizePublicMachineStats(machine: MachineConfig, stats: LiveMachineStats): LiveMachineStats {
+    const inDeepSniperZone = stats.remainingCount > 0 && stats.remainingCount <= 25;
+    if (!inDeepSniperZone) {
+      return {
+        ...stats,
+        liveEvUsdc: roundUsdc(stats.liveEvUsdc, 3),
+        liveBuybackEvUsdc: roundUsdc(stats.liveBuybackEvUsdc, 3),
+      };
+    }
+    return {
+      ...stats,
+      liveEvUsdc: roundUsdc(stats.baseEvUsdc, 3),
+      liveBuybackEvUsdc: roundUsdc(stats.baseEvUsdc * machine.buybackRate, 3),
+      odds: stats.odds.map((row) => ({
+        ...row,
+        liveProbabilityPct: row.baseProbabilityPct,
+        remainingSlots: row.baseSlots,
+      })),
+      chaseCards: stats.chaseCards.map((entry) => ({
+        ...entry,
+        remainingCopies: 0,
+      })),
+    };
   }
 
   async getMachinesSummary(): Promise<Array<{ config: MachineConfig; stats: LiveMachineStats; walrusSeal?: WalrusSealAnchor; merkleRoot: string }>> {
@@ -576,9 +1081,10 @@ export class SealPackStore {
     const state = this.state!;
     return MACHINES.map((machine) => {
       const pool = state.pools[machine.id];
+      const rawStats = computeLiveMachineStats(machine, pool);
       return {
         config: machine,
-        stats: computeLiveMachineStats(machine, pool),
+        stats: SealPackStore.sanitizePublicMachineStats(machine, rawStats),
         walrusSeal: pool.walrusSeal,
         merkleRoot: pool.merkleRoot,
       };
@@ -640,6 +1146,63 @@ export class SealPackStore {
     }));
   }
 
+  private sortPullsDramaOrder(pulls: PullRecord[]): PullRecord[] {
+    const RARITY_RANK: Record<CardTemplate["rarity"], number> = {
+      common: 0,
+      uncommon: 1,
+      rare: 2,
+      epic: 3,
+      mythic: 4,
+    };
+    return pulls.sort((a, b) => {
+      const rankDiff = RARITY_RANK[a.card.rarity] - RARITY_RANK[b.card.rarity];
+      if (rankDiff !== 0) return rankDiff;
+      const fmvDiff = a.card.fmvUsdc - b.card.fmvUsdc;
+      if (fmvDiff !== 0) return fmvDiff;
+      return a.pullId < b.pullId ? -1 : a.pullId > b.pullId ? 1 : 0;
+    });
+  }
+
+  private async tryRecoverRedeemedRip(
+    txKey: string,
+    cleanWallet: string,
+    machine: MachineConfig,
+  ): Promise<{
+    pull: PullRecord;
+    pulls: PullRecord[];
+    bestPull: PullRecord;
+    machineStats: LiveMachineStats;
+    recovered: boolean;
+  } | null> {
+    const state = this.state!;
+    const normalizedKey = txKey.trim().toLowerCase();
+    let matched = state.pulls.filter((p) => p.arcPayment?.txHash?.toLowerCase() === normalizedKey);
+    if (matched.length === 0 && this.repo.getPullsByArcTxHash) {
+      matched = await this.repo.getPullsByArcTxHash(normalizedKey);
+    }
+    if (matched.length === 0) return null;
+
+    const walletLower = cleanWallet.toLowerCase();
+    if (matched.some((p) => p.isDemoSponsored)) return null;
+    if (!matched.every((p) => (p.payerWallet || p.ownerWallet || "").toLowerCase() === walletLower)) {
+      return null;
+    }
+    if (matched[0].machineId !== machine.id) {
+      return null;
+    }
+
+    const sorted = this.sortPullsDramaOrder(matched.slice());
+    const bestPull = sorted[sorted.length - 1];
+    const activePool = state.pools[machine.id];
+    return {
+      pull: bestPull,
+      pulls: sorted,
+      bestPull,
+      machineStats: SealPackStore.sanitizePublicMachineStats(machine, computeLiveMachineStats(machine, activePool)),
+      recovered: true,
+    };
+  }
+
   async ripPack(params: {
     machineId: MachineId;
     playerWallet: string;
@@ -647,11 +1210,13 @@ export class SealPackStore {
     quantity?: number;
     turboAutoBuyback?: boolean;
     demoSponsored?: boolean;
+    allowIdempotentRecovery?: boolean;
   }): Promise<{
     pull: PullRecord;
     pulls: PullRecord[];
     bestPull: PullRecord;
     machineStats: LiveMachineStats;
+    recovered?: boolean;
   }> {
     const machine = MACHINE_MAP[params.machineId];
     if (!machine) throw new Error(`Unknown machine '${params.machineId}'.`);
@@ -678,6 +1243,10 @@ export class SealPackStore {
       payment = await this.executeSponsoredPaymentUnified(totalPriceUsdc, `rip:${machine.id}:${Date.now()}`);
     } else if (params.txHash) {
       const normalizedTx = params.txHash.trim().toLowerCase();
+      if (params.allowIdempotentRecovery) {
+        const earlyRecovered = await this.tryRecoverRedeemedRip(normalizedTx, cleanWallet, machine);
+        if (earlyRecovered) return earlyRecovered;
+      }
       if (state.usedTxHashes[normalizedTx]) {
         throw new Error(`Arc transaction ${normalizedTx} was already redeemed for ${state.usedTxHashes[normalizedTx]}.`);
       }
@@ -703,19 +1272,25 @@ export class SealPackStore {
     const txKey = payment.txHash.toLowerCase();
     try {
       if (state.usedTxHashes[txKey]) {
+        if (params.allowIdempotentRecovery) {
+          const recovered = await this.tryRecoverRedeemedRip(txKey, cleanWallet, machine);
+          if (recovered) return recovered;
+        }
         throw new Error(`Replay rejected: Arc transaction ${txKey} already consumed.`);
       }
 
-      const RARITY_RANK: Record<CardTemplate["rarity"], number> = {
-        common: 0,
-        uncommon: 1,
-        rare: 2,
-        epic: 3,
-        mythic: 4,
-      };
+      // H1: Settle VaultRouter escrow on-chain BEFORE revealing cards or writing DB
+      let settledBeforeFulfill = false;
+      if (payment.orderId && !payment.sponsored && this.arc.settleEscrowedOrder) {
+        await this.settleEscrowedOrderStrict(payment, `rip:${machine.id}:${txKey}`);
+        settledBeforeFulfill = true;
+      }
+
       const now = new Date().toISOString();
       const buybackExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-      const { batchPulls, comboEntryName, comboReceiptPayload, initialStagedAnchor, revealJobId } =
+      let ripCommitResult;
+      try {
+        ripCommitResult =
         await this.withMachineLock(machine.id, async () => {
           for (let attempt = 0; attempt < 3; attempt++) {
             if (this.repo.getPoolSnapshot) {
@@ -733,6 +1308,7 @@ export class SealPackStore {
 
             for (let i = 0; i < quantity; i++) {
               const pool = await this.ensurePoolRestockedUnlocked(machine.id);
+              const pullCreatedAt = Date.parse(pool.createdAt) > Date.parse(now) ? pool.createdAt : now;
               const remainingIndices = pool.slots.filter((s) => !s.opened).map((s) => s.slotIndex);
               const entropySeed = quantity === 1 ? pool.poolId : `${pool.poolId}#${i}`;
               const { slotIndex, entropyDigest } = selectVerifiableSlot(
@@ -747,7 +1323,7 @@ export class SealPackStore {
               const cardFundingSource: CardFundingSource = payment.sponsored ? "SPONSORED_DEMO" : "REAL_USDC";
 
               chosen.opened = true;
-              chosen.openedAt = now;
+              chosen.openedAt = pullCreatedAt;
               chosen.pullId = pullId;
               touchedSlots.push({ pool, slotIndex });
               touchedPoolsMap.set(pool.poolId, pool);
@@ -771,7 +1347,7 @@ export class SealPackStore {
                 arcBlockNumber: payment.blockNumber,
                 packPriceUsdc: machine.packPriceUsdc,
                 buybackValueUsdc,
-                revealedAt: now,
+                revealedAt: pullCreatedAt,
               };
 
               const pull: PullRecord = {
@@ -795,7 +1371,7 @@ export class SealPackStore {
                 fundingSource: cardFundingSource,
                 arcPayment: payment,
                 walrusPoolSeal: pool.walrusSeal,
-                createdAt: now,
+                createdAt: pullCreatedAt,
               };
 
               pendingReceiptItems.push({ pull, payload: walrusReceiptPayload });
@@ -804,10 +1380,7 @@ export class SealPackStore {
             }
 
             // Put the highest-rarity / highest-FMV card last for dramatic video finale
-            localPulls.sort((a, b) => {
-              const diff = RARITY_RANK[a.card.rarity] - RARITY_RANK[b.card.rarity];
-              return diff !== 0 ? diff : a.card.fmvUsdc - b.card.fmvUsdc;
-            });
+            this.sortPullsDramaOrder(localPulls);
 
             const entryName =
               localPulls.length === 1
@@ -859,6 +1432,7 @@ export class SealPackStore {
                   receiptContentSha256: stagedAnchor.contentSha256,
                   receiptPayload: receiptPayload as Record<string, unknown>,
                 },
+                vaultSettlementOutbox: undefined,
               });
               // If combo rollover touched an earlier pool before creating fresh batch, persist its opened slots too
               for (const touchedPool of touchedPoolsMap.values()) {
@@ -879,6 +1453,22 @@ export class SealPackStore {
               delete state.usedTxHashes[txKey];
 
               const errMsg = err instanceof Error ? err.message : String(err);
+              const isTxConflict =
+                /txHash|used_tx|arc_tx|already consumed|already redeemed/i.test(errMsg) &&
+                /duplicate|23505|unique|already/i.test(errMsg);
+              if (isTxConflict && params.allowIdempotentRecovery) {
+                const recovered = await this.tryRecoverRedeemedRip(txKey, cleanWallet, machine);
+                if (recovered) {
+                  return {
+                    batchPulls: recovered.pulls,
+                    comboEntryName: entryName,
+                    comboReceiptPayload: receiptPayload,
+                    initialStagedAnchor: stagedAnchor,
+                    revealJobId: jobId,
+                    recoveredResult: recovered,
+                  };
+                }
+              }
               const isSlotCollision =
                 Boolean(this.repo.getPoolSnapshot) &&
                 !/txHash|used_tx|arc_tx/i.test(errMsg) &&
@@ -895,12 +1485,31 @@ export class SealPackStore {
               comboReceiptPayload: receiptPayload,
               initialStagedAnchor: stagedAnchor,
               revealJobId: jobId,
+              recoveredResult: null as {
+                pull: PullRecord;
+                pulls: PullRecord[];
+                bestPull: PullRecord;
+                machineStats: LiveMachineStats;
+                recovered: boolean;
+              } | null,
             };
           }
           throw new Error("Pack draw exhausted pool slot retries due to concurrent draws. Please retry.");
         });
+      } catch (commitErr) {
+        const msg = commitErr instanceof Error ? commitErr.message : String(commitErr);
+        const isReplayErr = /txHash|used_tx|arc_tx|already consumed|already redeemed/i.test(msg);
+        if (settledBeforeFulfill && !isReplayErr) {
+          await this.refundOrScheduleRejectedPayment(payment, `rip_db_failed:${machine.id}`, true).catch(() => {});
+        }
+        throw commitErr;
+      }
+      const { batchPulls, comboEntryName, comboReceiptPayload, initialStagedAnchor, revealJobId, recoveredResult } =
+        ripCommitResult;
 
-      await this.settleEscrowedOrderReliable(payment, initialStagedAnchor.contentSha256);
+      if (recoveredResult) {
+        return recoveredResult;
+      }
 
       if (this.repo.claimNextOutboxJob) {
         this.kickOutboxAnchor(
@@ -925,7 +1534,7 @@ export class SealPackStore {
         );
       }
 
-      // Turbo Mode: batch-sell all common / uncommon pulls in 1 Arc USDC tx (skip sponsored pulls)
+      void initialStagedAnchor;
       if (params.turboAutoBuyback && !payment.sponsored) {
         const autoSellIds = batchPulls
           .filter((p) => p.card.rarity === "common" || p.card.rarity === "uncommon")
@@ -945,7 +1554,7 @@ export class SealPackStore {
         pull: bestPull,
         pulls: batchPulls,
         bestPull,
-        machineStats: computeLiveMachineStats(machine, activePool),
+        machineStats: SealPackStore.sanitizePublicMachineStats(machine, computeLiveMachineStats(machine, activePool)),
       };
     } finally {
       this.inflightTxHashes.delete(txKey);
@@ -975,76 +1584,8 @@ export class SealPackStore {
     }
 
     try {
-      // Ensure any VaultRouter escrow orders backing these cards are SETTLED on-chain before paying buyback (#1, #3)
-      const orderIdsToVerify = new Set<`0x${string}`>();
-      for (const id of uniqueIds) {
-        const memPull = state.pulls.find((p) => p.pullId === id);
-        if (memPull?.arcPayment?.orderId) {
-          orderIdsToVerify.add(memPull.arcPayment.orderId);
-        }
-      }
-      if (this.repo.getVaultOrderIdsForCards) {
-        const dbOrderIds = await this.repo.getVaultOrderIdsForCards(uniqueIds);
-        for (const oid of dbOrderIds) {
-          if (oid && oid.startsWith("0x")) {
-            orderIdsToVerify.add(oid as `0x${string}`);
-          }
-        }
-      }
-      if (orderIdsToVerify.size > 0) {
-        if (this.arc.getEscrowedOrderStatus) {
-          for (const orderIdHex of orderIdsToVerify) {
-            let orderSt = await this.arc.getEscrowedOrderStatus(orderIdHex);
-            if (orderSt.status === 1) {
-              await this.settleEscrowedOrderReliable(
-                {
-                  payer: cleanWallet,
-                  recipient: this.arc.getVaultRouterAddress?.() || "",
-                  amountUsdc: 0,
-                  txHash: "",
-                  blockNumber: 0,
-                  blockHash: "",
-                  explorerUrl: "",
-                  sponsored: false,
-                  orderId: orderIdHex,
-                },
-                `pre-buyback:${orderIdHex}`,
-              );
-              orderSt = await this.arc.getEscrowedOrderStatus(orderIdHex);
-            }
-            if (orderSt.status !== 2) {
-              throw new Error(
-                `Escrow order ${orderIdHex} is not settled on-chain yet (status=${orderSt.status}); buyback is paused until settlement completes.`,
-              );
-            }
-          }
-        } else if (this.repo.hasPendingVaultSettlement) {
-          const pendingOrders = await this.repo.hasPendingVaultSettlement(Array.from(orderIdsToVerify));
-          for (const oid of pendingOrders) {
-            const orderIdHex = oid as `0x${string}`;
-            await this.settleEscrowedOrderReliable(
-              {
-                payer: cleanWallet,
-                recipient: this.arc.getVaultRouterAddress?.() || "",
-                amountUsdc: 0,
-                txHash: "",
-                blockNumber: 0,
-                blockHash: "",
-                explorerUrl: "",
-                sponsored: false,
-                orderId: orderIdHex,
-              },
-              `pre-buyback:${orderIdHex}`,
-            );
-            const stillPending = await this.repo.hasPendingVaultSettlement([orderIdHex]);
-            if (stillPending.length > 0) {
-              throw new Error(
-                `Escrow order ${orderIdHex} is not settled on-chain yet; buyback is paused until settlement completes.`,
-              );
-            }
-          }
-        }
-      }
+      await this.assertVaultOrdersSettled(uniqueIds, cleanWallet, "Instant Buyback");
+      await this.assertSlabCustodyBeforeBuyback(uniqueIds);
 
       // Hardened 2-phase DB + Arc buyback pipeline (never calls Arc/Walrus inside DB TX)
       if (
@@ -1160,10 +1701,14 @@ export class SealPackStore {
           };
         }
 
-        // Legacy mock fallback (when test mock only provides executeBuybackPayout)
+        // Legacy mock fallback (when test mock only provides executeBuybackPayout) — L1 deterministic payoutId
         let payout: ArcPayoutReceipt;
         try {
-          payout = await this.arc.executeBuybackPayout(cleanWallet, reserved.totalPayoutUsdc);
+          payout = await this.arc.executeBuybackPayout(cleanWallet, reserved.totalPayoutUsdc, {
+            payoutId: reserved.payoutId,
+            walrusRevealSha256: reserved.payoutId,
+            nonce: reserved.nonce,
+          });
         } catch (execErr) {
           const msg = execErr instanceof Error ? execErr.message : String(execErr);
           await this.repo.finalizePayoutFailed({ payoutId: reserved.payoutId, reason: msg });
@@ -1200,6 +1745,9 @@ export class SealPackStore {
       for (const id of uniqueIds) {
         const pull = state.pulls.find((p) => p.pullId === id);
         if (!pull) throw new Error(`Pull ${id} not found.`);
+        if (pull.status === "FROZEN" || pull.ownershipState === "FROZEN") {
+          throw new Error(`Card ${pull.pullId} is frozen due to refunded escrow payment; buyback is blocked.`);
+        }
         if (pull.status === "BOUGHT_BACK") {
           throw new Error(`Card ${pull.pullId} has already been bought back for USDC.`);
         }
@@ -1227,7 +1775,11 @@ export class SealPackStore {
         targets.reduce((acc, p) => acc + p.buybackValueUsdc, 0),
         4,
       );
-      const payout = await this.arc.executeBuybackPayout(cleanWallet, totalPayoutUsdc);
+      const deterministicFallbackId = `bb_legacy_${sha256Hex(uniqueIds.slice().sort().join(",")).slice(0, 24)}`;
+      const payout = await this.arc.executeBuybackPayout(cleanWallet, totalPayoutUsdc, {
+        payoutId: deterministicFallbackId,
+        walrusRevealSha256: deterministicFallbackId,
+      });
       const boughtBackAt = new Date().toISOString();
 
       const batchBuybackKey =
@@ -1788,7 +2340,12 @@ export class SealPackStore {
 
   private syncBattleSettlementInMemory(
     machineId: MachineId,
-    res: { updatedPool: MachinePool | null; createdPulls: PullRecord[]; battleOutboxJobId: string | null },
+    res: {
+      updatedPool: MachinePool | null;
+      createdPulls: PullRecord[];
+      battleOutboxJobId: string | null;
+      overflowPoolSealJobId?: string | null;
+    },
   ): void {
     const state = this.state;
     if (!state) return;
@@ -1803,6 +2360,9 @@ export class SealPackStore {
         res.createdPulls.map((p) => p.pullId),
         res.battleOutboxJobId,
       );
+    }
+    if (res.overflowPoolSealJobId && res.updatedPool && this.repo.claimNextOutboxJob) {
+      this.kickOutboxAnchor([`pool:${res.updatedPool.poolId}`], res.overflowPoolSealJobId);
     }
   }
 
@@ -1880,8 +2440,8 @@ export class SealPackStore {
 
     const winRule: BattleWinRule = params.winRule === "LOWEST_FMV" ? "LOWEST_FMV" : "HIGHEST_FMV";
     const packsPerPlayer = params.packsPerPlayer === undefined ? 1 : Number(params.packsPerPlayer);
-    if (!Number.isInteger(packsPerPlayer) || packsPerPlayer < 1 || packsPerPlayer > 3) {
-      throw new Error("packsPerPlayer must be 1, 2, or 3.");
+    if (packsPerPlayer !== 1 && packsPerPlayer !== 3) {
+      throw new Error("packsPerPlayer must be 1 or 3 (matching VaultRouter contract pack counts).");
     }
 
     const cleanWallet = normalizeEvmAddress(
@@ -1919,26 +2479,49 @@ export class SealPackStore {
     });
 
     const battleId = `bat_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+    let settledBeforeDb = false;
     try {
       if (Boolean(payment.sponsored) !== (fundingMode === "SPONSORED_DEMO")) {
+        await this.refundOrScheduleRejectedPayment(payment, `battle_mode_mismatch:${battleId}`, false).catch(() => {});
         throw new Error(`Battle funding verification mismatch for mode ${fundingMode}.`);
       }
-      const activePool = await this.ensurePoolCapacity(machine.id, maxPlayers * packsPerPlayer);
-      const res = await this.repo.createBattle({
-        battleId,
-        machineId: machine.id,
-        mode,
-        winRule,
-        fundingMode,
-        packsPerPlayer,
-        entryCostUsdc,
-        creatorWallet: cleanWallet,
-        payment,
-        fillWithBot: Boolean(params.fillWithBot),
-        activePool,
-      });
+      // M1: Only prepare overflow pool when actually resolving (fillWithBot=true); never flush pool on OPEN lobby create!
+      const poolPrep = params.fillWithBot
+        ? await this.preparePoolsForAtomicDraw(machine.id, maxPlayers * packsPerPlayer)
+        : { activePool: state.pools[machine.id] };
+
+      // H1: Settle VaultRouter escrow on-chain BEFORE creating battle / revealing cards
+      if (payment.orderId && !payment.sponsored && this.arc.settleEscrowedOrder) {
+        await this.settleEscrowedOrderStrict(payment, `battle:${battleId}:create`);
+        settledBeforeDb = true;
+      }
+
+      let res;
+      try {
+        res = await this.repo.createBattle({
+          battleId,
+          machineId: machine.id,
+          mode,
+          winRule,
+          fundingMode,
+          packsPerPlayer,
+          entryCostUsdc,
+          creatorWallet: cleanWallet,
+          payment,
+          fillWithBot: Boolean(params.fillWithBot),
+          activePool: poolPrep.activePool,
+          overflowPool: poolPrep.overflowPool,
+          overflowPoolSealOutbox: poolPrep.overflowPoolSealOutbox,
+        });
+      } catch (dbErr) {
+        const msg = dbErr instanceof Error ? dbErr.message : String(dbErr);
+        const isReplay = /txHash|used_tx|arc_tx|already consumed|already redeemed/i.test(msg);
+        if (settledBeforeDb && !isReplay) {
+          await this.refundOrScheduleRejectedPayment(payment, `battle_create_failed:${battleId}`, true).catch(() => {});
+        }
+        throw dbErr;
+      }
       state.usedTxHashes[txKey] = `battle:${battleId}:s0`;
-      await this.settleEscrowedOrderReliable(payment, `battle:${battleId}`);
       if (res.settled) {
         this.syncBattleSettlementInMemory(machine.id, res);
       }
@@ -2004,27 +2587,76 @@ export class SealPackStore {
       sponsorEntityId: `battle_join:${params.battleId}:${Date.now()}`,
       verifyOptions: {
         expectedKind: VAULT_ORDER_KIND.BATTLE_JOIN,
+        expectedRefId: params.battleId,
       },
     });
 
     const state = this.state!;
+    if (this.inflightBattleOps.has(params.battleId)) {
+      if (!payment.sponsored) {
+        await this.refundOrScheduleRejectedPayment(payment, `battle_busy:${params.battleId}`, false).catch(() => {});
+      }
+      if (trackedInflight) this.inflightTxHashes.delete(txKey);
+      throw new Error("Battle join already in progress; please retry in a moment.");
+    }
+    this.inflightBattleOps.add(params.battleId);
+    let settledBeforeDb = false;
     try {
       if (Boolean(payment.sponsored) !== (battleFundingMode === "SPONSORED_DEMO")) {
+        await this.refundOrScheduleRejectedPayment(payment, `battle_mode_mismatch:${params.battleId}`, false).catch(() => {});
         throw new Error(`Funding mode mismatch on battle ${params.battleId}.`);
       }
-      const activePool = await this.ensurePoolCapacity(
-        existing.machineId,
-        existing.maxPlayers * existing.packsPerPlayer,
-      );
-      const res = await this.repo.joinBattle({
-        battleId: params.battleId,
-        playerWallet: cleanWallet,
-        expectedFundingMode: battleFundingMode,
-        payment,
-        activePool,
-      });
+      // M3: Reject BATTLE_JOIN overpayment and immediately refund the pending escrow order
+      const paidAtomic6 = Math.round(payment.amountUsdc * 1_000_000);
+      const expectedAtomic6 = Math.round(existing.entryCostUsdc * 1_000_000);
+      if (!payment.sponsored && paidAtomic6 !== expectedAtomic6) {
+        await this.refundOrScheduleRejectedPayment(payment, `battle_join_overpayment:${params.battleId}`, false).catch(() => {});
+        throw new Error(
+          `Battle entry requires exact ${existing.entryCostUsdc.toFixed(6)} USDC, received ${payment.amountUsdc.toFixed(6)} USDC (overpayment refunded).`,
+        );
+      }
+
+      // Re-check lobby availability before settling so we can instant-relayerRefund if already full/closed
+      const freshBattle = await this.repo.getBattleDetail(params.battleId);
+      if (!freshBattle || freshBattle.status !== "OPEN" || freshBattle.participants.length >= freshBattle.maxPlayers) {
+        await this.refundOrScheduleRejectedPayment(payment, `battle_full:${params.battleId}`, false).catch(() => {});
+        throw new Error(`Battle ${params.battleId} is no longer accepting joins.`);
+      }
+
+      const willResolve = freshBattle.participants.length + 1 >= freshBattle.maxPlayers;
+      const poolPrep = willResolve
+        ? await this.preparePoolsForAtomicDraw(
+            existing.machineId,
+            existing.maxPlayers * existing.packsPerPlayer,
+          )
+        : { activePool: state.pools[existing.machineId] };
+
+      // H1: Settle VaultRouter escrow on-chain BEFORE inserting participant / resolving battle
+      if (payment.orderId && !payment.sponsored && this.arc.settleEscrowedOrder) {
+        await this.settleEscrowedOrderStrict(payment, `battle:${params.battleId}:join`);
+        settledBeforeDb = true;
+      }
+
+      let res;
+      try {
+        res = await this.repo.joinBattle({
+          battleId: params.battleId,
+          playerWallet: cleanWallet,
+          expectedFundingMode: battleFundingMode,
+          payment,
+          activePool: poolPrep.activePool,
+          overflowPool: poolPrep.overflowPool,
+          overflowPoolSealOutbox: poolPrep.overflowPoolSealOutbox,
+        });
+      } catch (dbErr) {
+        const msg = dbErr instanceof Error ? dbErr.message : String(dbErr);
+        const isReplay = /txHash|used_tx|arc_tx|already consumed|already redeemed/i.test(msg);
+        if (settledBeforeDb && !isReplay) {
+          await this.refundOrScheduleRejectedPayment(payment, `battle_join_failed:${params.battleId}`, true).catch(() => {});
+        }
+        throw dbErr;
+      }
       state.usedTxHashes[txKey] = `battle:${params.battleId}`;
-      await this.settleEscrowedOrderReliable(payment, `battle:${params.battleId}:join`);
       if (res.settled) {
         this.syncBattleSettlementInMemory(existing.machineId, res);
       }
@@ -2032,6 +2664,7 @@ export class SealPackStore {
       if (!detail) throw new Error(`Battle ${params.battleId} could not be loaded.`);
       return detail;
     } finally {
+      this.inflightBattleOps.delete(params.battleId);
       if (trackedInflight) {
         this.inflightTxHashes.delete(txKey);
       }
@@ -2055,14 +2688,49 @@ export class SealPackStore {
       throw new Error(`Battle ${battleId} is already ${existing.status}.`);
     }
 
-    const activePool = await this.ensurePoolCapacity(
+    const poolPrep = await this.preparePoolsForAtomicDraw(
       existing.machineId,
       existing.maxPlayers * existing.packsPerPlayer,
     );
-    const res = await this.repo.fillBattleBots({ battleId, activePool });
+    const res = await this.repo.fillBattleBots({
+      battleId,
+      activePool: poolPrep.activePool,
+      overflowPool: poolPrep.overflowPool,
+      overflowPoolSealOutbox: poolPrep.overflowPoolSealOutbox,
+    });
     this.syncBattleSettlementInMemory(existing.machineId, res);
     const detail = await this.repo.getBattleDetail(battleId);
     if (!detail) throw new Error(`Battle ${battleId} could not be loaded.`);
+    return detail;
+  }
+
+  /**
+   * M3: Cancel an OPEN battle lobby and durably refund all real-USDC human participants on-chain.
+   */
+  async cancelBattle(params: {
+    battleId: string;
+    actorWallet?: string;
+    isAdmin?: boolean;
+  }): Promise<BattleDetailDTO> {
+    if (!this.repo.cancelBattle || !this.repo.getBattleDetail) {
+      throw new Error("Battle cancel repository not available (requires Postgres).");
+    }
+    await this.ensureInitialized();
+    const cancelRes = await this.repo.cancelBattle({
+      battleId: params.battleId,
+      actorWallet: params.actorWallet,
+      isAdmin: params.isAdmin,
+    });
+    for (const refundJobId of cancelRes.refundJobIds) {
+      await this.outboxWorker.processNextJob(refundJobId).catch((err) => {
+        console.warn(
+          `[SealPackStore] Battle refund ${refundJobId} deferred to outbox (${params.battleId}):`,
+          err instanceof Error ? err.message : err,
+        );
+      });
+    }
+    const detail = await this.repo.getBattleDetail(params.battleId);
+    if (!detail) throw new Error(`Battle ${params.battleId} not found.`);
     return detail;
   }
 
@@ -2226,19 +2894,33 @@ export class SealPackStore {
 
     const giftId = `gift_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
     const message = params.message ? params.message.trim().slice(0, 180) : undefined;
+    let settledBeforeDb = false;
     try {
-      await this.repo.createGiftPack({
-        giftId,
-        machineId: machine.id,
-        quantity,
-        totalCostUsdc,
-        senderWallet,
-        recipientWallet,
-        message,
-        payment,
-      });
+      // H1: Settle VaultRouter escrow on-chain BEFORE creating gift record
+      if (payment.orderId && !payment.sponsored && this.arc.settleEscrowedOrder) {
+        await this.settleEscrowedOrderStrict(payment, `gift:${giftId}`);
+        settledBeforeDb = true;
+      }
+      try {
+        await this.repo.createGiftPack({
+          giftId,
+          machineId: machine.id,
+          quantity,
+          totalCostUsdc,
+          senderWallet,
+          recipientWallet,
+          message,
+          payment,
+        });
+      } catch (dbErr) {
+        const msg = dbErr instanceof Error ? dbErr.message : String(dbErr);
+        const isReplay = /txHash|used_tx|arc_tx|already consumed|already redeemed/i.test(msg);
+        if (settledBeforeDb && !isReplay) {
+          await this.refundOrScheduleRejectedPayment(payment, `gift_create_failed:${giftId}`, true).catch(() => {});
+        }
+        throw dbErr;
+      }
       state.usedTxHashes[txKey] = `gift:${giftId}`;
-      await this.settleEscrowedOrderReliable(payment, `gift:${giftId}`);
       const detail = await this.repo.getGiftDetail(giftId);
       if (!detail) throw new Error(`Created gift ${giftId} could not be loaded.`);
       return detail;
@@ -2271,11 +2953,13 @@ export class SealPackStore {
       throw new Error("Only the designated recipient wallet can claim and open this gift.");
     }
 
-    const activePool = await this.ensurePoolCapacity(existing.machineId, existing.quantity);
+    const poolPrep = await this.preparePoolsForAtomicDraw(existing.machineId, existing.quantity);
     const res = await this.repo.claimGiftPack({
       giftId: params.giftId,
       claimerWallet: cleanWallet,
-      activePool,
+      activePool: poolPrep.activePool,
+      overflowPool: poolPrep.overflowPool,
+      overflowPoolSealOutbox: poolPrep.overflowPoolSealOutbox,
     });
 
     const state = this.state;
@@ -2287,6 +2971,9 @@ export class SealPackStore {
           res.createdPulls.map((p) => p.pullId),
           res.giftOutboxJobId,
         );
+      }
+      if (res.overflowPoolSealJobId && this.repo.claimNextOutboxJob) {
+        this.kickOutboxAnchor([`pool:${res.updatedPool.poolId}`], res.overflowPoolSealJobId);
       }
     }
 
@@ -2330,9 +3017,11 @@ export class SealPackStore {
       } else {
         let refundedOnChain = false;
         let ambiguousRefund = false;
+        let observedOrderStatus: number | null = null;
         if (orderId && this.arc.relayerRefundOrder && this.arc.getEscrowedOrderStatus) {
           try {
             const st = await this.arc.getEscrowedOrderStatus(orderId);
+            observedOrderStatus = st.status;
             if (st.status === 3) {
               refundedOnChain = true;
             } else if (st.status === 1) {
@@ -2362,7 +3051,9 @@ export class SealPackStore {
             );
           }
         }
-        if (!refundedOnChain && !ambiguousRefund && this.arc.executeBuybackPayout) {
+        // L3: NEVER fall back to executeBuybackPayout while an escrow order is still PENDING (status=1) or unknown!
+        const canPayoutFallback = !orderId || observedOrderStatus === 2;
+        if (!refundedOnChain && !ambiguousRefund && canPayoutFallback && this.arc.executeBuybackPayout) {
           try {
             const treasuryAddr = (this.arc.getTreasuryAddress ? this.arc.getTreasuryAddress() : "").toLowerCase();
             const alloc = await this.allocateRelayerNonce("VAULT_REFUND", params.giftId, treasuryAddr);
@@ -2481,6 +3172,12 @@ export class SealPackStore {
     }
 
     await this.ensureInitialized();
+    // H1/H2/H4: Ensure every offered and requested card's backing escrow order(s) are SETTLED
+    await this.assertVaultOrdersSettled(
+      [...offeredCardIds, ...requestedCardIds],
+      proposerWallet,
+      "P2P trade offer",
+    );
     const tradeId = `trd_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
     const note = params.note ? params.note.trim().slice(0, 180) : undefined;
     await this.repo.createTradeOffer({
@@ -2509,6 +3206,16 @@ export class SealPackStore {
     );
 
     await this.ensureInitialized();
+    const existingTrade = await this.repo.getTradeDetail(params.tradeId);
+    if (existingTrade) {
+      const tradeCardIds = [
+        ...existingTrade.offeredItems.map((i) => i.cardInstanceId),
+        ...existingTrade.requestedItems.map((i) => i.cardInstanceId),
+      ];
+      if (tradeCardIds.length > 0) {
+        await this.assertVaultOrdersSettled(tradeCardIds, cleanWallet, "P2P trade acceptance");
+      }
+    }
     const res = await this.repo.acceptTradeOffer({
       tradeId: params.tradeId,
       counterpartyWallet: cleanWallet,
@@ -2676,6 +3383,9 @@ export class SealPackStore {
         throw new Error(`Only the card owner wallet can mint ERC-721 slab for ${cardInstanceId}.`);
       }
     }
+    // H4: Block ERC-721 minting until every backing VaultRouter escrow order is SETTLED on-chain
+    await this.assertVaultOrdersSettled([cardInstanceId], actorWallet || "", "ERC-721 mint");
+
     const info = this.slabNft.getContractInfo();
     if (!info.enabled || !info.contractAddress || !info.vaultCustodian) {
       throw new Error("ERC-721 Slab contract is not configured on this server.");
@@ -2687,6 +3397,7 @@ export class SealPackStore {
       fromAddress: info.vaultCustodian,
       contractAddress: info.contractAddress,
       onChainPendingNonce,
+      isMainnet: this.netCfg.isMainnet,
     });
     if (!reserved.alreadyMinted) {
       try {
@@ -2710,14 +3421,16 @@ export class SealPackStore {
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known/i.test(msg);
+        const cls = classifySlabTxError(err);
         await this.repo.finalizeSlabMintFailed({
           cardInstanceId: reserved.cardInstanceId,
           chainId: this.netCfg.arc.chainId,
           fromAddress: info.vaultCustodian,
           nonce: reserved.nonce,
           reason: msg,
-          txBroadcasted: maybeBroadcasted,
+          txBroadcasted: cls.txBroadcasted,
+          definitiveRevert: cls.definitiveRevert,
+          txHash: cls.txHash,
         });
         throw err;
       }
@@ -2750,6 +3463,9 @@ export class SealPackStore {
     if (!detailBefore.currentOwnerWallet || detailBefore.currentOwnerWallet.toLowerCase() !== cleanOwner.toLowerCase()) {
       throw new Error("Only the current owner wallet can withdraw this graded slab on-chain.");
     }
+    // H4: Verify every backing VaultRouter escrow order (incl. all Grail Vault contributors) is SETTLED on-chain
+    await this.assertVaultOrdersSettled([params.cardInstanceId], cleanOwner, "ERC-721 withdrawal");
+
     if (detailBefore.mintStatus === "NONE") {
       await this.mintCardOnChain(params.cardInstanceId);
     }
@@ -2791,14 +3507,19 @@ export class SealPackStore {
       return this.getCardDetail(params.cardInstanceId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const maybeBroadcasted = /reverted|timed?\s*out|replacement|already known/i.test(msg);
+      const cls = classifySlabTxError(err);
       await this.repo.finalizeSlabWithdrawFailed({
         cardInstanceId: reserved.cardInstanceId,
         chainId: this.netCfg.arc.chainId,
         fromAddress: info.vaultCustodian,
         nonce: reserved.nonce,
         reason: msg,
-        txBroadcasted: maybeBroadcasted,
+        txBroadcasted: cls.txBroadcasted,
+        definitiveRevert: cls.definitiveRevert,
+        txHash: cls.txHash,
+        recipientWallet: reserved.recipientWallet,
+        tokenId: reserved.tokenId,
+        contractAddress: reserved.contractAddress,
       });
       throw err;
     }
@@ -2953,14 +3674,23 @@ export class SealPackStore {
         }
         payment = await this.arc.verifyInboundPayment(normTx, 0.05, cleanWallet, {
           expectedKind: VAULT_ORDER_KIND.GRAIL_VAULT,
+          expectedRefId: vault.vaultId,
         });
         assertPaymentPayerMatches(payment, cleanWallet);
       } else {
         throw new Error("Provide an Arc USDC txHash or enable demoSponsored.");
       }
 
-      if (payment.amountUsdc > vault.targetUsdc * 2) {
-        throw new Error(`Contribution amount $${payment.amountUsdc} exceeds maximum allowed crate threshold.`);
+      const maxAllowedContribution = roundUsdc(
+        Math.min(vault.targetUsdc * 1.05, Math.max(remainingToTarget + 0.25, 0.5)),
+        4,
+      );
+      if (payment.amountUsdc > maxAllowedContribution) {
+        // L3: Auto-refund over-threshold pending escrow immediately so contributor doesn't wait 1h
+        await this.refundOrScheduleRejectedPayment(payment, `vault_over_cap:${vault.vaultId}`, false).catch(() => {});
+        throw new Error(
+          `Contribution amount ${payment.amountUsdc} exceeds maximum allowed crate threshold (${maxAllowedContribution} USDC remaining).`,
+        );
       }
 
       const txKey = payment.txHash.toLowerCase();
@@ -2969,6 +3699,13 @@ export class SealPackStore {
       }
 
       const contribId = `contrib_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+
+      // H1: Settle VaultRouter escrow on-chain BEFORE crediting contribution / rolling Grail winner
+      let settledBeforeDb = false;
+      if (payment.orderId && !payment.sponsored && this.arc.settleEscrowedOrder) {
+        await this.settleEscrowedOrderStrict(payment, `vault:${vault.vaultId}:${contribId}`);
+        settledBeforeDb = true;
+      }
       const contribution: VaultContribution = {
         contributionId: contribId,
         contributorWallet: cleanWallet,
@@ -3069,6 +3806,15 @@ export class SealPackStore {
           isDemoSponsored: vaultIsSponsored,
           fundingSource: vaultFundingSource,
           arcPayment: payment,
+          // H2: Persist ALL contributor orderIds on the Grail prize card
+          vaultOrderIds: Array.from(
+            new Set(
+              vault.contributions
+                .map((c) => c.arcPayment?.orderId)
+                .filter((oid): oid is `0x${string}` => Boolean(oid && /^0x[0-9a-fA-F]{64}$/.test(oid)))
+                .map((oid) => oid.toLowerCase() as `0x${string}`),
+            ),
+          ),
           walrusPoolSeal: vault.walrusSeal,
           walrusPullProof: vault.walrusReveal,
           createdAt: revealedAt,
@@ -3097,10 +3843,13 @@ export class SealPackStore {
           vault.revealedAt = undefined;
           vault.walrusReveal = undefined;
         }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isReplay = /txHash|used_tx|arc_tx|already consumed|already redeemed/i.test(errMsg);
+        if (settledBeforeDb && !isReplay) {
+          await this.refundOrScheduleRejectedPayment(payment, `vault_contrib_failed:${vault.vaultId}`, true).catch(() => {});
+        }
         throw err;
       }
-
-      await this.settleEscrowedOrderReliable(payment, vault.walrusReveal?.contentSha256 || contribId);
 
       if (repoRes && "vault" in repoRes) {
         state.activeVault = repoRes.vault;
