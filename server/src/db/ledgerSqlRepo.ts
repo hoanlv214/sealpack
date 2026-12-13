@@ -1644,8 +1644,7 @@ export async function getVaultOrderIdsForCardsSql(pool: Pool, cardInstanceIds: s
       WHERE ci.card_instance_id = ANY($1::text[])
         AND ci.origin_type = 'VAULT_GRAIL'
     ) all_orders
-    WHERE order_id IS NOT NULL AND order_id ~ '^0x[0-9a-fA-F]{64}
-
+    WHERE order_id IS NOT NULL AND order_id ~ '^0x[0-9a-fA-F]{64}$'
     `,
     [cardInstanceIds],
   );
