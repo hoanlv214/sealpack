@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
-import type { WalrusSealAnchor } from "../services/poolEngine.js";
+import type { MachineId } from "../catalog/cards.js";
+import type { MachinePool, WalrusSealAnchor } from "../services/poolEngine.js";
 import type { PullRecord } from "../services/store.js";
 import type { OutboxJobRecord, OutboxJobType } from "./types.js";
 
@@ -7,7 +8,11 @@ export async function claimNextOutboxJobSql(
   client: PoolClient,
   workerId: string,
   specificJobId?: string,
+  jobTypes?: OutboxJobType[],
 ): Promise<OutboxJobRecord | null> {
+  const normalizedTypes =
+    Array.isArray(jobTypes) && jobTypes.length > 0 ? jobTypes : null;
+
   const res = await client.query<{
     job_id: string;
     job_type: OutboxJobType;
@@ -39,11 +44,27 @@ export async function claimNextOutboxJobSql(
         SELECT job_id
         FROM sealpack_outbox_jobs
         WHERE attempts < max_attempts
+          AND ($2::text[] IS NULL OR job_type = ANY($2::text[]))
           AND (
             (status = 'PENDING' AND next_attempt_at <= NOW())
             OR (status = 'PROCESSING' AND locked_at <= NOW() - INTERVAL '120 seconds')
           )
-        ORDER BY created_at ASC
+        ORDER BY
+          CASE job_type
+            WHEN 'SETTLE_VAULT_ORDER' THEN 1
+            WHEN 'RECONCILE_ARC_PAYOUT' THEN 2
+            WHEN 'REFUND_GIFT_ORDER' THEN 2
+            WHEN 'REFUND_BATTLE_ORDER' THEN 2
+            WHEN 'REFUND_REJECTED_ORDER' THEN 2
+            WHEN 'RECONCILE_ARC_WITHDRAW' THEN 2
+            WHEN 'WITHDRAW_ARC_ERC721' THEN 3
+            WHEN 'BURN_ARC_ERC721' THEN 3
+            WHEN 'MINT_ARC_ERC721' THEN 4
+            WHEN 'ANCHOR_WALRUS_POOL_SEAL' THEN 5
+            WHEN 'ANCHOR_WALRUS_VAULT_SEAL' THEN 5
+            ELSE 6
+          END ASC,
+          created_at ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
       )
@@ -57,7 +78,7 @@ export async function claimNextOutboxJobSql(
       WHERE j.job_id = next_job.job_id
       RETURNING j.job_id, j.job_type, j.idempotency_key, j.status, j.payload, j.attempts, j.max_attempts, j.last_error
       `,
-    specificJobId ? [specificJobId, workerId] : [workerId],
+    specificJobId ? [specificJobId, workerId] : [workerId, normalizedTypes],
   );
   const row = res.rows[0];
   if (!row) return null;
@@ -182,4 +203,122 @@ export async function recordWalrusProofAnchoredSql(
     }
   }
   return updatedPulls;
+}
+
+export async function recordWalrusPoolSealedSql(
+  client: PoolClient,
+  params: {
+    machineId: string;
+    poolId: string;
+    receiptContentSha256: string;
+    anchor: WalrusSealAnchor;
+  },
+): Promise<{ updatedPool: MachinePool | null }> {
+  const poolRes = await client.query<{
+    machine_id: string;
+    pool_id: string;
+    batch_number: number;
+    merkle_root: string;
+    walrus_seal: WalrusSealAnchor | null;
+    slots: MachinePool["slots"];
+    created_at: string;
+  }>(
+    `
+    SELECT machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at
+    FROM sealpack_pools
+    WHERE machine_id = $1 AND pool_id = $2
+    FOR UPDATE
+    `,
+    [params.machineId, params.poolId],
+  );
+
+  const row = poolRes.rows[0];
+  const mergedSeal: WalrusSealAnchor = {
+    ...params.anchor,
+    // Keep the initial sealedAt (createdAt) so sealedBeforePayment stays valid when sealed asynchronously
+    sealedAt: row?.walrus_seal?.sealedAt || params.anchor.sealedAt,
+  };
+
+  let updatedPool: MachinePool | null = null;
+  if (row) {
+    await client.query(
+      `
+      UPDATE sealpack_pools
+      SET walrus_seal = $3::jsonb,
+          updated_at = NOW()
+      WHERE machine_id = $1 AND pool_id = $2
+      `,
+      [params.machineId, params.poolId, JSON.stringify(mergedSeal)],
+    );
+    updatedPool = {
+      poolId: row.pool_id,
+      machineId: row.machine_id as MachineId,
+      batchNumber: row.batch_number,
+      merkleRoot: row.merkle_root,
+      walrusSeal: mergedSeal,
+      slots: row.slots,
+      createdAt:
+        typeof row.created_at === "string" ? row.created_at : new Date(row.created_at).toISOString(),
+    };
+  }
+
+  const proofStatus = params.anchor.mode === "live_walrus_morse" ? "ANCHORED" : "STAGED";
+  await client.query(
+    `
+    UPDATE sealpack_card_proofs
+    SET proof_status = $8,
+        receipt_content_sha256 = $2,
+        walrus_blob_id = $3,
+        walrus_blob_sha256 = $2,
+        walrus_url = $4,
+        mode = $5,
+        entry_name = $6,
+        collection_name = $7,
+        payload = $9::jsonb,
+        updated_at = NOW()
+    WHERE proof_kind = 'POOL_SEAL'
+      AND card_instance_id IN (
+        SELECT card_instance_id FROM sealpack_card_instances WHERE pool_id = $1
+      )
+      AND (proof_status IN ('STAGED', 'FAILED') OR walrus_blob_id IS NULL)
+    `,
+    [
+      params.poolId,
+      params.receiptContentSha256,
+      params.anchor.blobId || null,
+      params.anchor.walrusUrl || null,
+      params.anchor.mode,
+      params.anchor.entryName,
+      params.anchor.collection,
+      proofStatus,
+      JSON.stringify(mergedSeal),
+    ],
+  );
+
+  // Also update walrusPoolSeal inside legacy pull JSON records for pulls drawn from this pool
+  const pullRes = await client.query<{ pull_id: string; record: PullRecord }>(
+    `
+    SELECT p.pull_id, p.record
+    FROM sealpack_pulls p
+    INNER JOIN sealpack_card_instances ci ON ci.legacy_pull_id = p.pull_id
+    WHERE ci.pool_id = $1
+    FOR UPDATE OF p
+    `,
+    [params.poolId],
+  );
+  for (const pr of pullRes.rows) {
+    const rec = pr.record;
+    if (rec && (!rec.walrusPoolSeal || rec.walrusPoolSeal.mode !== "live_walrus_morse")) {
+      rec.walrusPoolSeal = {
+        ...mergedSeal,
+        sealedAt: rec.walrusPoolSeal?.sealedAt || mergedSeal.sealedAt,
+      };
+      await client.query(`UPDATE sealpack_pulls SET record = $2::jsonb WHERE pull_id = $1`, [
+        pr.pull_id,
+        JSON.stringify(rec),
+      ]);
+    }
+  }
+
+  return { updatedPool };
 }

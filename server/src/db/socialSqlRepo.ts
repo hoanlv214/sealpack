@@ -5,6 +5,7 @@ import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
 import type { PullRecord } from "../services/store.js";
+import type { PoolSealOutboxInput } from "./repository.js";
 import { recordProgressionEventTx, syncAutoUnlockedCosmeticsTx } from "./progressionSqlRepo.js";
 import {
   deriveGenericGrade,
@@ -106,12 +107,15 @@ export async function claimGiftPackSql(
     giftId: string;
     claimerWallet: string;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   },
   netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
   updatedPool: MachinePool;
   createdPulls: PullRecord[];
   giftOutboxJobId: string;
+  overflowPoolSealJobId?: string | null;
 }> {
   const claimerLower = params.claimerWallet.trim().toLowerCase();
   const giftRes = await client.query<{
@@ -196,17 +200,23 @@ export async function claimGiftPackSql(
   }
 
   const remaining = workingPool.slots.filter((s) => !s.opened);
-  if (remaining.length < gift.quantity) {
+  const overflowRem = params.overflowPool ? params.overflowPool.slots.filter((s) => !s.opened).length : 0;
+  if (remaining.length + overflowRem < gift.quantity) {
     throw new Error(
       `Pool ${workingPool.poolId} only has ${remaining.length} remaining slots, needs ${gift.quantity} for gift ${params.giftId}.`,
     );
   }
+  let currentPool: MachinePool = workingPool;
+  let rolledOverToOverflow = false;
 
   const machine: MachineConfig = MACHINE_MAP[gift.machine_id];
   const now = new Date().toISOString();
   const buybackExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
   const drawn: Array<{
     pullId: string;
+    poolId: string;
+    batchNumber: number;
+    walrusPoolSeal?: MachinePool["walrusSeal"];
     slotIndex: number;
     salt: string;
     commitment: string;
@@ -216,14 +226,20 @@ export async function claimGiftPackSql(
   }> = [];
 
   for (let i = 0; i < gift.quantity; i++) {
-    const remIndices = workingPool.slots.filter((s) => !s.opened).map((s) => s.slotIndex);
+    let remIndices = currentPool.slots.filter((s) => !s.opened).map((s) => s.slotIndex);
+    if (remIndices.length === 0 && params.overflowPool && !rolledOverToOverflow) {
+      // M1: Draw EVERY remaining slot of currentPool before rolling into overflowPool (zero discard!)
+      currentPool = params.overflowPool;
+      rolledOverToOverflow = true;
+      remIndices = currentPool.slots.filter((s) => !s.opened).map((s) => s.slotIndex);
+    }
     const { slotIndex, entropyDigest } = selectVerifiableSlot(
       gift.arc_tx_hash,
       gift.arc_block_hash,
       `gift:${params.giftId}#${i}`,
       remIndices,
     );
-    const slot = workingPool.slots[slotIndex];
+    const slot = currentPool.slots[slotIndex];
     const pullId = `gpull_${params.giftId}_${i}_${randomBytes(2).toString("hex")}`;
     slot.opened = true;
     slot.openedAt = now;
@@ -231,6 +247,9 @@ export async function claimGiftPackSql(
 
     drawn.push({
       pullId,
+      poolId: currentPool.poolId,
+      batchNumber: currentPool.batchNumber,
+      walrusPoolSeal: currentPool.walrusSeal,
       slotIndex,
       salt: slot.salt,
       commitment: slot.commitment,
@@ -279,23 +298,49 @@ export async function claimGiftPackSql(
       updated_at = NOW()
     `,
     [
-      workingPool.machineId,
-      workingPool.poolId,
-      workingPool.batchNumber,
-      workingPool.merkleRoot,
-      workingPool.walrusSeal ? JSON.stringify(workingPool.walrusSeal) : null,
-      JSON.stringify(workingPool.slots),
-      workingPool.createdAt,
+      currentPool.machineId,
+      currentPool.poolId,
+      currentPool.batchNumber,
+      currentPool.merkleRoot,
+      currentPool.walrusSeal ? JSON.stringify(currentPool.walrusSeal) : null,
+      JSON.stringify(currentPool.slots),
+      currentPool.createdAt,
     ],
   );
+
+  let overflowPoolSealJobId: string | null = null;
+  if (rolledOverToOverflow && params.overflowPoolSealOutbox) {
+    overflowPoolSealJobId = params.overflowPoolSealOutbox.jobId;
+    await client.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload
+      )
+      VALUES ($1, 'ANCHOR_WALRUS_POOL_SEAL', $2, 'PENDING', $3::jsonb)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [
+        params.overflowPoolSealOutbox.jobId,
+        params.overflowPoolSealOutbox.idempotencyKey,
+        JSON.stringify({
+          machineId: params.overflowPoolSealOutbox.machineId,
+          poolId: params.overflowPoolSealOutbox.poolId,
+          collection: params.overflowPoolSealOutbox.collection,
+          entryName: params.overflowPoolSealOutbox.entryName,
+          receiptContentSha256: params.overflowPoolSealOutbox.receiptContentSha256,
+          sealPayload: params.overflowPoolSealOutbox.sealPayload,
+        }),
+      ],
+    );
+  }
 
   const createdPulls: PullRecord[] = [];
   for (const d of drawn) {
     const legacyRecord: PullRecord = {
       pullId: d.pullId,
       machineId: gift.machine_id,
-      poolId: workingPool.poolId,
-      batchNumber: workingPool.batchNumber,
+      poolId: d.poolId,
+      batchNumber: d.batchNumber,
       slotIndex: d.slotIndex,
       card: d.card,
       salt: d.salt,
@@ -321,7 +366,7 @@ export async function claimGiftPackSql(
         orderId: (gift.order_id as `0x${string}` | undefined) || undefined,
         sponsored: gift.sponsored,
       },
-      walrusPoolSeal: workingPool.walrusSeal,
+      walrusPoolSeal: d.walrusPoolSeal,
       walrusPullProof: {
         mode: "local_staged",
         publicationSlug: netCfg.morse.publicationSlug,
@@ -349,8 +394,8 @@ export async function claimGiftPackSql(
       [
         d.pullId,
         gift.machine_id,
-        workingPool.poolId,
-        workingPool.batchNumber,
+        d.poolId,
+        d.batchNumber,
         d.slotIndex,
         d.card.id,
         d.card.rarity,
@@ -398,8 +443,8 @@ export async function claimGiftPackSql(
         gift.machine_id,
         d.card.id,
         gift.machine_id,
-        workingPool.poolId,
-        workingPool.batchNumber,
+        d.poolId,
+        d.batchNumber,
         d.slotIndex,
         d.card.rarity,
         d.card.fmvUsdc,
@@ -515,7 +560,7 @@ export async function claimGiftPackSql(
   });
   await syncAutoUnlockedCosmeticsTx(client, claimerLower);
 
-  return { updatedPool: workingPool, createdPulls, giftOutboxJobId };
+  return { updatedPool: currentPool, createdPulls, giftOutboxJobId, overflowPoolSealJobId };
 }
 
 export async function cancelGiftPackSql(
@@ -1163,28 +1208,31 @@ export async function acceptTradeOfferSql(
     );
   }
 
-  const tradeOutboxJobId = `job_waltrade_${params.tradeId}`;
-  await client.query(
-    `
-    INSERT INTO sealpack_outbox_jobs (
-      job_id, job_type, idempotency_key, status, payload
-    )
-    VALUES ($1, 'ANCHOR_WALRUS_TRADE', $2, 'PENDING', $3::jsonb)
-    ON CONFLICT (idempotency_key) DO NOTHING
-    `,
-    [
-      tradeOutboxJobId,
-      `walrus_trade:${params.tradeId}`,
-      JSON.stringify({
-        tradeId: params.tradeId,
-        cardInstanceIds: allSortedIds,
-        collection: netCfg.morse.collections.packPulls,
-        entryName: params.tradeId,
-        receiptContentSha256,
-        receiptPayload: tradeReceiptPayload,
-      }),
-    ],
-  );
+  let tradeOutboxJobId = "";
+  if (netCfg.morse.anchorFreeTrades) {
+    tradeOutboxJobId = `job_waltrade_${params.tradeId}`;
+    await client.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload
+      )
+      VALUES ($1, 'ANCHOR_WALRUS_TRADE', $2, 'PENDING', $3::jsonb)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [
+        tradeOutboxJobId,
+        `walrus_trade:${params.tradeId}`,
+        JSON.stringify({
+          tradeId: params.tradeId,
+          cardInstanceIds: allSortedIds,
+          collection: netCfg.morse.collections.packPulls,
+          entryName: params.tradeId,
+          receiptContentSha256,
+          receiptPayload: tradeReceiptPayload,
+        }),
+      ],
+    );
+  }
 
   for (const w of [trade.proposer_wallet, trade.counterparty_wallet]) {
     await recordProgressionEventTx(client, {

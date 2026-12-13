@@ -180,6 +180,7 @@ export async function reserveSlabMintSql(
     fromAddress: string;
     contractAddress: string;
     onChainPendingNonce: number;
+    isMainnet?: boolean;
   },
 ): Promise<
   | {
@@ -226,6 +227,9 @@ export async function reserveSlabMintSql(
   }
   if (row.funding_source === "FREE_DAILY") {
     throw new Error("Daily Free Collectible cards are off-chain collectibles and cannot be minted as ERC-721 slabs.");
+  }
+  if (params.isMainnet && row.funding_source !== "REAL_USDC") {
+    throw new Error("Only verified REAL_USDC cards can be minted as ERC-721 slabs on Mainnet.");
   }
 
   if (row.mint_status === "MINTED_ONCHAIN" && row.erc721_contract && row.erc721_token_id && row.mint_tx_hash) {
@@ -351,11 +355,13 @@ export async function finalizeSlabMintFailedSql(
     nonce: number;
     reason: string;
     txBroadcasted: boolean;
+    definitiveRevert?: boolean;
     txHash?: string | null;
   },
 ): Promise<void> {
   const fromLower = params.fromAddress.trim().toLowerCase();
   const cleanHash = params.txHash ? params.txHash.trim().toLowerCase() : null;
+  const keepLocked = params.txBroadcasted && !params.definitiveRevert;
 
   await client.query(
     `
@@ -365,10 +371,10 @@ export async function finalizeSlabMintFailedSql(
         updated_at = NOW()
     WHERE chain_id = $1 AND from_address = $2 AND nonce = $3
     `,
-    [params.chainId, fromLower, params.nonce, params.txBroadcasted ? "UNKNOWN" : "FAILED", cleanHash],
+    [params.chainId, fromLower, params.nonce, keepLocked ? "UNKNOWN" : "FAILED", cleanHash],
   );
 
-  if (!params.txBroadcasted) {
+  if (!keepLocked) {
     await client.query(
       `
       UPDATE sealpack_card_instances
@@ -577,11 +583,16 @@ export async function finalizeSlabWithdrawFailedSql(
     nonce: number;
     reason: string;
     txBroadcasted: boolean;
+    definitiveRevert?: boolean;
     txHash?: string | null;
+    recipientWallet?: string | null;
+    tokenId?: string | null;
+    contractAddress?: string | null;
   },
 ): Promise<void> {
   const fromLower = params.fromAddress.trim().toLowerCase();
   const cleanHash = params.txHash ? params.txHash.trim().toLowerCase() : null;
+  const keepLocked = params.txBroadcasted && !params.definitiveRevert;
 
   await client.query(
     `
@@ -591,34 +602,72 @@ export async function finalizeSlabWithdrawFailedSql(
         updated_at = NOW()
     WHERE chain_id = $1 AND from_address = $2 AND nonce = $3
     `,
-    [params.chainId, fromLower, params.nonce, params.txBroadcasted ? "UNKNOWN" : "FAILED", cleanHash],
+    [params.chainId, fromLower, params.nonce, keepLocked ? "UNKNOWN" : "FAILED", cleanHash],
   );
 
-  if (!params.txBroadcasted) {
+  if (keepLocked) {
     await client.query(
       `
-      UPDATE sealpack_card_instances
-      SET ownership_state = 'OWNED',
-          updated_at = NOW()
-      WHERE card_instance_id = $1 AND ownership_state = 'WITHDRAW_PENDING'
-      `,
-      [params.cardInstanceId],
-    );
-
-    await client.query(
-      `
-      INSERT INTO sealpack_ownership_events (
-        event_id, card_instance_id, event_type, from_state, to_state, metadata
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload, next_attempt_at
       )
-      VALUES ($1, $2, 'WITHDRAW_FAILED', 'WITHDRAW_PENDING', 'OWNED', $3::jsonb)
+      VALUES ($1, 'RECONCILE_ARC_WITHDRAW', $2, 'PENDING', $3::jsonb, NOW() + INTERVAL '15 seconds')
+      ON CONFLICT (idempotency_key) DO UPDATE SET
+        status = 'PENDING',
+        attempts = 0,
+        locked_by = NULL,
+        locked_at = NULL,
+        payload = EXCLUDED.payload,
+        next_attempt_at = NOW() + INTERVAL '15 seconds',
+        updated_at = NOW()
+      WHERE sealpack_outbox_jobs.status <> 'COMPLETED'
       `,
       [
-        `evt_wfail_${params.cardInstanceId}_${randomBytes(3).toString("hex")}`.slice(0, 120),
-        params.cardInstanceId,
-        JSON.stringify({ reason: params.reason, nonce: params.nonce }),
+        `job_wrec_${params.cardInstanceId}_${params.nonce}`.slice(0, 120),
+        `reconcile_withdraw:${params.cardInstanceId}:${params.nonce}`,
+        JSON.stringify({
+          cardInstanceId: params.cardInstanceId,
+          chainId: params.chainId,
+          fromAddress: fromLower,
+          nonce: params.nonce,
+          txHash: cleanHash,
+          recipientWallet: params.recipientWallet ? params.recipientWallet.trim().toLowerCase() : null,
+          tokenId: params.tokenId ?? null,
+          contractAddress: params.contractAddress ? params.contractAddress.trim().toLowerCase() : null,
+        }),
       ],
     );
+    return;
   }
+
+  await client.query(
+    `
+    UPDATE sealpack_card_instances
+    SET ownership_state = 'OWNED',
+        updated_at = NOW()
+    WHERE card_instance_id = $1 AND ownership_state = 'WITHDRAW_PENDING'
+    `,
+    [params.cardInstanceId],
+  );
+
+  await client.query(
+    `
+    INSERT INTO sealpack_ownership_events (
+      event_id, card_instance_id, event_type, from_state, to_state, metadata
+    )
+    VALUES ($1, $2, 'WITHDRAW_FAILED', 'WITHDRAW_PENDING', 'OWNED', $3::jsonb)
+    `,
+    [
+      `evt_wfail_${params.cardInstanceId}_${randomBytes(3).toString("hex")}`.slice(0, 120),
+      params.cardInstanceId,
+      JSON.stringify({
+        reason: params.reason,
+        nonce: params.nonce,
+        definitiveRevert: Boolean(params.definitiveRevert),
+        txHash: cleanHash,
+      }),
+    ],
+  );
 }
 
 export async function reserveSlabBurnSql(

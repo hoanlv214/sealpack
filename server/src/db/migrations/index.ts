@@ -17,6 +17,8 @@ import { applyRetentionHardeningMigration } from "./013_retention_hardening.js";
 import { applyDeckDuelMigration } from "./014_deck_duel.js";
 import { applyPhase3HardeningMigration } from "./015_phase3_hardening.js";
 import { applyPaginationIndexesMigration } from "./016_pagination_indexes.js";
+import { applyOutboxPoolSealAndLanesMigration } from "./017_outbox_pool_seal_and_lanes.js";
+import { applySecurityAuditRound3HardeningMigration } from "./018_security_audit_round3_hardening.js";
 
 const DDL_ADVISORY_LOCK_KEY = 904200201;
 
@@ -50,9 +52,9 @@ export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promi
 export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
   try {
     const check = await pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010', '011', '012', '013', '013_seed', '014', '014_seed', '015', '016')`,
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010', '011', '012', '013', '013_seed', '014', '014_seed', '015', '016', '017', '018')`,
     );
-    if ((check.rows[0]?.cnt ?? 0) >= 21) {
+    if ((check.rows[0]?.cnt ?? 0) >= 23) {
       return;
     }
   } catch {
@@ -86,6 +88,8 @@ export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
     if (!applied.has("014")) await applyDeckDuelMigration(client);
     if (!applied.has("015")) await applyPhase3HardeningMigration(client);
     if (!applied.has("016")) await applyPaginationIndexesMigration(client);
+    if (!applied.has("017")) await applyOutboxPoolSealAndLanesMigration(client);
+    if (!applied.has("018")) await applySecurityAuditRound3HardeningMigration(client);
 
     await applyP0Seed(client);
     await client.query(

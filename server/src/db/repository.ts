@@ -14,6 +14,7 @@ import {
   getBinderDataSql,
   getCardDetailSql,
   getPayoutSummarySql,
+  getSlabCustodyInfoForCardsSql,
   getVaultOrderIdsForCardsSql,
   getWalletCollectionPagedSql,
   getWalletCollectionSql,
@@ -22,13 +23,36 @@ import {
   markPayoutUnknownSql,
   recordPayoutSignedSql,
   reserveBuybackBatchSql,
+  reserveRefundPayoutSql,
 } from "./ledgerSqlRepo.js";
 import {
   claimNextOutboxJobSql,
   completeOutboxJobSql,
+  recordWalrusPoolSealedSql,
   recordWalrusProofAnchoredSql,
   retryOrFailOutboxJobSql,
 } from "./outboxSqlRepo.js";
+import {
+  enqueueOrRequeueBackfillJobSql,
+  freezeCardsForRefundedOrderSql,
+  getOutboxDiagnosticsSql,
+  listLocalStagedPoolsSql,
+  listOrphanPendingPayoutsSql,
+  listOrphanUnmintedCardsSql,
+  listStagedRevealProofsSql,
+  listStuckMintPendingCardsSql,
+  listStuckWithdrawPendingCardsSql,
+  listUnsettledVaultOrdersSql,
+  reconcileStaleReservedNoncesSql,
+  recoverStuckMintConfirmedSql,
+  recoverStuckWithdrawConfirmedSql,
+  releaseStaleProcessingJobsSql,
+  requeueDeadLetterJobsSql,
+  resetStuckMintPendingToNoneSql,
+  resetStuckWithdrawPendingToOwnedSql,
+  type OutboxDiagnosticsDTO,
+} from "./outboxAdminSqlRepo.js";
+export type { OutboxDiagnosticsDTO } from "./outboxAdminSqlRepo.js";
 import {
   claimMissionAtomicSql,
   equipCosmeticSql,
@@ -94,7 +118,10 @@ import type {
   GiftStatus,
   LeaderboardResponseDTO,
   LeaderboardSortBy,
+  MintStatus,
   OutboxJobRecord,
+  OwnershipState,
+  OutboxJobType,
   PayoutRecordSummary,
   PlayDeckDuelResultDTO,
   ProgressionResponseDTO,
@@ -107,6 +134,7 @@ import type {
   TradeStatus,
 } from "./types.js";
 import {
+  cancelBattleSql,
   createBattleSql,
   fillBotsAndResolveSql,
   getBattleDetailSql,
@@ -171,12 +199,32 @@ export interface RevealOutboxInput {
   receiptPayload: Record<string, unknown>;
 }
 
+export interface PoolSealOutboxInput {
+  jobId: string;
+  idempotencyKey: string;
+  machineId: string;
+  poolId: string;
+  collection: string;
+  entryName: string;
+  receiptContentSha256: string;
+  sealPayload: Record<string, unknown>;
+}
+
+export interface VaultSettlementOutboxInput {
+  orderId: string;
+  anchorRef: string;
+}
+
 export interface IStateRepository {
   readonly kind: "postgres" | "json_file";
   init(): Promise<void>;
   loadState(): Promise<PersistedState | null>;
   saveFullState(state: PersistedState): Promise<void>;
-  savePool(pool: MachinePool, stateSnapshot?: PersistedState): Promise<void>;
+  savePool(
+    pool: MachinePool,
+    stateSnapshot?: PersistedState,
+    poolSealOutbox?: PoolSealOutboxInput,
+  ): Promise<void>;
   saveRipResult(params: {
     pool: MachinePool;
     pulls: PullRecord[];
@@ -184,6 +232,7 @@ export interface IStateRepository {
     consumedFor: string;
     stateSnapshot?: PersistedState;
     revealOutbox?: RevealOutboxInput;
+    vaultSettlementOutbox?: VaultSettlementOutboxInput;
   }): Promise<void>;
   updatePulls(pulls: PullRecord[], stateSnapshot?: PersistedState): Promise<void>;
   saveVaultContribution(params: {
@@ -255,7 +304,11 @@ export interface IStateRepository {
   }): Promise<{ updatedPulls: PullRecord[]; stagedAnchor: StagedBuybackAnchorPayload }>;
   finalizePayoutFailed?(params: { payoutId: string; reason: string }): Promise<{ restoredCardInstanceIds: string[] }>;
   getPayoutById?(payoutId: string): Promise<PayoutRecordSummary | null>;
-  claimNextOutboxJob?(workerId: string, specificJobId?: string): Promise<OutboxJobRecord | null>;
+  claimNextOutboxJob?(
+    workerId: string,
+    specificJobId?: string,
+    jobTypes?: OutboxJobType[],
+  ): Promise<OutboxJobRecord | null>;
   completeOutboxJob?(jobId: string): Promise<void>;
   retryOrFailOutboxJob?(jobId: string, errorMsg: string): Promise<void>;
   recordWalrusProofAnchored?(params: {
@@ -267,6 +320,70 @@ export interface IStateRepository {
     anchor: WalrusSealAnchor;
     stateSnapshot?: PersistedState;
   }): Promise<PullRecord[]>;
+  recordWalrusPoolSealed?(params: {
+    machineId: string;
+    poolId: string;
+    receiptContentSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<{ updatedPool: MachinePool | null }>;
+  getPullsByArcTxHash?(txHash: string): Promise<PullRecord[]>;
+  getOutboxDiagnostics?(): Promise<OutboxDiagnosticsDTO>;
+  requeueDeadLetterJobs?(params: {
+    jobTypes?: OutboxJobType[];
+    limit?: number;
+    includeFailClosed?: boolean;
+  }): Promise<{ requeuedJobIds: string[] }>;
+  releaseStaleProcessingJobs?(staleSeconds?: number): Promise<{ releasedJobIds: string[] }>;
+  reconcileStaleReservedNonces?(params: {
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+    onChainConfirmedNonce: number;
+    staleSeconds?: number;
+    dryRun?: boolean;
+  }): Promise<{
+    inspected: number;
+    releasedGapNonces: number[];
+    markedUnknownNonces: number[];
+  }>;
+  listStuckMintPendingCards?(
+    staleSeconds?: number,
+    limit?: number,
+  ): Promise<Array<{ cardInstanceId: string; tokenUri: string | null }>>;
+  recoverStuckMintConfirmed?(params: {
+    cardInstanceId: string;
+    contractAddress: string;
+    tokenId: string;
+    txHash?: string | null;
+    tokenUri?: string | null;
+  }): Promise<void>;
+  resetStuckMintPendingToNone?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+  }): Promise<void>;
+  listUnsettledVaultOrders?(limit?: number): Promise<Array<{ orderId: string; anchorRef: string }>>;
+  listLocalStagedPools?(limit?: number): Promise<MachinePool[]>;
+  listStagedRevealProofs?(
+    isMainnet: boolean,
+    limit?: number,
+  ): Promise<
+    Array<{
+      cardInstanceId: string;
+      receiptContentSha256: string;
+      entryName: string;
+      collectionName: string;
+      pull: PullRecord;
+    }>
+  >;
+  listOrphanUnmintedCards?(isMainnet: boolean, limit?: number): Promise<string[]>;
+  listOrphanPendingPayouts?(staleSeconds?: number, limit?: number): Promise<string[]>;
+  enqueueOrRequeueBackfillJob?(params: {
+    jobId: string;
+    jobType: OutboxJobType;
+    idempotencyKey: string;
+    payload: Record<string, unknown>;
+  }): Promise<boolean>;
   recordVerificationResult?(params: {
     cardInstanceId: string;
     verified: boolean;
@@ -311,11 +428,14 @@ export interface IStateRepository {
     payment: ArcPaymentProof;
     fillWithBot: boolean;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   }): Promise<{
     settled: boolean;
     updatedPool: MachinePool | null;
     createdPulls: PullRecord[];
     battleOutboxJobId: string | null;
+    overflowPoolSealJobId?: string | null;
   }>;
   joinBattle?(params: {
     battleId: string;
@@ -323,20 +443,31 @@ export interface IStateRepository {
     expectedFundingMode?: "REAL_USDC" | "SPONSORED_DEMO";
     payment: ArcPaymentProof;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   }): Promise<{
     settled: boolean;
     updatedPool: MachinePool | null;
     createdPulls: PullRecord[];
     battleOutboxJobId: string | null;
+    overflowPoolSealJobId?: string | null;
   }>;
   fillBattleBots?(params: {
     battleId: string;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   }): Promise<{
     updatedPool: MachinePool;
     createdPulls: PullRecord[];
     battleOutboxJobId: string;
+    overflowPoolSealJobId?: string | null;
   }>;
+  cancelBattle?(params: {
+    battleId: string;
+    actorWallet?: string;
+    isAdmin?: boolean;
+  }): Promise<{ battleId: string; refundJobIds: string[] }>;
   recordWalrusBattleAnchored?(params: {
     battleId: string;
     cardInstanceIds: string[];
@@ -374,10 +505,13 @@ export interface IStateRepository {
     giftId: string;
     claimerWallet: string;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   }): Promise<{
     updatedPool: MachinePool;
     createdPulls: PullRecord[];
     giftOutboxJobId: string;
+    overflowPoolSealJobId?: string | null;
   }>;
   cancelGiftPack?(params: { giftId: string; senderWallet: string }): Promise<{ orderId: string | null; sponsored: boolean } | void>;
   getWalletCollection?(wallet: string): Promise<PullRecord[]>;
@@ -407,6 +541,68 @@ export interface IStateRepository {
     offset: number;
   }): Promise<{ items: PullRecord[]; total: number }>;
   getVaultOrderIdsForCards?(cardInstanceIds: string[]): Promise<string[]>;
+  getSlabCustodyInfoForCards?(cardInstanceIds: string[]): Promise<
+    Array<{
+      cardInstanceId: string;
+      mintStatus: MintStatus;
+      erc721Contract: string | null;
+      erc721TokenId: string | null;
+      ownershipState: OwnershipState;
+    }>
+  >;
+  freezeCardsForRefundedOrder?(params: { orderId: string; reason: string }): Promise<{ frozenCardInstanceIds: string[] }>;
+  reserveRefundPayout?(params: {
+    idempotencyKey: string;
+    recipientWallet: string;
+    amountUsdc: number;
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+  }): Promise<
+    | { existing: true; payout: PayoutRecordSummary }
+    | {
+        existing: false;
+        payoutId: string;
+        nonce: number;
+        chainId: number;
+        fromAddress: string;
+        toAddress: string;
+        totalAmountUsdc: number;
+        valueAtomic: string;
+      }
+  >;
+  enqueueRejectedOrderRefundJob?(params: {
+    orderId: string;
+    recipientWallet: string;
+    amountUsdc: number;
+    reason: string;
+  }): Promise<string>;
+  listStuckWithdrawPendingCards?(
+    staleSeconds?: number,
+    limit?: number,
+  ): Promise<
+    Array<{
+      cardInstanceId: string;
+      erc721Contract: string;
+      erc721TokenId: string;
+      currentOwnerWallet: string | null;
+      txHash: string | null;
+      nonce: number | null;
+      recipientWallet: string | null;
+    }>
+  >;
+  recoverStuckWithdrawConfirmed?(params: {
+    cardInstanceId: string;
+    recipientWallet: string;
+    txHash?: string | null;
+  }): Promise<void>;
+  resetStuckWithdrawPendingToOwned?(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce?: number | null;
+    reason: string;
+  }): Promise<void>;
   getPoolSnapshot?(machineId: MachineId): Promise<MachinePool | null>;
   enqueueGiftRefundJob?(params: { giftId: string; senderWallet: string; amountUsdc: number; orderId: string | null }): Promise<string>;
   markGiftRefunded?(giftId: string): Promise<void>;
@@ -496,6 +692,7 @@ export interface IStateRepository {
     fromAddress: string;
     contractAddress: string;
     onChainPendingNonce: number;
+    isMainnet?: boolean;
   }): Promise<
     | { alreadyMinted: true; contractAddress: string; tokenId: string; txHash: string }
     | {
@@ -525,6 +722,7 @@ export interface IStateRepository {
     nonce: number;
     reason: string;
     txBroadcasted: boolean;
+    definitiveRevert?: boolean;
     txHash?: string | null;
   }): Promise<void>;
   requestSlabWithdraw?(params: {
@@ -558,7 +756,11 @@ export interface IStateRepository {
     nonce: number;
     reason: string;
     txBroadcasted: boolean;
+    definitiveRevert?: boolean;
     txHash?: string | null;
+    recipientWallet?: string | null;
+    tokenId?: string | null;
+    contractAddress?: string | null;
   }): Promise<void>;
   reserveSlabBurn?(params: {
     cardInstanceId: string;
@@ -706,8 +908,31 @@ export class JsonFileRepository implements IStateRepository {
     this.writeSnapshot(state);
   }
 
-  async savePool(_pool: MachinePool, stateSnapshot?: PersistedState): Promise<void> {
+  async savePool(
+    _pool: MachinePool,
+    stateSnapshot?: PersistedState,
+    poolSealOutbox?: PoolSealOutboxInput,
+  ): Promise<void> {
     this.writeSnapshot(stateSnapshot);
+    if (poolSealOutbox) {
+      this.p0.enqueueJob({
+        jobId: poolSealOutbox.jobId,
+        jobType: "ANCHOR_WALRUS_POOL_SEAL",
+        idempotencyKey: poolSealOutbox.idempotencyKey,
+        status: "PENDING",
+        payload: {
+          machineId: poolSealOutbox.machineId,
+          poolId: poolSealOutbox.poolId,
+          collection: poolSealOutbox.collection,
+          entryName: poolSealOutbox.entryName,
+          receiptContentSha256: poolSealOutbox.receiptContentSha256,
+          sealPayload: poolSealOutbox.sealPayload,
+        },
+        attempts: 0,
+        maxAttempts: 12,
+        lastError: null,
+      });
+    }
   }
 
   async saveRipResult(params: {
@@ -717,9 +942,26 @@ export class JsonFileRepository implements IStateRepository {
     consumedFor: string;
     stateSnapshot?: PersistedState;
     revealOutbox?: RevealOutboxInput;
+    vaultSettlementOutbox?: VaultSettlementOutboxInput;
   }): Promise<void> {
     this.writeSnapshot(params.stateSnapshot);
     this.p0.recordPullsRevealed(params.pulls, "PACK_PULL", params.pulls.length > 1);
+    if (params.vaultSettlementOutbox?.orderId) {
+      const oid = params.vaultSettlementOutbox.orderId;
+      this.p0.enqueueJob({
+        jobId: `job_vsettle_${oid.slice(0, 20)}`.slice(0, 120),
+        jobType: "SETTLE_VAULT_ORDER",
+        idempotencyKey: `settle_vault_order:${oid.toLowerCase()}`,
+        status: "PENDING",
+        payload: {
+          orderId: oid,
+          anchorRef: params.vaultSettlementOutbox.anchorRef,
+        },
+        attempts: 0,
+        maxAttempts: 12,
+        lastError: null,
+      });
+    }
     if (params.revealOutbox) {
       this.p0.enqueueJob({
         jobId: params.revealOutbox.jobId,
@@ -835,8 +1077,69 @@ export class JsonFileRepository implements IStateRepository {
     return this.p0.getPayoutById(payoutId);
   }
 
-  async claimNextOutboxJob(workerId: string, specificJobId?: string) {
-    return this.p0.claimNextJob(workerId, specificJobId);
+  async reserveRefundPayout(params: {
+    idempotencyKey: string;
+    recipientWallet: string;
+    amountUsdc: number;
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+  }) {
+    return this.p0.reserveRefundPayout(params);
+  }
+
+  async freezeCardsForRefundedOrder(params: { orderId: string; reason: string }) {
+    const res = this.p0.freezeCardsForRefundedOrder(this.lastState, params);
+    if (res.frozenCardInstanceIds.length > 0) {
+      this.writeSnapshot(this.lastState || undefined);
+    }
+    return res;
+  }
+
+  async getVaultOrderIdsForCards(cardInstanceIds: string[]): Promise<string[]> {
+    const state = this.lastState;
+    if (!state || cardInstanceIds.length === 0) return [];
+    const targetSet = new Set(cardInstanceIds);
+    const out = new Set<string>();
+    const allVaults = [state.activeVault, ...(state.archivedVaults || [])].filter(Boolean);
+    for (const p of state.pulls) {
+      if (!targetSet.has(p.pullId)) continue;
+      if (p.arcPayment?.orderId) out.add(p.arcPayment.orderId.toLowerCase());
+      for (const oid of p.vaultOrderIds || []) {
+        if (oid) out.add(oid.toLowerCase());
+      }
+      if (p.poolId.startsWith("vault_")) {
+        const v = allVaults.find((x) => x.vaultId === p.poolId);
+        for (const c of v?.contributions || []) {
+          if (c.arcPayment?.orderId) out.add(c.arcPayment.orderId.toLowerCase());
+        }
+      }
+    }
+    return Array.from(out);
+  }
+
+  async enqueueRejectedOrderRefundJob(params: {
+    orderId: string;
+    recipientWallet: string;
+    amountUsdc: number;
+    reason: string;
+  }): Promise<string> {
+    const jobId = `job_rejref_${params.orderId.slice(0, 20)}`.slice(0, 120);
+    this.p0.enqueueJob({
+      jobId,
+      jobType: "REFUND_REJECTED_ORDER",
+      idempotencyKey: `refund_rejected_order:${params.orderId.toLowerCase()}`,
+      status: "PENDING",
+      payload: params,
+      attempts: 0,
+      maxAttempts: 12,
+      lastError: null,
+    });
+    return jobId;
+  }
+
+  async claimNextOutboxJob(workerId: string, specificJobId?: string, jobTypes?: OutboxJobType[]) {
+    return this.p0.claimNextJob(workerId, specificJobId, jobTypes);
   }
 
   async completeOutboxJob(jobId: string) {
@@ -859,6 +1162,125 @@ export class JsonFileRepository implements IStateRepository {
     const updated = this.p0.recordWalrusAnchored(params.stateSnapshot || this.lastState, params);
     this.writeSnapshot(params.stateSnapshot || this.lastState || undefined);
     return updated;
+  }
+
+  async recordWalrusPoolSealed(params: {
+    machineId: string;
+    poolId: string;
+    receiptContentSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<{ updatedPool: MachinePool | null }> {
+    const state = this.lastState;
+    if (!state) return { updatedPool: null };
+    const pool = state.pools[params.machineId as MachineId];
+    if (!pool || pool.poolId !== params.poolId) {
+      return { updatedPool: null };
+    }
+    const mergedSeal: WalrusSealAnchor = {
+      ...params.anchor,
+      sealedAt: pool.walrusSeal?.sealedAt || params.anchor.sealedAt,
+    };
+    pool.walrusSeal = mergedSeal;
+    for (const pull of state.pulls) {
+      if (pull.poolId === params.poolId && (!pull.walrusPoolSeal || pull.walrusPoolSeal.mode !== "live_walrus_morse")) {
+        pull.walrusPoolSeal = {
+          ...mergedSeal,
+          sealedAt: pull.walrusPoolSeal?.sealedAt || mergedSeal.sealedAt,
+        };
+      }
+    }
+    this.writeSnapshot(state);
+    return { updatedPool: pool };
+  }
+
+  async getPullsByArcTxHash(txHash: string): Promise<PullRecord[]> {
+    const key = txHash.trim().toLowerCase();
+    return (this.lastState?.pulls || []).filter(
+      (p) => p.arcPayment?.txHash?.toLowerCase() === key,
+    );
+  }
+
+  async getOutboxDiagnostics(): Promise<OutboxDiagnosticsDTO> {
+    return this.p0.getOutboxDiagnostics(this.lastState, this.netCfg.isMainnet);
+  }
+
+  async requeueDeadLetterJobs(params: {
+    jobTypes?: OutboxJobType[];
+    limit?: number;
+    includeFailClosed?: boolean;
+  }): Promise<{ requeuedJobIds: string[] }> {
+    return this.p0.requeueDeadLetterJobs(params);
+  }
+
+  async releaseStaleProcessingJobs(): Promise<{ releasedJobIds: string[] }> {
+    return this.p0.releaseStaleProcessingJobs();
+  }
+
+  async listUnsettledVaultOrders(limit = 50): Promise<Array<{ orderId: string; anchorRef: string }>> {
+    const seen = new Set<string>();
+    const out: Array<{ orderId: string; anchorRef: string }> = [];
+    for (const pull of this.lastState?.pulls || []) {
+      const oid = pull.arcPayment?.orderId;
+      if (!oid || pull.isDemoSponsored) continue;
+      const lower = oid.toLowerCase();
+      if (seen.has(lower)) continue;
+      if (this.p0.hasCompletedJob(`settle_vault_order:${lower}`)) continue;
+      if (this.p0.hasActiveJob(`settle_vault_order:${lower}`)) continue;
+      seen.add(lower);
+      out.push({
+        orderId: oid,
+        anchorRef: pull.walrusPullProof?.contentSha256 || `backfill:${oid}`,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  async completeVaultSettlementJob(orderId: string): Promise<void> {
+    const key = `settle_vault_order:${orderId.toLowerCase()}`;
+    const jobId = `job_vsettle_${orderId.slice(0, 20)}`.slice(0, 120);
+    this.p0.completeJob(jobId);
+    // Ensure a matching record won't show up again if jobId differed
+    if (!this.p0.hasCompletedJob(key)) {
+      this.p0.enqueueJob({
+        jobId,
+        jobType: "SETTLE_VAULT_ORDER",
+        idempotencyKey: key,
+        status: "COMPLETED",
+        payload: { orderId, anchorRef: "completed" },
+        attempts: 1,
+        maxAttempts: 12,
+        lastError: null,
+      });
+    }
+  }
+
+  async listLocalStagedPools(limit = 25): Promise<MachinePool[]> {
+    if (!this.lastState) return [];
+    const out: MachinePool[] = [];
+    for (const mid of ["spark", "nova", "sovereign"] as const) {
+      const pool = this.lastState.pools[mid];
+      if (!pool) continue;
+      if (pool.walrusSeal?.mode === "live_walrus_morse") continue;
+      if (this.p0.hasActiveJob(`walrus_pool_seal:${pool.poolId}`)) continue;
+      if (this.p0.hasCompletedJob(`walrus_pool_seal:${pool.poolId}`)) continue;
+      out.push(pool);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  async listOrphanPendingPayouts(_staleSeconds = 60, limit = 50): Promise<string[]> {
+    return this.p0.listPendingPayoutIds().slice(0, limit);
+  }
+
+  async enqueueOrRequeueBackfillJob(params: {
+    jobId: string;
+    jobType: OutboxJobType;
+    idempotencyKey: string;
+    payload: Record<string, unknown>;
+  }): Promise<boolean> {
+    return this.p0.enqueueOrRequeueBackfillJob(params);
   }
 
   async recordVerificationResult(params: {
@@ -1426,10 +1848,37 @@ export class PostgresRepository implements IStateRepository {
     };
   }
 
-  async savePool(pool: MachinePool): Promise<void> {
+  async savePool(
+    pool: MachinePool,
+    _stateSnapshot?: PersistedState,
+    poolSealOutbox?: PoolSealOutboxInput,
+  ): Promise<void> {
     await this.init();
     await this.withTx(async (client) => {
       await this.upsertPool(client, pool);
+      if (poolSealOutbox) {
+        await client.query(
+          `
+          INSERT INTO sealpack_outbox_jobs (
+            job_id, job_type, idempotency_key, status, payload, next_attempt_at
+          )
+          VALUES ($1, 'ANCHOR_WALRUS_POOL_SEAL', $2, 'PENDING', $3::jsonb, NOW())
+          ON CONFLICT (idempotency_key) DO NOTHING
+          `,
+          [
+            poolSealOutbox.jobId,
+            poolSealOutbox.idempotencyKey,
+            JSON.stringify({
+              machineId: poolSealOutbox.machineId,
+              poolId: poolSealOutbox.poolId,
+              collection: poolSealOutbox.collection,
+              entryName: poolSealOutbox.entryName,
+              receiptContentSha256: poolSealOutbox.receiptContentSha256,
+              sealPayload: poolSealOutbox.sealPayload,
+            }),
+          ],
+        );
+      }
     });
   }
 
@@ -1440,6 +1889,7 @@ export class PostgresRepository implements IStateRepository {
     consumedFor: string;
     stateSnapshot?: PersistedState;
     revealOutbox?: RevealOutboxInput;
+    vaultSettlementOutbox?: VaultSettlementOutboxInput;
   }): Promise<void> {
     await this.init();
     await this.withTx(async (client) => {
@@ -1501,6 +1951,25 @@ export class PostgresRepository implements IStateRepository {
         },
         this.netCfg,
       );
+
+      if (params.vaultSettlementOutbox?.orderId) {
+        const oid = params.vaultSettlementOutbox.orderId;
+        const settleJobId = `job_vsettle_${oid.slice(0, 20)}`.slice(0, 120);
+        await client.query(
+          `
+          INSERT INTO sealpack_outbox_jobs (
+            job_id, job_type, idempotency_key, status, payload, next_attempt_at
+          )
+          VALUES ($1, 'SETTLE_VAULT_ORDER', $2, 'PENDING', $3::jsonb, NOW())
+          ON CONFLICT (idempotency_key) DO NOTHING
+          `,
+          [
+            settleJobId,
+            `settle_vault_order:${oid.toLowerCase()}`,
+            JSON.stringify({ orderId: oid, anchorRef: params.vaultSettlementOutbox.anchorRef }),
+          ],
+        );
+      }
     });
   }
 
@@ -1694,9 +2163,13 @@ export class PostgresRepository implements IStateRepository {
     return getPayoutSummarySql(this.pool, payoutId);
   }
 
-  async claimNextOutboxJob(workerId: string, specificJobId?: string): Promise<OutboxJobRecord | null> {
+  async claimNextOutboxJob(
+    workerId: string,
+    specificJobId?: string,
+    jobTypes?: OutboxJobType[],
+  ): Promise<OutboxJobRecord | null> {
     await this.init();
-    return this.withTx((client) => claimNextOutboxJobSql(client, workerId, specificJobId));
+    return this.withTx((client) => claimNextOutboxJobSql(client, workerId, specificJobId, jobTypes));
   }
 
   async completeOutboxJob(jobId: string): Promise<void> {
@@ -1772,6 +2245,8 @@ export class PostgresRepository implements IStateRepository {
     payment: ArcPaymentProof;
     fillWithBot: boolean;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   }) {
     await this.init();
     return this.withTx((client) => createBattleSql(client, params, this.netCfg));
@@ -1783,14 +2258,26 @@ export class PostgresRepository implements IStateRepository {
     expectedFundingMode?: "REAL_USDC" | "SPONSORED_DEMO";
     payment: ArcPaymentProof;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   }) {
     await this.init();
     return this.withTx((client) => joinBattleSql(client, params, this.netCfg));
   }
 
-  async fillBattleBots(params: { battleId: string; activePool: MachinePool }) {
+  async fillBattleBots(params: {
+    battleId: string;
+    activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
+  }) {
     await this.init();
     return this.withTx((client) => fillBotsAndResolveSql(client, params, this.netCfg));
+  }
+
+  async cancelBattle(params: { battleId: string; actorWallet?: string; isAdmin?: boolean }) {
+    await this.init();
+    return this.withTx((client) => cancelBattleSql(client, params));
   }
 
   async recordWalrusBattleAnchored(params: {
@@ -1854,10 +2341,13 @@ export class PostgresRepository implements IStateRepository {
     giftId: string;
     claimerWallet: string;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   }): Promise<{
     updatedPool: MachinePool;
     createdPulls: PullRecord[];
     giftOutboxJobId: string;
+    overflowPoolSealJobId?: string | null;
   }> {
     await this.init();
     return this.withTx((client) => claimGiftPackSql(client, params, this.netCfg));
@@ -1902,6 +2392,49 @@ export class PostgresRepository implements IStateRepository {
   async getVaultOrderIdsForCards(cardInstanceIds: string[]): Promise<string[]> {
     await this.init();
     return getVaultOrderIdsForCardsSql(this.pool, cardInstanceIds);
+  }
+
+  async getSlabCustodyInfoForCards(cardInstanceIds: string[]) {
+    await this.init();
+    return getSlabCustodyInfoForCardsSql(this.pool, cardInstanceIds);
+  }
+
+  async reserveRefundPayout(params: {
+    idempotencyKey: string;
+    recipientWallet: string;
+    amountUsdc: number;
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+  }) {
+    await this.init();
+    return this.withTx((client) => reserveRefundPayoutSql(client, params));
+  }
+
+  async freezeCardsForRefundedOrder(params: { orderId: string; reason: string }) {
+    await this.init();
+    return this.withTx((client) => freezeCardsForRefundedOrderSql(client, params));
+  }
+
+  async enqueueRejectedOrderRefundJob(params: {
+    orderId: string;
+    recipientWallet: string;
+    amountUsdc: number;
+    reason: string;
+  }): Promise<string> {
+    await this.init();
+    const jobId = `job_rejref_${params.orderId.slice(0, 20)}`.slice(0, 120);
+    await this.pool.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload
+      )
+      VALUES ($1, 'REFUND_REJECTED_ORDER', $2, 'PENDING', $3::jsonb)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [jobId, `refund_rejected_order:${params.orderId.toLowerCase()}`, JSON.stringify(params)],
+    );
+    return jobId;
   }
 
   async getPoolSnapshot(machineId: MachineId): Promise<MachinePool | null> {
@@ -2167,6 +2700,7 @@ export class PostgresRepository implements IStateRepository {
     fromAddress: string;
     contractAddress: string;
     onChainPendingNonce: number;
+    isMainnet?: boolean;
   }) {
     await this.init();
     return this.withTx((client) => reserveSlabMintSql(client, params));
@@ -2193,6 +2727,7 @@ export class PostgresRepository implements IStateRepository {
     nonce: number;
     reason: string;
     txBroadcasted: boolean;
+    definitiveRevert?: boolean;
     txHash?: string | null;
   }): Promise<void> {
     await this.init();
@@ -2232,7 +2767,11 @@ export class PostgresRepository implements IStateRepository {
     nonce: number;
     reason: string;
     txBroadcasted: boolean;
+    definitiveRevert?: boolean;
     txHash?: string | null;
+    recipientWallet?: string | null;
+    tokenId?: string | null;
+    contractAddress?: string | null;
   }): Promise<void> {
     await this.init();
     return this.withTx((client) => finalizeSlabWithdrawFailedSql(client, params));
@@ -2449,5 +2988,146 @@ export class PostgresRepository implements IStateRepository {
 
   async close(): Promise<void> {
     await this.pool.end();
+  }
+
+  async recordWalrusPoolSealed(params: {
+    machineId: string;
+    poolId: string;
+    receiptContentSha256: string;
+    anchor: WalrusSealAnchor;
+  }): Promise<{ updatedPool: MachinePool | null }> {
+    await this.init();
+    return this.withTx((client) => recordWalrusPoolSealedSql(client, params));
+  }
+
+  async getPullsByArcTxHash(txHash: string): Promise<PullRecord[]> {
+    await this.init();
+    const key = txHash.trim().toLowerCase();
+    const res = await this.pool.query<{ record: PullRecord }>(
+      `
+      SELECT record
+      FROM sealpack_pulls
+      WHERE lower(record->'arcPayment'->>'txHash') = $1
+      ORDER BY created_at ASC
+      `,
+      [key],
+    );
+    return res.rows.map((r) => r.record);
+  }
+
+  async getOutboxDiagnostics(): Promise<OutboxDiagnosticsDTO> {
+    await this.init();
+    return getOutboxDiagnosticsSql(this.pool, this.netCfg);
+  }
+
+  async requeueDeadLetterJobs(params: {
+    jobTypes?: OutboxJobType[];
+    limit?: number;
+    includeFailClosed?: boolean;
+  }): Promise<{ requeuedJobIds: string[] }> {
+    await this.init();
+    return this.withTx((client) => requeueDeadLetterJobsSql(client, params));
+  }
+
+  async releaseStaleProcessingJobs(staleSeconds = 120): Promise<{ releasedJobIds: string[] }> {
+    await this.init();
+    return this.withTx((client) => releaseStaleProcessingJobsSql(client, staleSeconds));
+  }
+
+  async reconcileStaleReservedNonces(params: {
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+    onChainConfirmedNonce: number;
+    staleSeconds?: number;
+    dryRun?: boolean;
+  }) {
+    await this.init();
+    return this.withTx((client) => reconcileStaleReservedNoncesSql(client, params));
+  }
+
+  async listStuckMintPendingCards(staleSeconds = 180, limit = 50) {
+    await this.init();
+    return listStuckMintPendingCardsSql(this.pool, staleSeconds, limit);
+  }
+
+  async recoverStuckMintConfirmed(params: {
+    cardInstanceId: string;
+    contractAddress: string;
+    tokenId: string;
+    txHash?: string | null;
+    tokenUri?: string | null;
+  }): Promise<void> {
+    await this.init();
+    await this.withTx((client) => recoverStuckMintConfirmedSql(client, params));
+  }
+
+  async resetStuckMintPendingToNone(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+  }): Promise<void> {
+    await this.init();
+    await this.withTx((client) => resetStuckMintPendingToNoneSql(client, params));
+  }
+
+  async listStuckWithdrawPendingCards(staleSeconds = 60, limit = 50) {
+    await this.init();
+    return listStuckWithdrawPendingCardsSql(this.pool, staleSeconds, limit);
+  }
+
+  async recoverStuckWithdrawConfirmed(params: {
+    cardInstanceId: string;
+    recipientWallet: string;
+    txHash?: string | null;
+  }): Promise<void> {
+    await this.init();
+    await this.withTx((client) => recoverStuckWithdrawConfirmedSql(client, params));
+  }
+
+  async resetStuckWithdrawPendingToOwned(params: {
+    cardInstanceId: string;
+    chainId: number;
+    fromAddress: string;
+    nonce?: number | null;
+    reason: string;
+  }): Promise<void> {
+    await this.init();
+    await this.withTx((client) => resetStuckWithdrawPendingToOwnedSql(client, params));
+  }
+
+  async listUnsettledVaultOrders(limit = 50) {
+    await this.init();
+    return listUnsettledVaultOrdersSql(this.pool, limit);
+  }
+
+  async listLocalStagedPools(limit = 25) {
+    await this.init();
+    return listLocalStagedPoolsSql(this.pool, limit);
+  }
+
+  async listStagedRevealProofs(isMainnet: boolean, limit = 25) {
+    await this.init();
+    return listStagedRevealProofsSql(this.pool, isMainnet, limit);
+  }
+
+  async listOrphanUnmintedCards(isMainnet: boolean, limit = 50) {
+    await this.init();
+    return listOrphanUnmintedCardsSql(this.pool, isMainnet, limit);
+  }
+
+  async listOrphanPendingPayouts(staleSeconds = 60, limit = 50) {
+    await this.init();
+    return listOrphanPendingPayoutsSql(this.pool, staleSeconds, limit);
+  }
+
+  async enqueueOrRequeueBackfillJob(params: {
+    jobId: string;
+    jobType: OutboxJobType;
+    idempotencyKey: string;
+    payload: Record<string, unknown>;
+  }): Promise<boolean> {
+    await this.init();
+    return this.withTx((client) => enqueueOrRequeueBackfillJobSql(client, params));
   }
 }

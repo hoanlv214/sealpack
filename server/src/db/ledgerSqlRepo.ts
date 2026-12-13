@@ -85,7 +85,7 @@ export async function dualWriteRevealedPullsTx(
         initial_owner_wallet, current_owner_wallet, ownership_state, mint_status,
         vault_id, grading_company, grading_id, generic_grade, parallel_label, release_year, nft_standard,
         is_demo_sponsored, funding_source,
-        arc_reveal_tx_hash, vault_order_id, slot_commitment, entropy_digest, salt,
+        arc_reveal_tx_hash, vault_order_id, vault_order_ids, slot_commitment, entropy_digest, salt,
         receipt_content_sha256, walrus_blob_id, walrus_blob_sha256,
         revealed_at, updated_at
       )
@@ -96,7 +96,7 @@ export async function dualWriteRevealedPullsTx(
         $15, $16, 'OWNED', 'NONE',
         $17, 'SealPack Grading (SPG)', $18, $19, $20, 2026, 'ERC-721',
         $21, $22,
-        $23, $30, $24, $25, $26,
+        $23, $30, $31::jsonb, $24, $25, $26,
         $27, $28, NULL,
         $29::timestamptz, NOW()
       )
@@ -133,6 +133,18 @@ export async function dualWriteRevealedPullsTx(
         pull.walrusPullProof?.blobId || null,
         pull.createdAt,
         pull.arcPayment?.orderId || null,
+        JSON.stringify(
+          Array.from(
+            new Set(
+              [
+                ...(Array.isArray(pull.vaultOrderIds) ? pull.vaultOrderIds : []),
+                ...(pull.arcPayment?.orderId ? [pull.arcPayment.orderId] : []),
+              ]
+                .map((id) => String(id || "").trim().toLowerCase())
+                .filter((id) => /^0x[0-9a-f]{64}$/.test(id)),
+            ),
+          ),
+        ),
       ],
     );
 
@@ -334,6 +346,9 @@ export async function reserveBuybackBatchSql(
     }
     if (row.ownership_state === "TRADE_PENDING") {
       throw new Error(`Card ${id} is reserved in an open trade offer; cancel the trade before buyback.`);
+    }
+    if (row.ownership_state === "FROZEN") {
+      throw new Error(`Card ${id} is frozen due to refunded escrow payment; buyback is permanently locked.`);
     }
     if (row.ownership_state === "WITHDRAW_PENDING" || row.ownership_state === "WITHDRAWN") {
       throw new Error(`Card ${id} is withdrawn (${row.ownership_state}/${row.mint_status}); internal buyback is locked.`);
@@ -636,15 +651,33 @@ export async function finalizePayoutConfirmedSql(
   const cleanHash = params.txHash.toLowerCase();
   const totalAmountUsdc = Number(payout.total_amount_usdc);
 
-  const staged = params.buildBuybackPayload({
-    payoutId: params.payoutId,
-    recipientWallet: payout.recipient_wallet,
-    totalAmountUsdc,
-    txHash: cleanHash,
-    blockNumber: params.blockNumber,
-    boughtBackAt: params.boughtBackAt,
-    pulls: rawPulls,
-  });
+  const staged: StagedBuybackAnchorPayload =
+    rawPulls.length > 0
+      ? params.buildBuybackPayload({
+          payoutId: params.payoutId,
+          recipientWallet: payout.recipient_wallet,
+          totalAmountUsdc,
+          txHash: cleanHash,
+          blockNumber: params.blockNumber,
+          boughtBackAt: params.boughtBackAt,
+          pulls: rawPulls,
+        })
+      : {
+          anchor: {
+            mode: "local_staged",
+            publicationSlug: netCfg.morse.publicationSlug,
+            collection: netCfg.morse.collections.packPulls,
+            entryName: `refund-${params.payoutId}`,
+            entryId: null,
+            revisionId: 0,
+            contentSha256: sha256Hex(params.payoutId),
+            sealedAt: params.boughtBackAt,
+          },
+          collection: netCfg.morse.collections.packPulls,
+          entryName: `refund-${params.payoutId}`,
+          receiptContentSha256: sha256Hex(params.payoutId),
+          receiptPayload: { payoutId: params.payoutId, txHash: cleanHash },
+        };
 
   if (payout.status !== "CONFIRMED") {
     await client.query(
@@ -786,26 +819,28 @@ export async function finalizePayoutConfirmedSql(
     }
   }
 
-  await client.query(
-    `
-    INSERT INTO sealpack_outbox_jobs (
-      job_id, job_type, idempotency_key, status, payload
-    )
-    VALUES ($1, 'ANCHOR_WALRUS_BUYBACK', $2, 'PENDING', $3::jsonb)
-    ON CONFLICT (idempotency_key) DO NOTHING
-    `,
-    [
-      `job_walbb_${params.payoutId}`,
-      `walrus_buyback:${params.payoutId}`,
-      JSON.stringify({
-        cardInstanceIds: updatedPulls.map((p) => p.pullId),
-        collection: staged.collection,
-        entryName: staged.entryName,
-        receiptContentSha256: staged.receiptContentSha256,
-        receiptPayload: staged.receiptPayload,
-      }),
-    ],
-  );
+  if (updatedPulls.length > 0) {
+    await client.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload
+      )
+      VALUES ($1, 'ANCHOR_WALRUS_BUYBACK', $2, 'PENDING', $3::jsonb)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [
+        `job_walbb_${params.payoutId}`,
+        `walrus_buyback:${params.payoutId}`,
+        JSON.stringify({
+          cardInstanceIds: updatedPulls.map((p) => p.pullId),
+          collection: staged.collection,
+          entryName: staged.entryName,
+          receiptContentSha256: staged.receiptContentSha256,
+          receiptPayload: staged.receiptPayload,
+        }),
+      ],
+    );
+  }
 
   await client.query(
     `UPDATE sealpack_outbox_jobs SET status = 'COMPLETED', locked_by = NULL, locked_at = NULL, updated_at = NOW() WHERE idempotency_key = $1 AND status <> 'COMPLETED'`,
@@ -1588,14 +1623,210 @@ export async function listGlobalPullFeedSql(
 
 export async function getVaultOrderIdsForCardsSql(pool: Pool, cardInstanceIds: string[]): Promise<string[]> {
   if (cardInstanceIds.length === 0) return [];
-  const res = await pool.query<{ vault_order_id: string }>(
+  const res = await pool.query<{ order_id: string }>(
     `
-    SELECT DISTINCT vault_order_id
-    FROM sealpack_card_instances
-    WHERE card_instance_id = ANY($1::text[])
-      AND vault_order_id IS NOT NULL
+    SELECT DISTINCT lower(order_id) AS order_id
+    FROM (
+      SELECT ci.vault_order_id AS order_id
+      FROM sealpack_card_instances ci
+      WHERE ci.card_instance_id = ANY($1::text[])
+        AND ci.vault_order_id IS NOT NULL
+      UNION
+      SELECT jsonb_array_elements_text(ci.vault_order_ids) AS order_id
+      FROM sealpack_card_instances ci
+      WHERE ci.card_instance_id = ANY($1::text[])
+        AND jsonb_typeof(ci.vault_order_ids) = 'array'
+      UNION
+      SELECT contrib->'arcPayment'->>'orderId' AS order_id
+      FROM sealpack_card_instances ci
+      JOIN sealpack_vaults v ON v.vault_id = ci.pool_id
+      CROSS JOIN LATERAL jsonb_array_elements(COALESCE(v.record->'contributions', '[]'::jsonb)) AS contrib
+      WHERE ci.card_instance_id = ANY($1::text[])
+        AND ci.origin_type = 'VAULT_GRAIL'
+    ) all_orders
+    WHERE order_id IS NOT NULL AND order_id ~ '^0x[0-9a-fA-F]{64}
+
     `,
     [cardInstanceIds],
   );
-  return res.rows.map((r) => r.vault_order_id);
+  return res.rows.map((r) => r.order_id);
+}
+
+export async function getSlabCustodyInfoForCardsSql(
+  pool: Pool,
+  cardInstanceIds: string[],
+): Promise<
+  Array<{
+    cardInstanceId: string;
+    mintStatus: MintStatus;
+    erc721Contract: string | null;
+    erc721TokenId: string | null;
+    ownershipState: OwnershipState;
+  }>
+> {
+  if (cardInstanceIds.length === 0) return [];
+  const res = await pool.query<{
+    card_instance_id: string;
+    mint_status: MintStatus;
+    erc721_contract: string | null;
+    erc721_token_id: string | null;
+    ownership_state: OwnershipState;
+  }>(
+    `
+    SELECT card_instance_id, mint_status, erc721_contract, erc721_token_id, ownership_state
+    FROM sealpack_card_instances
+    WHERE card_instance_id = ANY($1::text[])
+    `,
+    [cardInstanceIds],
+  );
+  return res.rows.map((r) => ({
+    cardInstanceId: r.card_instance_id,
+    mintStatus: r.mint_status,
+    erc721Contract: r.erc721_contract,
+    erc721TokenId: r.erc721_token_id,
+    ownershipState: r.ownership_state,
+  }));
+}
+
+export async function reserveRefundPayoutSql(
+  client: PoolClient,
+  params: {
+    idempotencyKey: string;
+    recipientWallet: string;
+    amountUsdc: number;
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+  },
+): Promise<
+  | { existing: true; payout: PayoutRecordSummary }
+  | {
+      existing: false;
+      payoutId: string;
+      nonce: number;
+      chainId: number;
+      fromAddress: string;
+      toAddress: string;
+      totalAmountUsdc: number;
+      valueAtomic: string;
+    }
+> {
+  const recipientLower = params.recipientWallet.trim().toLowerCase();
+  const fromLower = params.fromAddress.trim().toLowerCase();
+  const cleanAmount = Math.round(params.amountUsdc * 1_000_000) / 1_000_000;
+  if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+    throw new Error(`Invalid refund payout amount: ${params.amountUsdc}`);
+  }
+  const valueAtomic = BigInt(Math.round(cleanAmount * 1_000_000)).toString();
+
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`arc_nonce:${params.chainId}:${fromLower}`]);
+
+  const existingRes = await client.query<{
+    payout_id: string;
+    recipient_wallet: string;
+    total_amount_usdc: string;
+    value_atomic: string;
+    chain_id: number;
+    from_address: string;
+    to_address: string;
+    nonce: string | null;
+    tx_hash: string | null;
+    tx_fingerprint: string | null;
+    raw_signed_tx: string | null;
+    block_number: string | null;
+    explorer_url: string | null;
+    status: "PENDING" | "BROADCAST" | "CONFIRMED" | "FAILED" | "UNKNOWN";
+    failure_reason: string | null;
+    created_at: Date | string;
+  }>(
+    `SELECT * FROM sealpack_payouts WHERE idempotency_key = $1 FOR UPDATE`,
+    [params.idempotencyKey],
+  );
+  const existing = existingRes.rows[0];
+  if (existing && existing.status !== "FAILED") {
+    return {
+      existing: true,
+      payout: {
+        payoutId: existing.payout_id,
+        recipientWallet: existing.recipient_wallet,
+        totalAmountUsdc: Number(existing.total_amount_usdc),
+        valueAtomic: existing.value_atomic,
+        chainId: existing.chain_id,
+        fromAddress: existing.from_address,
+        toAddress: existing.to_address,
+        nonce: existing.nonce !== null ? Number(existing.nonce) : null,
+        txHash: existing.tx_hash,
+        txFingerprint: existing.tx_fingerprint,
+        rawSignedTx: existing.raw_signed_tx,
+        blockNumber: existing.block_number !== null ? Number(existing.block_number) : null,
+        explorerUrl: existing.explorer_url,
+        status: existing.status,
+        failureReason: existing.failure_reason,
+        createdAt: iso(existing.created_at) ?? undefined,
+        cardInstanceIds: [],
+      },
+    };
+  }
+  if (existing && existing.status === "FAILED") {
+    await client.query(
+      `UPDATE sealpack_payouts SET idempotency_key = $2, updated_at = NOW() WHERE payout_id = $1`,
+      [existing.payout_id, `${params.idempotencyKey}:failed:${existing.payout_id}`.slice(0, 200)],
+    );
+  }
+
+  const payoutId = `refund_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+  const allocatedNonce = await allocateTreasuryNonceTx(client, {
+    chainId: params.chainId,
+    fromAddress: fromLower,
+    txPurpose: "VAULT_REFUND",
+    entityId: payoutId,
+    payoutId,
+    toAddress: recipientLower,
+    valueAtomic,
+    onChainPendingNonce: params.onChainPendingNonce,
+    beforeInsertNonce: async (nonce) => {
+      await client.query(
+        `
+        INSERT INTO sealpack_payouts (
+          payout_id, idempotency_key, recipient_wallet, total_amount_usdc, value_atomic,
+          chain_id, from_address, to_address, nonce, status
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING')
+        `,
+        [
+          payoutId,
+          params.idempotencyKey,
+          recipientLower,
+          cleanAmount,
+          valueAtomic,
+          params.chainId,
+          fromLower,
+          recipientLower,
+          nonce,
+        ],
+      );
+    },
+  });
+
+  await client.query(
+    `
+    INSERT INTO sealpack_outbox_jobs (
+      job_id, job_type, idempotency_key, status, payload, next_attempt_at
+    )
+    VALUES ($1, 'RECONCILE_ARC_PAYOUT', $2, 'PENDING', $3::jsonb, NOW() + INTERVAL '45 seconds')
+    ON CONFLICT (idempotency_key) DO NOTHING
+    `,
+    [`job_rec_${payoutId}`, `reconcile_payout:${payoutId}`, JSON.stringify({ payoutId })],
+  );
+
+  return {
+    existing: false,
+    payoutId,
+    nonce: allocatedNonce,
+    chainId: params.chainId,
+    fromAddress: fromLower,
+    toAddress: recipientLower,
+    totalAmountUsdc: cleanAmount,
+    valueAtomic,
+  };
 }

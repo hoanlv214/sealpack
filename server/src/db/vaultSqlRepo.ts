@@ -66,6 +66,22 @@ export async function saveVaultContributionSql(
     throw new Error("This crate is in Sponsored Testnet mode; wait for the next real USDC crate.");
   }
 
+  // L4: Authoritative SQL-locked maxAllowedContribution check prevents concurrent over-funding past target
+  const lockedFunded = roundUsdc(
+    freshVault.contributions.reduce((acc, c) => acc + Number(c.amountUsdc || 0), 0),
+    4,
+  );
+  const remainingToTarget = Math.max(0.05, roundUsdc(freshVault.targetUsdc - lockedFunded, 4));
+  const maxAllowedContribution = roundUsdc(
+    Math.min(freshVault.targetUsdc * 1.05, Math.max(remainingToTarget + 0.25, 0.5)),
+    4,
+  );
+  if (Number(params.contribution.amountUsdc || 0) > maxAllowedContribution) {
+    throw new Error(
+      `Contribution amount ${params.contribution.amountUsdc} exceeds maximum allowed crate threshold (${maxAllowedContribution} USDC remaining).`,
+    );
+  }
+
   await params.insertUsedTxHash(params.txHash, params.consumedFor);
 
   freshVault.contributions.push(params.contribution);
@@ -193,6 +209,15 @@ export async function saveVaultContributionSql(
       isDemoSponsored: vaultIsSponsored,
       fundingSource: vaultFundingSource,
       arcPayment: payment,
+      // H2: Track EVERY contributor's escrow orderId on the Grail prize card so buyback/withdraw verifies all of them
+      vaultOrderIds: Array.from(
+        new Set(
+          freshVault.contributions
+            .map((c) => c.arcPayment?.orderId)
+            .filter((oid): oid is `0x${string}` => Boolean(oid && /^0x[0-9a-fA-F]{64}$/.test(oid)))
+            .map((oid) => oid.toLowerCase() as `0x${string}`),
+        ),
+      ),
       walrusPoolSeal: freshVault.walrusSeal,
       walrusPullProof: freshVault.walrusReveal,
       createdAt: revealedAt,

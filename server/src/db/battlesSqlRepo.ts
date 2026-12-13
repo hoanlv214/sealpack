@@ -7,6 +7,7 @@ import { computeCollectionScoreV1 } from "../services/progression.js";
 import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type MachinePool } from "../services/poolEngine.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
 import type { PullRecord } from "../services/store.js";
+import type { PoolSealOutboxInput } from "./repository.js";
 import { recordProgressionEventTx, syncAutoUnlockedCosmeticsTx } from "./progressionSqlRepo.js";
 import {
   deriveGenericGrade,
@@ -53,6 +54,8 @@ export async function createBattleSql(
     payment: ArcPaymentProof;
     fillWithBot: boolean;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   },
   netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
@@ -60,6 +63,7 @@ export async function createBattleSql(
   updatedPool: MachinePool | null;
   createdPulls: PullRecord[];
   battleOutboxJobId: string | null;
+  overflowPoolSealJobId?: string | null;
 }> {
   const creatorLower = params.creatorWallet.trim().toLowerCase();
   const maxPlayers = MODE_MAX_PLAYERS[params.mode];
@@ -119,12 +123,15 @@ export async function createBattleSql(
     const res = await fillBotsAndResolveSql(client, {
       battleId: params.battleId,
       activePool: params.activePool,
+      overflowPool: params.overflowPool,
+      overflowPoolSealOutbox: params.overflowPoolSealOutbox,
     }, netCfg);
     return {
       settled: true,
       updatedPool: res.updatedPool,
       createdPulls: res.createdPulls,
       battleOutboxJobId: res.battleOutboxJobId,
+      overflowPoolSealJobId: res.overflowPoolSealJobId ?? null,
     };
   }
 
@@ -139,6 +146,8 @@ export async function joinBattleSql(
     expectedFundingMode?: "REAL_USDC" | "SPONSORED_DEMO";
     payment: ArcPaymentProof;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   },
   netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
@@ -146,6 +155,7 @@ export async function joinBattleSql(
   updatedPool: MachinePool | null;
   createdPulls: PullRecord[];
   battleOutboxJobId: string | null;
+  overflowPoolSealJobId?: string | null;
 }> {
   const walletLower = params.playerWallet.trim().toLowerCase();
   const battleRes = await client.query<{
@@ -213,12 +223,20 @@ export async function joinBattleSql(
   );
 
   if (nextSeat + 1 >= battle.max_players) {
-    const resolved = await resolveBattleLockedSql(client, battle.battle_id, params.activePool, netCfg);
+    const resolved = await resolveBattleLockedSql(
+      client,
+      battle.battle_id,
+      params.activePool,
+      netCfg,
+      params.overflowPool,
+      params.overflowPoolSealOutbox,
+    );
     return {
       settled: true,
       updatedPool: resolved.updatedPool,
       createdPulls: resolved.createdPulls,
       battleOutboxJobId: resolved.battleOutboxJobId,
+      overflowPoolSealJobId: resolved.overflowPoolSealJobId ?? null,
     };
   }
 
@@ -230,12 +248,15 @@ export async function fillBotsAndResolveSql(
   params: {
     battleId: string;
     activePool: MachinePool;
+    overflowPool?: MachinePool;
+    overflowPoolSealOutbox?: PoolSealOutboxInput;
   },
   netCfg: NetworkRuntimeConfig = getNetworkConfig(),
 ): Promise<{
   updatedPool: MachinePool;
   createdPulls: PullRecord[];
   battleOutboxJobId: string;
+  overflowPoolSealJobId?: string | null;
 }> {
   const battleRes = await client.query<{
     battle_id: string;
@@ -276,7 +297,14 @@ export async function fillBotsAndResolveSql(
     );
   }
 
-  return resolveBattleLockedSql(client, params.battleId, params.activePool, netCfg);
+  return resolveBattleLockedSql(
+    client,
+    params.battleId,
+    params.activePool,
+    netCfg,
+    params.overflowPool,
+    params.overflowPoolSealOutbox,
+  );
 }
 
 async function resolveBattleLockedSql(
@@ -284,10 +312,13 @@ async function resolveBattleLockedSql(
   battleId: string,
   activePool: MachinePool,
   netCfg: NetworkRuntimeConfig = getNetworkConfig(),
+  overflowPool?: MachinePool,
+  overflowPoolSealOutbox?: PoolSealOutboxInput,
 ): Promise<{
   updatedPool: MachinePool;
   createdPulls: PullRecord[];
   battleOutboxJobId: string;
+  overflowPoolSealJobId?: string | null;
 }> {
   const battleRes = await client.query<{
     battle_id: string;
@@ -383,11 +414,14 @@ async function resolveBattleLockedSql(
 
   const neededSlots = battle.max_players * battle.packs_per_player;
   const remainingCount = workingPool.slots.filter((s) => !s.opened).length;
-  if (remainingCount < neededSlots) {
+  const overflowRemaining = overflowPool ? overflowPool.slots.filter((s) => !s.opened).length : 0;
+  if (remainingCount + overflowRemaining < neededSlots) {
     throw new Error(
       `Pool ${workingPool.poolId} only has ${remainingCount} remaining slots, needs ${neededSlots} for battle ${battleId}.`,
     );
   }
+  let currentPool: MachinePool = workingPool;
+  let rolledOverToOverflow = false;
 
   await client.query(`UPDATE sealpack_battles SET status = 'RESOLVING', updated_at = NOW() WHERE battle_id = $1`, [
     battleId,
@@ -420,6 +454,9 @@ async function resolveBattleLockedSql(
     seatIndex: number;
     participant: (typeof participants)[number];
     pullId: string;
+    poolId: string;
+    batchNumber: number;
+    walrusPoolSeal?: MachinePool["walrusSeal"];
     slotIndex: number;
     salt: string;
     commitment: string;
@@ -432,14 +469,20 @@ async function resolveBattleLockedSql(
 
   for (let r = 0; r < battle.packs_per_player; r++) {
     for (let s = 0; s < participants.length; s++) {
-      const remIndices = workingPool.slots.filter((sl) => !sl.opened).map((sl) => sl.slotIndex);
+      let remIndices = currentPool.slots.filter((sl) => !sl.opened).map((sl) => sl.slotIndex);
+      if (remIndices.length === 0 && overflowPool && !rolledOverToOverflow) {
+        // M1: Draw EVERY remaining slot of currentPool before rolling into overflowPool (zero discard!)
+        currentPool = overflowPool;
+        rolledOverToOverflow = true;
+        remIndices = currentPool.slots.filter((sl) => !sl.opened).map((sl) => sl.slotIndex);
+      }
       const { slotIndex, entropyDigest } = selectVerifiableSlot(
         `0x${battleSeed}`,
         finalParticipant.arc_block_hash,
         `${battleId}:r${r}:s${s}`,
         remIndices,
       );
-      const slot = workingPool.slots[slotIndex];
+      const slot = currentPool.slots[slotIndex];
       const pullId = `bpull_${battleId}_r${r}_s${s}_${randomBytes(2).toString("hex")}`;
       slot.opened = true;
       slot.openedAt = now;
@@ -472,6 +515,9 @@ async function resolveBattleLockedSql(
         seatIndex: s,
         participant: seatParticipant,
         pullId,
+        poolId: currentPool.poolId,
+        batchNumber: currentPool.batchNumber,
+        walrusPoolSeal: currentPool.walrusSeal,
         slotIndex,
         salt: slot.salt,
         commitment: slot.commitment,
@@ -573,15 +619,41 @@ async function resolveBattleLockedSql(
       updated_at = NOW()
     `,
     [
-      workingPool.machineId,
-      workingPool.poolId,
-      workingPool.batchNumber,
-      workingPool.merkleRoot,
-      workingPool.walrusSeal ? JSON.stringify(workingPool.walrusSeal) : null,
-      JSON.stringify(workingPool.slots),
-      workingPool.createdAt,
+      currentPool.machineId,
+      currentPool.poolId,
+      currentPool.batchNumber,
+      currentPool.merkleRoot,
+      currentPool.walrusSeal ? JSON.stringify(currentPool.walrusSeal) : null,
+      JSON.stringify(currentPool.slots),
+      currentPool.createdAt,
     ],
   );
+
+  let overflowPoolSealJobId: string | null = null;
+  if (rolledOverToOverflow && overflowPoolSealOutbox) {
+    overflowPoolSealJobId = overflowPoolSealOutbox.jobId;
+    await client.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload
+      )
+      VALUES ($1, 'ANCHOR_WALRUS_POOL_SEAL', $2, 'PENDING', $3::jsonb)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [
+        overflowPoolSealOutbox.jobId,
+        overflowPoolSealOutbox.idempotencyKey,
+        JSON.stringify({
+          machineId: overflowPoolSealOutbox.machineId,
+          poolId: overflowPoolSealOutbox.poolId,
+          collection: overflowPoolSealOutbox.collection,
+          entryName: overflowPoolSealOutbox.entryName,
+          receiptContentSha256: overflowPoolSealOutbox.receiptContentSha256,
+          sealPayload: overflowPoolSealOutbox.sealPayload,
+        }),
+      ],
+    );
+  }
 
   // Update participant FMV totals
   for (let s = 0; s < participants.length; s++) {
@@ -596,8 +668,8 @@ async function resolveBattleLockedSql(
     const legacyRecord: PullRecord = {
       pullId: d.pullId,
       machineId: battle.machine_id,
-      poolId: workingPool.poolId,
-      batchNumber: workingPool.batchNumber,
+      poolId: d.poolId,
+      batchNumber: d.batchNumber,
       slotIndex: d.slotIndex,
       card: d.card,
       salt: d.salt,
@@ -623,7 +695,7 @@ async function resolveBattleLockedSql(
         orderId: (d.participant.vault_order_id as `0x${string}` | undefined) || undefined,
         sponsored: d.isDemoSponsored,
       },
-      walrusPoolSeal: workingPool.walrusSeal,
+      walrusPoolSeal: d.walrusPoolSeal,
       walrusPullProof: {
         mode: "local_staged",
         publicationSlug: netCfg.morse.publicationSlug,
@@ -652,8 +724,8 @@ async function resolveBattleLockedSql(
       [
         d.pullId,
         battle.machine_id,
-        workingPool.poolId,
-        workingPool.batchNumber,
+        d.poolId,
+        d.batchNumber,
         d.slotIndex,
         d.card.id,
         d.card.rarity,
@@ -702,8 +774,8 @@ async function resolveBattleLockedSql(
         battle.machine_id,
         d.card.id,
         battle.machine_id,
-        workingPool.poolId,
-        workingPool.batchNumber,
+        d.poolId,
+        d.batchNumber,
         d.slotIndex,
         d.card.rarity,
         d.card.fmvUsdc,
@@ -872,7 +944,107 @@ async function resolveBattleLockedSql(
     await syncAutoUnlockedCosmeticsTx(client, hw);
   }
 
-  return { updatedPool: workingPool, createdPulls, battleOutboxJobId };
+  return { updatedPool: currentPool, createdPulls, battleOutboxJobId, overflowPoolSealJobId };
+}
+
+/**
+ * M3: Cancel an OPEN battle lobby and enqueue durable on-chain USDC refunds for all real-USDC human participants.
+ * Creator or admin may cancel any OPEN battle immediately; another human participant may cancel after 15 minutes.
+ */
+export async function cancelBattleSql(
+  client: PoolClient,
+  params: {
+    battleId: string;
+    actorWallet?: string;
+    isAdmin?: boolean;
+  },
+): Promise<{
+  battleId: string;
+  refundJobIds: string[];
+}> {
+  const battleRes = await client.query<{
+    battle_id: string;
+    status: string;
+    creator_wallet: string;
+    funding_mode: BattleFundingMode;
+    created_at: Date | string;
+  }>(
+    `SELECT battle_id, status, creator_wallet, funding_mode, created_at FROM sealpack_battles WHERE battle_id = $1 FOR UPDATE`,
+    [params.battleId.trim()],
+  );
+  const battle = battleRes.rows[0];
+  if (!battle) throw new Error(`Battle ${params.battleId} not found.`);
+  if (battle.status !== "OPEN") {
+    throw new Error(`Battle ${params.battleId} cannot be cancelled from status ${battle.status}.`);
+  }
+
+  const partsRes = await client.query<{
+    seat_index: number;
+    wallet: string;
+    is_bot: boolean;
+    funding_source: CardFundingSource;
+    is_sponsored: boolean;
+    vault_order_id: string | null;
+    entry_paid_usdc: string;
+  }>(
+    `SELECT seat_index, wallet, is_bot, funding_source, is_sponsored, vault_order_id, entry_paid_usdc::text
+     FROM sealpack_battle_participants
+     WHERE battle_id = $1
+     ORDER BY seat_index ASC
+     FOR UPDATE`,
+    [battle.battle_id],
+  );
+
+  if (!params.isAdmin) {
+    const actorLower = (params.actorWallet || "").trim().toLowerCase();
+    if (!actorLower) {
+      throw new Error("Authenticated wallet is required to cancel a battle.");
+    }
+    const isCreator = battle.creator_wallet === actorLower;
+    const isParticipant = partsRes.rows.some((p) => !p.is_bot && p.wallet === actorLower);
+    const createdMs = battle.created_at instanceof Date ? battle.created_at.getTime() : Date.parse(String(battle.created_at));
+    const staleMs = Date.now() - (Number.isFinite(createdMs) ? createdMs : 0);
+    if (!isCreator && !(isParticipant && staleMs >= 15 * 60_000)) {
+      throw new Error("Only the battle creator can cancel an open battle (participants may cancel after 15 minutes).");
+    }
+  }
+
+  await client.query(
+    `UPDATE sealpack_battles SET status = 'CANCELLED', cancelled_at = NOW(), updated_at = NOW() WHERE battle_id = $1`,
+    [battle.battle_id],
+  );
+
+  const refundJobIds: string[] = [];
+  for (const p of partsRes.rows) {
+    const amountUsdc = Number(p.entry_paid_usdc || 0);
+    if (p.is_bot || p.is_sponsored || p.funding_source !== "REAL_USDC" || amountUsdc <= 0) {
+      continue;
+    }
+    const jobId = `job_batref_${battle.battle_id}_s${p.seat_index}`.slice(0, 120);
+    await client.query(
+      `
+      INSERT INTO sealpack_outbox_jobs (
+        job_id, job_type, idempotency_key, status, payload
+      )
+      VALUES ($1, 'REFUND_BATTLE_ORDER', $2, 'PENDING', $3::jsonb)
+      ON CONFLICT (idempotency_key) DO NOTHING
+      `,
+      [
+        jobId,
+        `refund_battle:${battle.battle_id}:s${p.seat_index}`,
+        JSON.stringify({
+          battleId: battle.battle_id,
+          seatIndex: p.seat_index,
+          wallet: p.wallet,
+          amountUsdc,
+          orderId: p.vault_order_id || null,
+        }),
+      ],
+    );
+    refundJobIds.push(jobId);
+  }
+
+  return { battleId: battle.battle_id, refundJobIds };
 }
 
 export async function recordWalrusBattleAnchoredSql(

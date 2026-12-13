@@ -11,7 +11,8 @@ export type OwnershipState =
   | "BOUGHT_BACK"
   | "WITHDRAW_PENDING"
   | "WITHDRAWN"
-  | "TRADE_PENDING";
+  | "TRADE_PENDING"
+  | "FROZEN";
 
 export type BattleFundingMode = "REAL_USDC" | "SPONSORED_DEMO" | "UNKNOWN_LEGACY";
 export type CardFundingSource = "REAL_USDC" | "SPONSORED_DEMO" | "HOUSE_BOT" | "UNKNOWN_LEGACY" | "FREE_DAILY";
@@ -28,11 +29,16 @@ export type OutboxJobType =
   | "ANCHOR_WALRUS_GIFT"
   | "ANCHOR_WALRUS_TRADE"
   | "ANCHOR_WALRUS_VAULT_REVEAL"
+  | "ANCHOR_WALRUS_POOL_SEAL"
+  | "ANCHOR_WALRUS_VAULT_SEAL"
   | "MINT_ARC_ERC721"
   | "WITHDRAW_ARC_ERC721"
   | "BURN_ARC_ERC721"
   | "SETTLE_VAULT_ORDER"
-  | "REFUND_GIFT_ORDER";
+  | "REFUND_GIFT_ORDER"
+  | "REFUND_BATTLE_ORDER"
+  | "REFUND_REJECTED_ORDER"
+  | "RECONCILE_ARC_WITHDRAW";
 
 export interface ReservedBuybackBatch {
   payoutId: string;

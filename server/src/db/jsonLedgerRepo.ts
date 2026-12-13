@@ -16,6 +16,7 @@ import { resolvePullFundingSource } from "../services/provenance.js";
 import type { PersistedState, PullRecord } from "../services/store.js";
 import type { PlayDeckDuelParams } from "./deckDuelSqlRepo.js";
 import { JsonDeckDuelHelper } from "./jsonDeckDuelHelper.js";
+import type { OutboxDiagnosticsDTO, OutboxLaneCounts } from "./outboxAdminSqlRepo.js";
 import { HOUSE_BOT_WALLET } from "./sqlHelpers.js";
 import { buildPaginationMeta, parsePaginationParams } from "./pagination.js";
 import {
@@ -53,6 +54,7 @@ import type {
   LeaderboardSortBy,
   MissionProgressDTO,
   OutboxJobRecord,
+  OutboxJobType,
   OwnershipEventDTO,
   OwnershipState,
   PayoutRecordSummary,
@@ -80,6 +82,8 @@ export class JsonP0StoreHelper {
     this.netCfg = netCfg;
   }
   private payouts = new Map<string, PayoutRecordSummary>();
+  private payoutIdByIdempotencyKey = new Map<string, string>();
+  private frozenCards = new Set<string>();
   private activeCardPayout = new Map<string, string>();
   private ownershipEvents = new Map<string, OwnershipEventDTO[]>();
   private progressionEvents: Array<{
@@ -253,17 +257,58 @@ export class JsonP0StoreHelper {
     this.outboxJobs.set(job.jobId, job);
   }
 
-  claimNextJob(workerId: string, specificJobId?: string): OutboxJobRecord | null {
+  private jobPriorityRank(jobType: OutboxJobType): number {
+    switch (jobType) {
+      case "SETTLE_VAULT_ORDER":
+        return 1;
+      case "RECONCILE_ARC_PAYOUT":
+      case "REFUND_GIFT_ORDER":
+        return 2;
+      case "WITHDRAW_ARC_ERC721":
+      case "BURN_ARC_ERC721":
+        return 3;
+      case "MINT_ARC_ERC721":
+        return 4;
+      case "ANCHOR_WALRUS_POOL_SEAL":
+      case "ANCHOR_WALRUS_VAULT_SEAL":
+        return 5;
+      default:
+        return 6;
+    }
+  }
+
+  claimNextJob(workerId: string, specificJobId?: string, jobTypes?: OutboxJobType[]): OutboxJobRecord | null {
+    const typeFilter = Array.isArray(jobTypes) && jobTypes.length > 0 ? new Set(jobTypes) : null;
+    if (specificJobId) {
+      for (const j of this.outboxJobs.values()) {
+        if (j.jobId !== specificJobId) continue;
+        if (typeFilter && !typeFilter.has(j.jobType)) continue;
+        if (j.status === "PENDING" && j.attempts < j.maxAttempts) {
+          j.status = "PROCESSING";
+          j.attempts += 1;
+          this.outboxJobs.set(j.jobId, { ...j, payload: { ...j.payload, lockedBy: workerId } });
+          return j;
+        }
+      }
+      return null;
+    }
+
+    let best: OutboxJobRecord | null = null;
+    let bestRank = Number.POSITIVE_INFINITY;
     for (const j of this.outboxJobs.values()) {
-      if (specificJobId && j.jobId !== specificJobId) continue;
-      if (j.status === "PENDING") {
-        j.status = "PROCESSING";
-        j.attempts += 1;
-        this.outboxJobs.set(j.jobId, { ...j, payload: { ...j.payload, lockedBy: workerId } });
-        return j;
+      if (j.status !== "PENDING" || j.attempts >= j.maxAttempts) continue;
+      if (typeFilter && !typeFilter.has(j.jobType)) continue;
+      const rank = this.jobPriorityRank(j.jobType);
+      if (rank < bestRank) {
+        best = j;
+        bestRank = rank;
       }
     }
-    return null;
+    if (!best) return null;
+    best.status = "PROCESSING";
+    best.attempts += 1;
+    this.outboxJobs.set(best.jobId, { ...best, payload: { ...best.payload, lockedBy: workerId } });
+    return best;
   }
 
   completeJob(jobId: string) {
@@ -277,6 +322,180 @@ export class JsonP0StoreHelper {
       j.lastError = errorMsg;
       j.status = j.attempts >= j.maxAttempts ? "DEAD_LETTER" : "PENDING";
     }
+  }
+
+  getOutboxDiagnostics(state: PersistedState | null, isMainnet: boolean): OutboxDiagnosticsDTO {
+    const arcSet = new Set<string>([
+      "SETTLE_VAULT_ORDER",
+      "RECONCILE_ARC_PAYOUT",
+      "REFUND_GIFT_ORDER",
+      "WITHDRAW_ARC_ERC721",
+      "BURN_ARC_ERC721",
+      "MINT_ARC_ERC721",
+    ]);
+    const mk = (): OutboxLaneCounts => ({ pending: 0, processing: 0, completed: 0, deadLetter: 0 });
+    const arc = mk();
+    const walrus = mk();
+    const byJobType: Record<string, OutboxLaneCounts> = {};
+    const recentDeadLetters: OutboxDiagnosticsDTO["recentDeadLetters"] = [];
+
+    for (const j of this.outboxJobs.values()) {
+      if (!byJobType[j.jobType]) byJobType[j.jobType] = mk();
+      const bucket = arcSet.has(j.jobType) ? arc : walrus;
+      const per = byJobType[j.jobType];
+      if (j.status === "PENDING") {
+        bucket.pending += 1;
+        per.pending += 1;
+      } else if (j.status === "PROCESSING") {
+        bucket.processing += 1;
+        per.processing += 1;
+      } else if (j.status === "COMPLETED") {
+        bucket.completed += 1;
+        per.completed += 1;
+      } else if (j.status === "DEAD_LETTER") {
+        bucket.deadLetter += 1;
+        per.deadLetter += 1;
+        if (recentDeadLetters.length < 15) {
+          recentDeadLetters.push({
+            jobId: j.jobId,
+            jobType: j.jobType,
+            attempts: j.attempts,
+            maxAttempts: j.maxAttempts,
+            lastError: j.lastError,
+            updatedAt: this.nowFn().toISOString(),
+          });
+        }
+      }
+    }
+
+    const pulls = state?.pulls || [];
+    const stagedProofsCount = pulls.filter(
+      (p) =>
+        (!p.walrusPullProof || p.walrusPullProof.mode !== "live_walrus_morse") &&
+        (!isMainnet || (!p.isDemoSponsored && p.fundingSource === "REAL_USDC")),
+    ).length;
+    const localStagedPoolsCount = state
+      ? (["spark", "nova", "sovereign"] as const).filter(
+          (mid) => state.pools[mid] && state.pools[mid].walrusSeal?.mode !== "live_walrus_morse",
+        ).length
+      : 0;
+    const unsettledOrdersCount = pulls.filter(
+      (p) =>
+        p.arcPayment?.orderId &&
+        !p.isDemoSponsored &&
+        !this.hasCompletedJob(`settle_vault_order:${p.arcPayment.orderId.toLowerCase()}`),
+    ).length;
+    let pendingPayoutsCount = 0;
+    for (const p of this.payouts.values()) {
+      if (p.status === "PENDING" || p.status === "BROADCAST" || p.status === "UNKNOWN") {
+        pendingPayoutsCount += 1;
+      }
+    }
+
+    return {
+      lanes: { arc, walrus },
+      byJobType,
+      recentDeadLetters,
+      backlog: {
+        stagedProofsCount,
+        localStagedPoolsCount,
+        unsettledOrdersCount,
+        stuckMintPendingCount: 0,
+        unmintedEligibleCardsCount: 0,
+        pendingPayoutsCount,
+        staleReservedNoncesCount: 0,
+      },
+    };
+  }
+
+  hasCompletedJob(idempotencyKey: string): boolean {
+    for (const j of this.outboxJobs.values()) {
+      if (j.idempotencyKey === idempotencyKey && j.status === "COMPLETED") return true;
+    }
+    return false;
+  }
+
+  hasActiveJob(idempotencyKey: string): boolean {
+    for (const j of this.outboxJobs.values()) {
+      if (j.idempotencyKey === idempotencyKey && (j.status === "PENDING" || j.status === "PROCESSING")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  requeueDeadLetterJobs(params: {
+    jobTypes?: OutboxJobType[];
+    limit?: number;
+    includeFailClosed?: boolean;
+  }): { requeuedJobIds: string[] } {
+    const max = Math.min(200, Math.max(1, Math.floor(params.limit || 50)));
+    const filter = params.jobTypes?.length ? new Set(params.jobTypes) : null;
+    const includeFailClosed = Boolean(params.includeFailClosed);
+    const requeuedJobIds: string[] = [];
+    for (const j of this.outboxJobs.values()) {
+      if (requeuedJobIds.length >= max) break;
+      if (j.status !== "DEAD_LETTER") continue;
+      if (filter && !filter.has(j.jobType)) continue;
+      if (!includeFailClosed && (j.lastError || "").startsWith("Fail-closed:")) continue;
+      j.status = "PENDING";
+      j.attempts = 0;
+      requeuedJobIds.push(j.jobId);
+    }
+    return { requeuedJobIds };
+  }
+
+  releaseStaleProcessingJobs(): { releasedJobIds: string[] } {
+    const releasedJobIds: string[] = [];
+    for (const j of this.outboxJobs.values()) {
+      if (j.status === "PROCESSING") {
+        j.status = "PENDING";
+        releasedJobIds.push(j.jobId);
+      }
+    }
+    return { releasedJobIds };
+  }
+
+  enqueueOrRequeueBackfillJob(params: {
+    jobId: string;
+    jobType: OutboxJobType;
+    idempotencyKey: string;
+    payload: Record<string, unknown>;
+  }): boolean {
+    for (const existing of this.outboxJobs.values()) {
+      if (existing.idempotencyKey === params.idempotencyKey) {
+        if (existing.status === "DEAD_LETTER") {
+          existing.status = "PENDING";
+          existing.attempts = 0;
+          return true;
+        }
+        return false;
+      }
+    }
+    this.outboxJobs.set(params.jobId, {
+      jobId: params.jobId,
+      jobType: params.jobType,
+      idempotencyKey: params.idempotencyKey,
+      status: "PENDING",
+      payload: params.payload,
+      attempts: 0,
+      maxAttempts: 12,
+      lastError: null,
+    });
+    return true;
+  }
+
+  listPendingPayoutIds(): string[] {
+    const out: string[] = [];
+    for (const p of this.payouts.values()) {
+      if (
+        (p.status === "PENDING" || p.status === "BROADCAST" || p.status === "UNKNOWN") &&
+        !this.hasActiveJob(`reconcile_payout:${p.payoutId}`)
+      ) {
+        out.push(p.payoutId);
+      }
+    }
+    return out;
   }
 
   reserveBuybackBatch(
@@ -297,6 +516,9 @@ export class JsonP0StoreHelper {
     for (const id of sortedIds) {
       const pull = state.pulls.find((p) => p.pullId === id);
       if (!pull) throw new Error(`Pull ${id} not found.`);
+      if (pull.status === "FROZEN" || pull.ownershipState === "FROZEN" || this.frozenCards.has(id)) {
+        throw new Error(`Card ${pull.pullId} is frozen due to refunded escrow payment; buyback is permanently locked.`);
+      }
       if (pull.status === "BOUGHT_BACK") throw new Error(`Card ${pull.pullId} has already been bought back for USDC.`);
       if (this.activeCardPayout.has(id)) throw new Error(`Instant buyback already in flight for card ${id}.`);
       if (pull.ownerWallet.toLowerCase() !== walletLower) {
@@ -440,18 +662,36 @@ export class JsonP0StoreHelper {
     },
   ): { updatedPulls: PullRecord[]; stagedAnchor: StagedBuybackAnchorPayload } {
     const p = this.payouts.get(params.payoutId);
-    if (!p || !state) throw new Error(`Payout ${params.payoutId} not found.`);
-    const targetPulls = state.pulls.filter((pull) => p.cardInstanceIds.includes(pull.pullId));
+    if (!p) throw new Error(`Payout ${params.payoutId} not found.`);
+    const targetPulls = state ? state.pulls.filter((pull) => p.cardInstanceIds.includes(pull.pullId)) : [];
     const cleanHash = params.txHash.toLowerCase();
-    const staged = params.buildBuybackPayload({
-      payoutId: params.payoutId,
-      recipientWallet: p.recipientWallet,
-      totalAmountUsdc: p.totalAmountUsdc,
-      txHash: cleanHash,
-      blockNumber: params.blockNumber,
-      boughtBackAt: params.boughtBackAt,
-      pulls: targetPulls,
-    });
+    const staged: StagedBuybackAnchorPayload =
+      targetPulls.length > 0
+        ? params.buildBuybackPayload({
+            payoutId: params.payoutId,
+            recipientWallet: p.recipientWallet,
+            totalAmountUsdc: p.totalAmountUsdc,
+            txHash: cleanHash,
+            blockNumber: params.blockNumber,
+            boughtBackAt: params.boughtBackAt,
+            pulls: targetPulls,
+          })
+        : {
+            anchor: {
+              mode: "local_staged",
+              publicationSlug: this.netCfg.morse.publicationSlug,
+              collection: this.netCfg.morse.collections.packPulls,
+              entryName: `refund-${params.payoutId}`,
+              entryId: null,
+              revisionId: 0,
+              contentSha256: params.payoutId,
+              sealedAt: params.boughtBackAt,
+            },
+            collection: this.netCfg.morse.collections.packPulls,
+            entryName: `refund-${params.payoutId}`,
+            receiptContentSha256: params.payoutId,
+            receiptPayload: { payoutId: params.payoutId, txHash: cleanHash },
+          };
 
     p.status = "CONFIRMED";
     p.txHash = cleanHash;
@@ -488,22 +728,24 @@ export class JsonP0StoreHelper {
       }
     }
 
-    this.enqueueJob({
-      jobId: `job_walbb_${params.payoutId}`,
-      jobType: "ANCHOR_WALRUS_BUYBACK",
-      idempotencyKey: `walrus_buyback:${params.payoutId}`,
-      status: "PENDING",
-      payload: {
-        cardInstanceIds: targetPulls.map((t) => t.pullId),
-        collection: staged.collection,
-        entryName: staged.entryName,
-        receiptContentSha256: staged.receiptContentSha256,
-        receiptPayload: staged.receiptPayload,
-      },
-      attempts: 0,
-      maxAttempts: 12,
-      lastError: null,
-    });
+    if (targetPulls.length > 0) {
+      this.enqueueJob({
+        jobId: `job_walbb_${params.payoutId}`,
+        jobType: "ANCHOR_WALRUS_BUYBACK",
+        idempotencyKey: `walrus_buyback:${params.payoutId}`,
+        status: "PENDING",
+        payload: {
+          cardInstanceIds: targetPulls.map((t) => t.pullId),
+          collection: staged.collection,
+          entryName: staged.entryName,
+          receiptContentSha256: staged.receiptContentSha256,
+          receiptPayload: staged.receiptPayload,
+        },
+        attempts: 0,
+        maxAttempts: 12,
+        lastError: null,
+      });
+    }
 
     return { updatedPulls: targetPulls, stagedAnchor: staged };
   }
@@ -540,6 +782,125 @@ export class JsonP0StoreHelper {
 
   getPayoutById(payoutId: string): PayoutRecordSummary | null {
     return this.payouts.get(payoutId) || null;
+  }
+
+  reserveRefundPayout(params: {
+    idempotencyKey: string;
+    recipientWallet: string;
+    amountUsdc: number;
+    chainId: number;
+    fromAddress: string;
+    onChainPendingNonce: number;
+  }):
+    | { existing: true; payout: PayoutRecordSummary }
+    | {
+        existing: false;
+        payoutId: string;
+        nonce: number;
+        chainId: number;
+        fromAddress: string;
+        toAddress: string;
+        totalAmountUsdc: number;
+        valueAtomic: string;
+      } {
+    const recipientLower = params.recipientWallet.trim().toLowerCase();
+    const fromLower = params.fromAddress.trim().toLowerCase();
+    const cleanAmount = Math.round(params.amountUsdc * 1_000_000) / 1_000_000;
+    if (!Number.isFinite(cleanAmount) || cleanAmount <= 0) {
+      throw new Error(`Invalid refund payout amount: ${params.amountUsdc}`);
+    }
+    const existingId = this.payoutIdByIdempotencyKey.get(params.idempotencyKey);
+    if (existingId) {
+      const existing = this.payouts.get(existingId);
+      if (existing && existing.status !== "FAILED") {
+        return { existing: true, payout: existing };
+      }
+    }
+
+    const valueAtomic = BigInt(Math.round(cleanAmount * 1_000_000)).toString();
+    const nKey = `${params.chainId}:${fromLower}`;
+    const nextDb = this.nonceSeq.get(nKey) ?? 0;
+    const allocatedNonce = Math.max(params.onChainPendingNonce, nextDb);
+    this.nonceSeq.set(nKey, allocatedNonce + 1);
+
+    const payoutId = `refund_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+    this.payouts.set(payoutId, {
+      payoutId,
+      recipientWallet: recipientLower,
+      totalAmountUsdc: cleanAmount,
+      valueAtomic,
+      chainId: params.chainId,
+      fromAddress: fromLower,
+      toAddress: recipientLower,
+      nonce: allocatedNonce,
+      txHash: null,
+      txFingerprint: null,
+      rawSignedTx: null,
+      blockNumber: null,
+      explorerUrl: null,
+      status: "PENDING",
+      failureReason: null,
+      createdAt: new Date().toISOString(),
+      cardInstanceIds: [],
+    });
+    this.payoutIdByIdempotencyKey.set(params.idempotencyKey, payoutId);
+    return {
+      existing: false,
+      payoutId,
+      nonce: allocatedNonce,
+      chainId: params.chainId,
+      fromAddress: fromLower,
+      toAddress: recipientLower,
+      totalAmountUsdc: cleanAmount,
+      valueAtomic,
+    };
+  }
+
+  freezeCardsForRefundedOrder(
+    state: PersistedState | null,
+    params: { orderId: string; reason: string },
+  ): { frozenCardInstanceIds: string[] } {
+    if (!state) return { frozenCardInstanceIds: [] };
+    const orderLower = params.orderId.trim().toLowerCase();
+    const frozenCardInstanceIds: string[] = [];
+
+    const vaultIdsWithOrder = new Set<string>();
+    const allVaults = [state.activeVault, ...(state.archivedVaults || [])].filter(Boolean);
+    for (const v of allVaults) {
+      if ((v.contributions || []).some((c) => c.arcPayment?.orderId?.toLowerCase() === orderLower)) {
+        vaultIdsWithOrder.add(v.vaultId);
+      }
+    }
+
+    for (const p of state.pulls) {
+      const stateNow = this.getEffectiveOwnershipState(p);
+      if (stateNow === "BOUGHT_BACK" || stateNow === "WITHDRAWN" || stateNow === "FROZEN") continue;
+      const matchesSingle = p.arcPayment?.orderId?.toLowerCase() === orderLower;
+      const matchesMulti = (p.vaultOrderIds || []).some((oid) => oid.toLowerCase() === orderLower);
+      const matchesVault = vaultIdsWithOrder.has(p.poolId);
+      if (!matchesSingle && !matchesMulti && !matchesVault) continue;
+
+      this.frozenCards.add(p.pullId);
+      this.activeCardPayout.delete(p.pullId);
+      p.ownershipState = "FROZEN";
+      const evts = this.ownershipEvents.get(p.pullId) || [];
+      evts.push({
+        eventId: `evt_freeze_${p.pullId}_${orderLower.slice(2, 10)}`.slice(0, 120),
+        cardInstanceId: p.pullId,
+        eventType: "ESCROW_REFUNDED_FREEZE",
+        fromState: stateNow,
+        toState: "FROZEN",
+        fromWallet: p.ownerWallet.toLowerCase(),
+        toWallet: p.ownerWallet.toLowerCase(),
+        payoutId: null,
+        arcTxHash: null,
+        metadata: { orderId: orderLower, reason: params.reason },
+        createdAt: new Date().toISOString(),
+      });
+      this.ownershipEvents.set(p.pullId, evts);
+      frozenCardInstanceIds.push(p.pullId);
+    }
+    return { frozenCardInstanceIds };
   }
 
   recordWalrusAnchored(
@@ -590,6 +951,9 @@ export class JsonP0StoreHelper {
   }
 
   private getEffectiveOwnershipState(pull: PullRecord): OwnershipState {
+    if (this.frozenCards.has(pull.pullId) || pull.ownershipState === "FROZEN" || pull.status === "FROZEN") {
+      return "FROZEN";
+    }
     if (pull.status === "BOUGHT_BACK") return "BOUGHT_BACK";
     if (this.activeCardPayout.has(pull.pullId)) return "BUYBACK_PENDING";
     return pull.ownershipState ?? "OWNED";
