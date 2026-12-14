@@ -1475,6 +1475,50 @@ export class JsonFileRepository implements IStateRepository {
   }
 }
 
+export interface NormalizedPgConnectionConfig {
+  connectionString: string;
+  ssl?: { rejectUnauthorized: boolean };
+}
+
+/**
+ * Normalizes Postgres SSL query params to avoid pg-connection-string deprecation warnings
+ * while preserving verified TLS on managed hosts (Neon/Supabase) and compat for custom hosts.
+ */
+export function normalizePgConnectionConfig(connectionString: string): NormalizedPgConnectionConfig {
+  const cleanUrl = connectionString.trim();
+  const isManagedCloud = /neon\.tech|supabase\./i.test(cleanUrl);
+  try {
+    const parsed = new URL(cleanUrl);
+    const sslMode = (parsed.searchParams.get("sslmode") || "").trim().toLowerCase();
+    const hasLibpqCompat = (parsed.searchParams.get("uselibpqcompat") || "").trim().toLowerCase() === "true";
+
+    if (!hasLibpqCompat && (sslMode === "prefer" || sslMode === "require" || sslMode === "verify-ca")) {
+      if (isManagedCloud) {
+        parsed.searchParams.set("sslmode", "verify-full");
+        return { connectionString: parsed.toString() };
+      }
+      parsed.searchParams.set("uselibpqcompat", "true");
+      return { connectionString: parsed.toString(), ssl: { rejectUnauthorized: false } };
+    }
+
+    if (isManagedCloud && !sslMode) {
+      parsed.searchParams.set("sslmode", "verify-full");
+      return { connectionString: parsed.toString() };
+    }
+
+    if (hasLibpqCompat && sslMode === "require" && !isManagedCloud) {
+      return { connectionString: parsed.toString(), ssl: { rejectUnauthorized: false } };
+    }
+
+    return { connectionString: parsed.toString() };
+  } catch {
+    const needsSsl = isManagedCloud || cleanUrl.includes("sslmode=require");
+    return needsSsl
+      ? { connectionString: cleanUrl, ssl: { rejectUnauthorized: false } }
+      : { connectionString: cleanUrl };
+  }
+}
+
 export class PostgresRepository implements IStateRepository {
   readonly kind = "postgres" as const;
   private readonly pool: Pool;
@@ -1485,21 +1529,23 @@ export class PostgresRepository implements IStateRepository {
   constructor(connectionString: string, netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
     this.netCfg = netCfg;
     const cleanUrl = connectionString.trim();
-    const needsSsl =
-      cleanUrl.includes("neon.tech") ||
-      cleanUrl.includes("sslmode=require") ||
-      cleanUrl.includes("supabase");
+    const pgConn = normalizePgConnectionConfig(cleanUrl);
+    const rawQueryTimeout = Number(process.env.PG_QUERY_TIMEOUT_MS || "");
+    const queryTimeoutMs =
+      Number.isFinite(rawQueryTimeout) && rawQueryTimeout >= 5_000
+        ? Math.floor(rawQueryTimeout)
+        : 60_000;
 
     this.hostLabel = extractMaskedDbHost(cleanUrl) || "postgres";
     this.pool = new Pool({
-      connectionString: cleanUrl,
+      connectionString: pgConn.connectionString,
       max: 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 25_000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,
-      query_timeout: 45_000,
-      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+      query_timeout: queryTimeoutMs,
+      ...(pgConn.ssl !== undefined ? { ssl: pgConn.ssl } : {}),
     });
 
     this.pool.on("error", (err) => {
@@ -1694,33 +1740,49 @@ export class PostgresRepository implements IStateRepository {
 
   async loadState(): Promise<PersistedState | null> {
     await this.init();
-    const [poolsRes, pullsRes, txRes, vaultsRes] = await this.withTransientRetry("loadState", () =>
-      Promise.all([
-        this.pool.query<{
-          machine_id: MachineId;
-          pool_id: string;
-          batch_number: number;
-          merkle_root: string;
-          walrus_seal: MachinePool["walrusSeal"];
-          slots: MachinePool["slots"];
-          created_at: Date | string;
-        }>(`SELECT machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at FROM sealpack_pools`),
-        this.pool.query<{ record: PullRecord }>(
-          `SELECT record FROM sealpack_pulls WHERE machine_id <> 'daily_capsule' ORDER BY created_at DESC LIMIT 500`,
-        ),
-        this.pool.query<{ tx_hash: string; consumed_for: string }>(
-          `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes ORDER BY created_at DESC LIMIT 2000`,
-        ),
-        this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
-          `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults ORDER BY is_active DESC, created_at DESC LIMIT 20`,
-        ),
-      ]),
-    );
+    type PoolRow = {
+      machine_id: MachineId;
+      pool_id: string;
+      batch_number: number;
+      merkle_root: string;
+      walrus_seal: MachinePool["walrusSeal"];
+      slots: MachinePool["slots"];
+      created_at: Date | string;
+    };
+    const poolSql = `SELECT machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at FROM sealpack_pools WHERE machine_id = $1`;
+
+    const [sparkRes, novaRes, sovereignRes, activePullSlotsRes, txRes, activeVaultRes] =
+      await this.withTransientRetry("loadState", () =>
+        Promise.all([
+          this.pool.query<PoolRow>(poolSql, ["spark"]),
+          this.pool.query<PoolRow>(poolSql, ["nova"]),
+          this.pool.query<PoolRow>(poolSql, ["sovereign"]),
+          // Fetch only scalar slot fields for pulls belonging to active pools (~8 KB vs >1 MB JSONB)
+          this.pool.query<{
+            pull_id: string;
+            machine_id: MachineId;
+            pool_id: string;
+            slot_index: number;
+            created_at: Date | string;
+          }>(`
+            SELECT sp.pull_id, sp.machine_id, sp.pool_id, sp.slot_index, sp.created_at
+            FROM sealpack_pulls sp
+            INNER JOIN sealpack_pools pl
+              ON pl.machine_id = sp.machine_id AND pl.pool_id = sp.pool_id
+          `),
+          this.pool.query<{ tx_hash: string; consumed_for: string }>(
+            `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes ORDER BY created_at DESC LIMIT 500`,
+          ),
+          this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
+            `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults WHERE is_active = TRUE ORDER BY created_at DESC LIMIT 1`,
+          ),
+        ]),
+      );
 
     const pools: Partial<Record<MachineId, MachinePool>> = {};
     const batchCounters: Record<MachineId, number> = { spark: 1, nova: 1, sovereign: 1 };
 
-    for (const row of poolsRes.rows) {
+    for (const row of [...sparkRes.rows, ...novaRes.rows, ...sovereignRes.rows]) {
       pools[row.machine_id] = {
         poolId: row.pool_id,
         machineId: row.machine_id,
@@ -1737,40 +1799,31 @@ export class PostgresRepository implements IStateRepository {
       return null;
     }
 
-    let activeVault: GrailVaultState | null = null;
-    const archivedVaults: GrailVaultState[] = [];
-    for (const row of vaultsRes.rows) {
-      const hydrated: GrailVaultState = {
-        ...row.record,
-        crateNumber: row.record.crateNumber || row.crate_number || 1,
-      };
-      if (row.is_active && !activeVault) {
-        activeVault = hydrated;
-      } else {
-        archivedVaults.push(hydrated);
-      }
-    }
-
-    if (!activeVault) {
+    const activeVaultRow = activeVaultRes.rows[0];
+    if (!activeVaultRow) {
       return null;
     }
+    const activeVault: GrailVaultState = {
+      ...activeVaultRow.record,
+      crateNumber: activeVaultRow.record.crateNumber || activeVaultRow.crate_number || 1,
+    };
 
     const usedTxHashes: Record<string, string> = {};
     for (const row of txRes.rows) {
       usedTxHashes[row.tx_hash] = row.consumed_for;
     }
 
-    const pulls = pullsRes.rows.map((r) => r.record);
     // Defensively reconcile any already-committed pull slots against the active pool snapshot
-    for (const pull of pulls) {
-      if (pull.machineId === "spark" || pull.machineId === "nova" || pull.machineId === "sovereign") {
-        const pool = pools[pull.machineId];
-        if (pool && pool.poolId === pull.poolId) {
-          const slot = pool.slots[pull.slotIndex];
+    for (const row of activePullSlotsRes.rows) {
+      if (row.machine_id === "spark" || row.machine_id === "nova" || row.machine_id === "sovereign") {
+        const pool = pools[row.machine_id];
+        if (pool && pool.poolId === row.pool_id) {
+          const slot = pool.slots[row.slot_index];
           if (slot && !slot.opened) {
             slot.opened = true;
-            slot.openedAt = pull.createdAt;
-            slot.pullId = pull.pullId;
+            slot.openedAt =
+              row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at);
+            slot.pullId = row.pull_id;
           }
         }
       }
@@ -1785,9 +1838,9 @@ export class PostgresRepository implements IStateRepository {
       },
       batchCounters,
       usedTxHashes,
-      pulls,
+      pulls: [],
       activeVault,
-      archivedVaults,
+      archivedVaults: [],
     };
   }
 
@@ -2050,7 +2103,7 @@ export class PostgresRepository implements IStateRepository {
   async loadVaultsSnapshot(): Promise<{ activeVault: GrailVaultState; archivedVaults: GrailVaultState[] } | null> {
     await this.init();
     const res = await this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
-      `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults ORDER BY created_at DESC LIMIT 8`,
+      `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults ORDER BY is_active DESC, created_at DESC LIMIT 8`,
     );
     let activeVault: GrailVaultState | null = null;
     const archivedVaults: GrailVaultState[] = [];

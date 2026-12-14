@@ -5,6 +5,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { CONFIG } from "../config.js";
 import { assertDevBranchSafety, runSchemaAndSeedMigrations, withDdlTx } from "../db/migrations/index.js";
 import { analyzeBackfillDryRun, applyP0Backfill, type BackfillDryRunReport } from "../db/migrations/002_ledger_backfill.js";
+import { normalizePgConnectionConfig } from "../db/repository.js";
 
 const DEFAULT_REPORT_PATH = resolve(
   "C:/Users/Admin/.gemini/antigravity/brain/ae3d2940-4b5e-45cb-8cbb-259ffc8d65c2/p0_backfill_dryrun_68.md",
@@ -99,10 +100,11 @@ async function main() {
   }
   const maskedHost = getMaskedHost(connStr);
 
+  const pgConn = normalizePgConnectionConfig(connStr);
   const pool = new Pool({
-    connectionString: connStr,
+    connectionString: pgConn.connectionString,
     max: 4,
-    ssl: { rejectUnauthorized: false },
+    ...(pgConn.ssl !== undefined ? { ssl: pgConn.ssl } : {}),
   });
 
   try {
