@@ -1,6 +1,7 @@
 {
   "name": "sealpack",
   "version": "1.0.0",
+  "license": "MIT",
   "private": true,
   "description": "Provably fair sealed gacha packs & crowd-funded grail vault on Arc Testnet + Walrus (Morse)",
   "workspaces": [
