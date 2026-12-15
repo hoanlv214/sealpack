@@ -202,7 +202,12 @@ export interface BinderCollectionDTO {
   collectionId: string;
   name: string;
   subtitle: string;
+  category?: string;
+  categoryLabel?: string;
+  bannerUrl?: string | null;
+  status?: "DRAFT" | "ACTIVE" | "SOLD_OUT" | "ARCHIVED";
   countsTowardSetMilestones: boolean;
+  countsTowardCollectionScore?: boolean;
   totalCards: number;
   uniqueOwned: number;
   uniqueHistorical: number;
@@ -299,7 +304,7 @@ export interface BattleRoundPullDTO {
 
 export interface BattleDetailDTO {
   battleId: string;
-  machineId: "spark" | "nova" | "sovereign";
+  machineId: string;
   mode: BattleMode;
   winRule: BattleWinRule;
   fundingMode?: BattleFundingMode;
@@ -354,7 +359,7 @@ export interface LeaderboardResponseDTO {
 }
 
 export type CollectionFilterStatus = "ALL" | "OWNED" | "BOUGHT_BACK";
-export type CollectionSetFilter = "all" | "spark" | "nova" | "sovereign" | "daily_capsule";
+export type CollectionSetFilter = string;
 export type CollectionSortBy = "newest" | "fmv-desc" | "fmv-asc";
 
 export interface CollectionSetCountsDTO {
@@ -363,6 +368,7 @@ export interface CollectionSetCountsDTO {
   nova: number;
   sovereign: number;
   daily_capsule: number;
+  [collectionId: string]: number;
 }
 
 export interface CollectionStatusCountsDTO {
@@ -388,7 +394,7 @@ export type GiftStatus = "PENDING" | "CLAIMED" | "OPENED" | "CANCELLED" | "EXPIR
 
 export interface GiftPackDTO {
   giftId: string;
-  machineId: "spark" | "nova" | "sovereign";
+  machineId: string;
   quantity: 1 | 3 | 5;
   totalCostUsdc: number;
   senderWallet: string;

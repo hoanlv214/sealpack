@@ -1,8 +1,25 @@
-export type MachineId = "spark" | "nova" | "sovereign";
+export type CoreMachineId = "spark" | "nova" | "sovereign";
+
+export type MachineId = string;
 
 export type CardMachineId = MachineId | "daily_capsule";
 
 export type RarityTier = "common" | "uncommon" | "rare" | "epic" | "mythic";
+
+export type CatalogStatus = "DRAFT" | "ACTIVE" | "SOLD_OUT" | "ARCHIVED";
+
+export interface PackVisualConfig {
+  artUrl?: string | null;
+  shellBg?: string;
+  crimpBg?: string;
+  accent?: string;
+  secondary?: string;
+  glow?: string;
+  deep?: string;
+  titleGradient?: string;
+  sparkHue?: number;
+  label?: string;
+}
 
 export interface CardTemplate {
   id: string;
@@ -16,6 +33,8 @@ export interface CardTemplate {
   tagline: string;
   artworkId: string;
   imageUrl?: string;
+  combatFaction?: CoreMachineId;
+  metadata?: Record<string, unknown>;
   poolCopies: number;
 }
 
@@ -31,14 +50,23 @@ export interface RaritySpec {
 
 export interface MachineConfig {
   id: MachineId;
+  onchainMachineId: number;
+  collectionId: string;
   name: string;
   subtitle: string;
   theme: string;
+  category: string;
+  categoryLabel: string;
+  status: CatalogStatus;
+  sortOrder: number;
+  maxBatches?: number | null;
   packPriceUsdc: number;
   buybackRate: number;
   totalSlots: number;
   accentHex: string;
   foilGradient: string;
+  packArtUrl?: string | null;
+  packVisual?: PackVisualConfig;
   rarities: RaritySpec[];
   cards: CardTemplate[];
 }
@@ -639,14 +667,22 @@ const SOVEREIGN_CARDS: CardTemplate[] = [
 export const MACHINES: MachineConfig[] = [
   {
     id: "spark",
+    onchainMachineId: 0,
+    collectionId: "spark",
     name: "Spark Pack",
     subtitle: "Entry Collector · Low Volatility",
     theme: "Arc Cyber Relics",
+    category: "cyber-relics",
+    categoryLabel: "Cyber Relics",
+    status: "ACTIVE",
+    sortOrder: 1,
+    maxBatches: null,
     packPriceUsdc: 0.1,
     buybackRate: 0.9,
     totalSlots: 100,
     accentHex: "#10b981",
     foilGradient: "linear-gradient(135deg, #0b2924 0%, #10b981 48%, #064e3b 100%)",
+    packArtUrl: "/packs/spark.jpg",
     rarities: [
       { rarity: "common", label: "Common", color: "#94a3b8", slotsPerPool: 52, minFmv: 0.05, maxFmv: 0.07, avgFmv: 0.06 },
       { rarity: "uncommon", label: "Uncommon", color: "#10b981", slotsPerPool: 26, minFmv: 0.08, maxFmv: 0.11, avgFmv: 0.095 },
@@ -658,14 +694,22 @@ export const MACHINES: MachineConfig[] = [
   },
   {
     id: "nova",
+    onchainMachineId: 1,
+    collectionId: "nova",
     name: "Nova Pack",
     subtitle: "Balanced Chase · Up to 10x",
     theme: "Mecha Guardian Slabs",
+    category: "mecha",
+    categoryLabel: "Mecha Guardians",
+    status: "ACTIVE",
+    sortOrder: 2,
+    maxBatches: null,
     packPriceUsdc: 0.25,
     buybackRate: 0.9,
     totalSlots: 100,
     accentHex: "#3b82f6",
     foilGradient: "linear-gradient(135deg, #0f172a 0%, #3b82f6 50%, #4338ca 100%)",
+    packArtUrl: "/packs/nova.jpg",
     rarities: [
       { rarity: "common", label: "Common", color: "#94a3b8", slotsPerPool: 54, minFmv: 0.11, maxFmv: 0.15, avgFmv: 0.13 },
       { rarity: "uncommon", label: "Uncommon", color: "#10b981", slotsPerPool: 25, minFmv: 0.18, maxFmv: 0.26, avgFmv: 0.22 },
@@ -677,14 +721,22 @@ export const MACHINES: MachineConfig[] = [
   },
   {
     id: "sovereign",
+    onchainMachineId: 2,
+    collectionId: "sovereign",
     name: "Sovereign Grail",
     subtitle: "High Volatility · 1/1 Black Label",
     theme: "Mythic Walrus & Arc Grails",
+    category: "grails",
+    categoryLabel: "Mythic Grails",
+    status: "ACTIVE",
+    sortOrder: 3,
+    maxBatches: null,
     packPriceUsdc: 0.5,
     buybackRate: 0.92,
     totalSlots: 100,
     accentHex: "#f59e0b",
     foilGradient: "linear-gradient(135deg, #271705 0%, #f59e0b 48%, #7c2d12 100%)",
+    packArtUrl: "/packs/sovereign.jpg",
     rarities: [
       { rarity: "common", label: "Common", color: "#94a3b8", slotsPerPool: 56, minFmv: 0.2, maxFmv: 0.3, avgFmv: 0.25 },
       { rarity: "uncommon", label: "Uncommon", color: "#10b981", slotsPerPool: 25, minFmv: 0.36, maxFmv: 0.52, avgFmv: 0.44 },
@@ -703,9 +755,15 @@ export const MACHINE_MAP: Record<MachineId, MachineConfig> = {
 };
 
 export interface CollectionMeta {
-  collectionId: "spark" | "nova" | "sovereign" | "grail_vault" | "daily_capsule";
+  collectionId: string;
   name: string;
   subtitle: string;
+  category: string;
+  categoryLabel: string;
+  description?: string;
+  bannerUrl?: string | null;
+  status: CatalogStatus;
+  combatFaction: CoreMachineId;
   countsTowardSetMilestones: boolean;
   countsTowardCollectionScore: boolean;
   totalCards: number;
@@ -905,6 +963,10 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     collectionId: "spark",
     name: "Spark · Cyber Relics",
     subtitle: "Entry Collector · 15 Relics",
+    category: "cyber-relics",
+    categoryLabel: "Cyber Relics",
+    status: "ACTIVE",
+    combatFaction: "spark",
     countsTowardSetMilestones: true,
     countsTowardCollectionScore: true,
     totalCards: MACHINES[0].cards.length,
@@ -914,6 +976,10 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     collectionId: "nova",
     name: "Nova · Mecha Guardians",
     subtitle: "Balanced Chase · 14 Mechas",
+    category: "mecha",
+    categoryLabel: "Mecha Guardians",
+    status: "ACTIVE",
+    combatFaction: "nova",
     countsTowardSetMilestones: true,
     countsTowardCollectionScore: true,
     totalCards: MACHINES[1].cards.length,
@@ -923,6 +989,10 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     collectionId: "sovereign",
     name: "Sovereign · Grails",
     subtitle: "High Volatility · 14 Grails",
+    category: "grails",
+    categoryLabel: "Mythic Grails",
+    status: "ACTIVE",
+    combatFaction: "sovereign",
     countsTowardSetMilestones: true,
     countsTowardCollectionScore: true,
     totalCards: MACHINES[2].cards.length,
@@ -932,6 +1002,10 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     collectionId: "grail_vault",
     name: "Grail Vault · Crowd Crate",
     subtitle: "1/1 Community Vault Grails",
+    category: "vault",
+    categoryLabel: "Grail Vault",
+    status: "ACTIVE",
+    combatFaction: "sovereign",
     countsTowardSetMilestones: false,
     countsTowardCollectionScore: true,
     totalCards: VAULT_GRAIL_CARDS.length,
@@ -941,6 +1015,10 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
     collectionId: "daily_capsule",
     name: "Daily Capsule · Free Check-In",
     subtitle: "Collectible-Only Daily Relics · 0 USDC Buyback",
+    category: "daily",
+    categoryLabel: "Daily Check-In",
+    status: "ACTIVE",
+    combatFaction: "spark",
     countsTowardSetMilestones: false,
     countsTowardCollectionScore: false,
     totalCards: DAILY_CAPSULE_CARDS.length,
@@ -950,7 +1028,7 @@ export const P0_COLLECTIONS: CollectionMeta[] = [
 
 export interface CollectionCardSeedRow {
   cardDefinitionId: string;
-  collectionId: CollectionMeta["collectionId"];
+  collectionId: string;
   name: string;
   setName: string;
   rarity: RarityTier;
@@ -960,6 +1038,8 @@ export interface CollectionCardSeedRow {
   tagline: string;
   artworkId: string;
   imageUrl?: string | null;
+  combatFaction?: CoreMachineId | null;
+  metadata?: Record<string, unknown>;
   poolCopies: number;
   sortOrder: number;
 }

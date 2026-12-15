@@ -38,7 +38,7 @@ interface SocialHubViewProps {
   treasury: TreasuryStatus | null;
   isConnected: boolean;
   onCreateGift: (params: {
-    machineId: "spark" | "nova" | "sovereign";
+    machineId: string;
     quantity: 1 | 3 | 5;
     recipientWallet: string;
     message?: string;
@@ -117,7 +117,7 @@ export function SocialHubView({
   };
 
   // Gift Pack composer state
-  const [machineId, setMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
+  const [machineId, setMachineId] = useState<string>(() => machines[0]?.config.id || "spark");
   const [quantity, setQuantity] = useState<1 | 3 | 5>(1);
   const [recipientWallet, setRecipientWallet] = useState("");
   const [giftMessage, setGiftMessage] = useState("");

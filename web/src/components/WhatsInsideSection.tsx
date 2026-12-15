@@ -47,11 +47,21 @@ export function WhatsInsideSection({
       }));
   }, [machine]);
 
-  // Featured Grail card spotlight (top Sovereign mythic slab)
-  const featuredGrail = useMemo(() => {
-    const sov = machines.find((m) => m.config.id === "sovereign") || machine;
-    return [...sov.config.cards].sort((a, b) => b.fmvUsdc - a.fmvUsdc)[0];
+  // Featured Grail card spotlight (highest-FMV mythic/top slab across active machines, preferring Sovereign on tie)
+  const featuredSpotlight = useMemo(() => {
+    let bestMachine = machines.find((m) => m.config.id === "sovereign") || machine;
+    let bestCard = [...bestMachine.config.cards].sort((a, b) => b.fmvUsdc - a.fmvUsdc)[0];
+    for (const m of machines) {
+      const top = [...m.config.cards].sort((a, b) => b.fmvUsdc - a.fmvUsdc)[0];
+      if (top && (!bestCard || top.fmvUsdc > bestCard.fmvUsdc)) {
+        bestCard = top;
+        bestMachine = m;
+      }
+    }
+    return { machine: bestMachine, card: bestCard };
   }, [machine, machines]);
+  const featuredGrail = featuredSpotlight.card;
+  const featuredMachine = featuredSpotlight.machine;
 
   return (
     <section className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-6 items-start mt-4">
@@ -251,12 +261,12 @@ export function WhatsInsideSection({
             <button
               type="button"
               onClick={() => {
-                onSelectMachine("sovereign");
+                onSelectMachine(featuredMachine.config.id);
                 window.scrollTo({ top: 0, behavior: "smooth" });
               }}
               className="btn w-full justify-center bg-[#0B1015] border-white/15 hover:border-[#C7F284]/50 text-[12.5px]"
             >
-              <span>Go to Sovereign Pack</span>
+              <span>Go to {featuredMachine.config.name}</span>
               <ArrowRight size={14} />
             </button>
             <button

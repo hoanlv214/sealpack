@@ -436,6 +436,7 @@ export function GachaReelMachine({
                   <div className="carousel-pack-inner relative">
                     <FoilPackArt
                       machineId={machine.config.id}
+                      packConfig={machine.config}
                       priceUsdc={machine.config.packPriceUsdc * quantity}
                       quantity={quantity}
                       size="stage"
@@ -460,6 +461,7 @@ export function GachaReelMachine({
             <div ref={trackRef} data-testid="gacha-reel-track">
               <FoilPackArt
                 machineId={machine.config.id}
+                packConfig={machine.config}
                 priceUsdc={machine.config.packPriceUsdc * quantity}
                 quantity={quantity}
                 size="rip"

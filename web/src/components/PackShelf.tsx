@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { CheckCircle2, ChevronDown, Coins, Lock, Sparkles, X, Zap } from "lucide-react";
 import { useNetwork } from "../context/NetworkContext";
-import type { MachineSummary, TreasuryStatus, VaultState } from "../services/api";
+import type { CategorySummary, MachineSummary, TreasuryStatus, VaultState } from "../services/api";
 import { FoilPackArt } from "./FoilPackArt";
 import { OddsPanel } from "./OddsPanel";
 import { cn } from "../utils/cn";
@@ -9,59 +9,112 @@ import { cn } from "../utils/cn";
 interface PackStripProps {
   machines: MachineSummary[];
   selectedId: MachineSummary["config"]["id"];
+  categories?: CategorySummary[];
+  selectedCategory?: string;
+  onSelectCategory?: (slug: string) => void;
   disabled?: boolean;
   onSelect: (id: MachineSummary["config"]["id"]) => void;
 }
 
 /**
  * Jupiter Gacha top compact booster pack selector strip:
- * Vertical booster thumbnail on top, Pack name, $price, and subtle category pill underneath.
+ * Optional category filter pills + vertical booster thumbnail, Pack name, $price, and subtle theme pill underneath.
  */
-export function PackStrip({ machines, selectedId, disabled = false, onSelect }: PackStripProps) {
+export function PackStrip({
+  machines,
+  selectedId,
+  categories,
+  selectedCategory = "all",
+  onSelectCategory,
+  disabled = false,
+  onSelect,
+}: PackStripProps) {
+  const showCategoryPills = Boolean(categories && categories.length >= 2 && onSelectCategory);
   return (
-    <div
-      role="tablist"
-      aria-label="Pack machines"
-      className="flex items-start gap-5 overflow-x-auto pb-2 pt-1"
-    >
-      {machines.map((m) => {
-        const active = m.config.id === selectedId;
-        return (
+    <div className="flex flex-col gap-2.5">
+      {showCategoryPills && categories && (
+        <div
+          className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+          role="group"
+          aria-label="Collection categories"
+          data-testid="pack-category-filters"
+        >
           <button
-            key={m.config.id}
             type="button"
-            role="tab"
-            aria-selected={active}
             disabled={disabled}
-            onClick={() => onSelect(m.config.id)}
-            data-testid={`machine-tab-${m.config.id}`}
+            onClick={() => onSelectCategory?.("all")}
             className={cn(
-              "group flex shrink-0 flex-col items-center text-center w-[132px] rounded-2xl p-2.5 border transition-[transform,border-color,background-color] duration-150 cursor-pointer",
-              active
-                ? "border-[#C7F284]/55 bg-[#11171D] shadow-[0_12px_28px_-10px_rgba(199,242,132,0.22)] -translate-y-0.5"
-                : "border-transparent bg-transparent hover:bg-[#11171D]/60 hover:border-white/10",
+              "rounded-full px-3 py-1 text-[11.5px] font-semibold border transition-colors whitespace-nowrap cursor-pointer",
+              selectedCategory === "all"
+                ? "border-[#C7F284]/60 bg-[#C7F284]/15 text-[#C7F284]"
+                : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-white hover:border-white/20",
             )}
           >
-            <div className="transition-transform duration-150 group-hover:scale-105">
-              <FoilPackArt
-                machineId={m.config.id}
-                priceUsdc={m.config.packPriceUsdc}
-                size="thumb"
-              />
-            </div>
-
-            <div className="mt-2.5 text-[13px] font-semibold text-slate-100 leading-tight">
-              {m.config.name.replace(" Pack", "")}
-            </div>
-            <div className="mono text-[12.5px] font-bold text-white mt-0.5">
-              ${m.config.packPriceUsdc.toFixed(2)}
-            </div>
-            <span className="mt-1.5 inline-flex items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-0.5 text-[10px] font-medium text-slate-300">
-              {m.config.theme}
-            </span>
+            All Collections
           </button>
-        );
-      })}
+          {categories.map((cat) => (
+            <button
+              key={cat.slug}
+              type="button"
+              disabled={disabled}
+              onClick={() => onSelectCategory?.(cat.slug)}
+              className={cn(
+                "rounded-full px-3 py-1 text-[11.5px] font-semibold border transition-colors whitespace-nowrap cursor-pointer",
+                selectedCategory === cat.slug
+                  ? "border-[#C7F284]/60 bg-[#C7F284]/15 text-[#C7F284]"
+                  : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-white hover:border-white/20",
+              )}
+            >
+              {cat.label} ({cat.machineCount})
+            </button>
+          ))}
+        </div>
+      )}
+      <div
+        role="tablist"
+        aria-label="Pack machines"
+        className="flex items-start gap-5 overflow-x-auto pb-2 pt-1"
+      >
+        {machines.map((m) => {
+          const active = m.config.id === selectedId;
+          return (
+            <button
+              key={m.config.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              disabled={disabled}
+              onClick={() => onSelect(m.config.id)}
+              data-testid={`machine-tab-${m.config.id}`}
+              className={cn(
+                "group flex shrink-0 flex-col items-center text-center w-[132px] rounded-2xl p-2.5 border transition-[transform,border-color,background-color] duration-150 cursor-pointer",
+                active
+                  ? "border-[#C7F284]/55 bg-[#11171D] shadow-[0_12px_28px_-10px_rgba(199,242,132,0.22)] -translate-y-0.5"
+                  : "border-transparent bg-transparent hover:bg-[#11171D]/60 hover:border-white/10",
+              )}
+            >
+              <div className="transition-transform duration-150 group-hover:scale-105">
+                <FoilPackArt
+                  machineId={m.config.id}
+                  packConfig={m.config}
+                  priceUsdc={m.config.packPriceUsdc}
+                  size="thumb"
+                />
+              </div>
+
+              <div className="mt-2.5 text-[13px] font-semibold text-slate-100 leading-tight">
+                {m.config.name.replace(" Pack", "")}
+              </div>
+              <div className="mono text-[12.5px] font-bold text-white mt-0.5">
+                ${m.config.packPriceUsdc.toFixed(2)}
+              </div>
+              <span className="mt-1.5 inline-flex items-center rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-0.5 text-[10px] font-medium text-slate-300">
+                {m.config.theme}
+              </span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }

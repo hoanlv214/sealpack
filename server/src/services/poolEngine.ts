@@ -1,6 +1,5 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import {
-  MACHINE_MAP,
   RARITY_META,
   RARITY_ORDER,
   type CardTemplate,
@@ -8,6 +7,7 @@ import {
   type MachineId,
   type RarityTier,
 } from "../catalog/cards.js";
+import { getRegisteredMachine } from "../catalog/registry.js";
 
 export interface PoolSlot {
   slotIndex: number;
@@ -142,8 +142,15 @@ export function computeMerkleRoot(hashes: string[]): string {
   return layer[0];
 }
 
-export function generateMachinePool(machineId: MachineId, batchNumber: number): MachinePool {
-  const machine = MACHINE_MAP[machineId];
+export function generateMachinePool(
+  machineId: MachineId,
+  batchNumber: number,
+  machineOverride?: MachineConfig,
+): MachinePool {
+  const machine = machineOverride ?? getRegisteredMachine(machineId);
+  if (!machine) {
+    throw new Error(`Unknown machine: ${machineId}`);
+  }
   const deck: CardTemplate[] = [];
   for (const tpl of machine.cards) {
     for (let i = 0; i < tpl.poolCopies; i++) {
@@ -225,7 +232,7 @@ export function computeLiveMachineStats(machine: MachineConfig, pool: MachinePoo
   const liveBuybackEvUsdc = roundUsdc(liveEvUsdc * machine.buybackRate, 4);
 
   const odds: RarityOddsRow[] = RARITY_ORDER.map((rarity) => {
-    const spec = machine.rarities.find((r) => r.rarity === rarity)!;
+    const spec = machine.rarities.find((r) => r.rarity === rarity);
     const baseSlots = pool.slots.filter((s) => s.card.rarity === rarity).length;
     const remRaritySlots = remainingSlots.filter((s) => s.card.rarity === rarity).length;
     return {
@@ -236,9 +243,9 @@ export function computeLiveMachineStats(machine: MachineConfig, pool: MachinePoo
       remainingSlots: remRaritySlots,
       baseProbabilityPct: totalSlots > 0 ? roundUsdc((baseSlots / totalSlots) * 100, 2) : 0,
       liveProbabilityPct: remainingCount > 0 ? roundUsdc((remRaritySlots / remainingCount) * 100, 2) : 0,
-      minFmvUsdc: spec.minFmv,
-      maxFmvUsdc: spec.maxFmv,
-      avgFmvUsdc: spec.avgFmv,
+      minFmvUsdc: spec?.minFmv ?? 0,
+      maxFmvUsdc: spec?.maxFmv ?? 0,
+      avgFmvUsdc: spec?.avgFmv ?? 0,
     };
   });
 

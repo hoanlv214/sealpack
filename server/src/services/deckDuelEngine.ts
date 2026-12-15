@@ -6,6 +6,7 @@ import {
   type CollectionMeta,
   type RarityTier,
 } from "../catalog/cards.js";
+import { getRegisteredCardByDefId, getRegisteredCollection } from "../catalog/registry.js";
 
 export const DECK_DUEL_RULES_VERSION = "deck_duel_v2" as const;
 export const DECK_DUEL_CANONICAL_VERSION = "sealpack.duel.canonical.v1" as const;
@@ -276,15 +277,22 @@ function clampInt(val: number, min: number, max: number): number {
   return safe < min ? min : safe > max ? max : safe;
 }
 
+const COMBAT_FACTION_CYCLE: readonly CombatFaction[] = ["spark", "nova", "sovereign"];
+
 /**
  * Maps any SealPack catalog card to one of the 3 symmetric Combat Factions:
  * Spark (19) -> Nova (19) -> Sovereign (19) -> Spark.
+ * Dynamic collections inherit card.combatFaction, collection.combatFaction, or deterministic SHA-256 mod 3.
  */
 export function resolveCombatFaction(
   cardDefinitionId: string,
   collectionId: string,
   artworkId: string,
+  explicitFaction?: CombatFaction | null,
 ): CombatFaction {
+  if (explicitFaction === "spark" || explicitFaction === "nova" || explicitFaction === "sovereign") {
+    return explicitFaction;
+  }
   if (collectionId === "spark" || collectionId === "nova" || collectionId === "sovereign") {
     return collectionId;
   }
@@ -301,7 +309,12 @@ export function resolveCombatFaction(
     }
     return mapped;
   }
-  throw new Error(`Unsupported collectionId "${collectionId}" for card "${cardDefinitionId}".`);
+  const dynCard = getRegisteredCardByDefId(cardDefinitionId);
+  if (dynCard?.combatFaction) return dynCard.combatFaction;
+  const dynCol = getRegisteredCollection(collectionId);
+  if (dynCol?.combatFaction) return dynCol.combatFaction;
+  const digest = createHash("sha256").update(`${collectionId}:${cardDefinitionId}`).digest();
+  return COMBAT_FACTION_CYCLE[digest[0] % COMBAT_FACTION_CYCLE.length];
 }
 
 export function computeGradeBonus(grade: string): number {
@@ -337,10 +350,25 @@ export const CATALOG_COMBAT_CARD_MAP: ReadonlyMap<string, CatalogCombatCard> = n
 
 export function getCatalogCombatCard(cardDefinitionId: string): CatalogCombatCard {
   const card = CATALOG_COMBAT_CARD_MAP.get(cardDefinitionId);
-  if (!card) {
-    throw new Error(`Unknown cardDefinitionId "${cardDefinitionId}".`);
+  if (card) return card;
+
+  const dynCard = getRegisteredCardByDefId(cardDefinitionId);
+  if (dynCard) {
+    return {
+      cardDefinitionId: dynCard.id,
+      collectionId: dynCard.machineId,
+      name: dynCard.name,
+      rarity: dynCard.rarity,
+      grade: dynCard.grade,
+      artworkId: dynCard.artworkId,
+      fmvUsdc: dynCard.fmvUsdc,
+      combatFaction: resolveCombatFaction(dynCard.id, dynCard.machineId, dynCard.artworkId, dynCard.combatFaction),
+      stars: STAR_COST_BY_RARITY[dynCard.rarity],
+      basePower: BASE_POWER_BY_RARITY[dynCard.rarity],
+      gradeBonus: computeGradeBonus(dynCard.grade),
+    };
   }
-  return card;
+  throw new Error(`Unknown cardDefinitionId "${cardDefinitionId}".`);
 }
 
 export function getCatalogFactionSummary(): {
@@ -370,7 +398,7 @@ export function getCatalogFactionSummary(): {
 export function computeBinderMasteryBonus(
   collectionId: string,
   uniqueOwnedInSet: number,
-  totalCardsInSet = COLLECTION_TOTAL_CARDS.get(collectionId) ?? 0,
+  totalCardsInSet = COLLECTION_TOTAL_CARDS.get(collectionId) ?? getRegisteredCollection(collectionId)?.totalCards ?? 0,
 ): number {
   const owned = assertSafeInteger(uniqueOwnedInSet, "uniqueOwnedInSet");
   const total = assertSafeInteger(totalCardsInSet, "totalCardsInSet");

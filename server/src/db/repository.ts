@@ -1,7 +1,19 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { Pool, type PoolClient } from "pg";
-import type { MachineId, RarityTier } from "../catalog/cards.js";
+import type { CatalogStatus, MachineId, RarityTier } from "../catalog/cards.js";
+import {
+  computeRaritySpecsFromCards,
+  getDefaultCatalogSnapshot,
+  type DynamicCatalogSnapshot,
+  type UpsertCollectionCatalogInput,
+} from "../catalog/registry.js";
+import {
+  loadCatalogSnapshotSql,
+  updateMachineStatusTx,
+  upsertCollectionCatalogTx,
+  validateCatalogUpsertInput,
+} from "./catalogSqlRepo.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { MachinePool, WalrusSealAnchor } from "../services/poolEngine.js";
 import type { GrailVaultState, PersistedState, PullRecord, VaultContribution } from "../services/store.js";
@@ -218,7 +230,12 @@ export interface VaultSettlementOutboxInput {
 export interface IStateRepository {
   readonly kind: "postgres" | "json_file";
   init(): Promise<void>;
-  loadState(): Promise<PersistedState | null>;
+  loadCatalogSnapshot?(): Promise<DynamicCatalogSnapshot>;
+  upsertCollectionCatalog?(
+    input: UpsertCollectionCatalogInput,
+  ): Promise<{ collection: DynamicCatalogSnapshot["collections"][number]; machine: DynamicCatalogSnapshot["machines"][number] | null; cards: DynamicCatalogSnapshot["machines"][number]["cards"] }>;
+  updateMachineStatus?(machineId: string, status: CatalogStatus): Promise<DynamicCatalogSnapshot["machines"][number] | null>;
+  loadState(machineIds?: MachineId[]): Promise<PersistedState | null>;
   saveFullState(state: PersistedState): Promise<void>;
   savePool(
     pool: MachinePool,
@@ -859,6 +876,7 @@ export class JsonFileRepository implements IStateRepository {
   private readonly netCfg: NetworkRuntimeConfig;
   private readonly p0: JsonP0StoreHelper;
   private lastState: PersistedState | null = null;
+  private catalogSnapshot: DynamicCatalogSnapshot | null = null;
 
   constructor(filePath: string, netCfg: NetworkRuntimeConfig = getNetworkConfig()) {
     this.filePath = filePath;
@@ -873,11 +891,94 @@ export class JsonFileRepository implements IStateRepository {
     }
   }
 
-  async loadState(): Promise<PersistedState | null> {
+  async loadCatalogSnapshot(): Promise<DynamicCatalogSnapshot> {
+    if (!this.catalogSnapshot) {
+      this.catalogSnapshot = getDefaultCatalogSnapshot();
+    }
+    return this.catalogSnapshot;
+  }
+
+  async upsertCollectionCatalog(input: UpsertCollectionCatalogInput) {
+    const snapshot = await this.loadCatalogSnapshot();
+    const { collection, cards, machineInput } = validateCatalogUpsertInput(input);
+
+    const colIdx = snapshot.collections.findIndex((c) => c.collectionId === collection.collectionId);
+    if (colIdx >= 0) {
+      snapshot.collections[colIdx] = collection;
+    } else {
+      snapshot.collections.push(collection);
+    }
+    snapshot.cardsByCollection[collection.collectionId] = cards;
+
+    let machine: DynamicCatalogSnapshot["machines"][number] | null = null;
+    if (machineInput) {
+      const mid = String(machineInput.id).trim().toLowerCase();
+      const existingIdx = snapshot.machines.findIndex((m) => m.id === mid);
+      const maxOnchain = snapshot.machines.reduce((mx, m) => Math.max(mx, m.onchainMachineId ?? 0), -1);
+      const onchainMachineId =
+        machineInput.onchainMachineId !== undefined
+          ? machineInput.onchainMachineId
+          : existingIdx >= 0
+            ? snapshot.machines[existingIdx].onchainMachineId
+            : maxOnchain + 1;
+      if (onchainMachineId < 0 || onchainMachineId > 255) {
+        throw new Error(`Assigned onchainMachineId (${onchainMachineId}) exceeds uint8 max (255).`);
+      }
+      const conflict = snapshot.machines.find((m) => m.id !== mid && m.onchainMachineId === onchainMachineId);
+      if (conflict) {
+        throw new Error(`onchainMachineId ${onchainMachineId} is already assigned to machine "${conflict.id}".`);
+      }
+      const accentHex = String(machineInput.accentHex || "#10b981").trim();
+      machine = {
+        id: mid,
+        onchainMachineId,
+        collectionId: collection.collectionId,
+        name: String(machineInput.name).trim(),
+        subtitle: String(machineInput.subtitle).trim(),
+        theme: String(machineInput.theme).trim(),
+        category: String(machineInput.category || collection.category).trim().toLowerCase(),
+        categoryLabel: String(machineInput.categoryLabel || collection.categoryLabel).trim(),
+        status: (machineInput.status ?? collection.status) as CatalogStatus,
+        sortOrder: Number.isFinite(machineInput.sortOrder)
+          ? Math.floor(Number(machineInput.sortOrder))
+          : collection.sortOrder,
+        maxBatches: machineInput.maxBatches ?? null,
+        packPriceUsdc: Number(machineInput.packPriceUsdc),
+        buybackRate: Number(machineInput.buybackRate),
+        totalSlots: Math.floor(Number(machineInput.totalSlots)),
+        accentHex,
+        foilGradient: String(
+          machineInput.foilGradient || `linear-gradient(135deg, #0b2924 0%, ${accentHex} 48%, #064e3b 100%)`,
+        ).trim(),
+        packArtUrl: machineInput.packArtUrl ?? null,
+        packVisual: machineInput.packVisual,
+        rarities: computeRaritySpecsFromCards(cards),
+        cards,
+      };
+      if (existingIdx >= 0) {
+        snapshot.machines[existingIdx] = machine;
+      } else {
+        snapshot.machines.push(machine);
+      }
+    }
+
+    return { collection, machine, cards };
+  }
+
+  async updateMachineStatus(machineId: string, status: CatalogStatus) {
+    const snapshot = await this.loadCatalogSnapshot();
+    const cleanId = machineId.trim().toLowerCase();
+    const machine = snapshot.machines.find((m) => m.id === cleanId) || null;
+    if (!machine) return null;
+    machine.status = status;
+    return machine;
+  }
+
+  async loadState(_machineIds?: MachineId[]): Promise<PersistedState | null> {
     if (!existsSync(this.filePath)) return null;
     try {
       const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as PersistedState;
-      if (parsed && parsed.pools && parsed.pools.spark && parsed.pools.nova && parsed.pools.sovereign) {
+      if (parsed && parsed.pools && Object.keys(parsed.pools).length > 0) {
         this.lastState = parsed;
         this.p0.hydrateRetentionSnapshot(parsed);
         return parsed;
@@ -1259,8 +1360,7 @@ export class JsonFileRepository implements IStateRepository {
   async listLocalStagedPools(limit = 25): Promise<MachinePool[]> {
     if (!this.lastState) return [];
     const out: MachinePool[] = [];
-    for (const mid of ["spark", "nova", "sovereign"] as const) {
-      const pool = this.lastState.pools[mid];
+    for (const pool of Object.values(this.lastState.pools)) {
       if (!pool) continue;
       if (pool.walrusSeal?.mode === "live_walrus_morse") continue;
       if (this.p0.hasActiveJob(`walrus_pool_seal:${pool.poolId}`)) continue;
@@ -1739,8 +1839,31 @@ export class PostgresRepository implements IStateRepository {
     );
   }
 
-  async loadState(): Promise<PersistedState | null> {
+  async loadCatalogSnapshot(): Promise<DynamicCatalogSnapshot> {
     await this.init();
+    return this.withTransientRetry("loadCatalogSnapshot", () => loadCatalogSnapshotSql(this.pool));
+  }
+
+  async upsertCollectionCatalog(input: UpsertCollectionCatalogInput) {
+    await this.init();
+    return this.withTx((client) => upsertCollectionCatalogTx(client, input));
+  }
+
+  async updateMachineStatus(machineId: string, status: CatalogStatus) {
+    await this.init();
+    const updated = await this.withTx((client) => updateMachineStatusTx(client, machineId, status));
+    if (!updated) return null;
+    const snap = await this.loadCatalogSnapshot();
+    return snap.machines.find((m) => m.id === machineId.trim().toLowerCase()) ?? null;
+  }
+
+  async loadState(machineIds?: MachineId[]): Promise<PersistedState | null> {
+    await this.init();
+    const targetMachines =
+      machineIds && machineIds.length > 0
+        ? Array.from(new Set(machineIds))
+        : ["spark", "nova", "sovereign"];
+
     type PoolRow = {
       machine_id: MachineId;
       pool_id: string;
@@ -1752,51 +1875,64 @@ export class PostgresRepository implements IStateRepository {
     };
     const poolSql = `SELECT machine_id, pool_id, batch_number, merkle_root, walrus_seal, slots, created_at FROM sealpack_pools WHERE machine_id = $1`;
 
-    const [sparkRes, novaRes, sovereignRes, activePullSlotsRes, txRes, activeVaultRes] =
-      await this.withTransientRetry("loadState", () =>
-        Promise.all([
-          this.pool.query<PoolRow>(poolSql, ["spark"]),
-          this.pool.query<PoolRow>(poolSql, ["nova"]),
-          this.pool.query<PoolRow>(poolSql, ["sovereign"]),
-          // Fetch only scalar slot fields for pulls belonging to active pools (~8 KB vs >1 MB JSONB)
-          this.pool.query<{
-            pull_id: string;
-            machine_id: MachineId;
-            pool_id: string;
-            slot_index: number;
-            created_at: Date | string;
-          }>(`
-            SELECT sp.pull_id, sp.machine_id, sp.pool_id, sp.slot_index, sp.created_at
-            FROM sealpack_pulls sp
-            INNER JOIN sealpack_pools pl
-              ON pl.machine_id = sp.machine_id AND pl.pool_id = sp.pool_id
-          `),
-          this.pool.query<{ tx_hash: string; consumed_for: string }>(
-            `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes ORDER BY created_at DESC LIMIT 500`,
-          ),
-          this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
-            `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults WHERE is_active = TRUE ORDER BY created_at DESC LIMIT 1`,
-          ),
-        ]),
-      );
+    const allResults = await this.withTransientRetry("loadState", () =>
+      Promise.all([
+        ...targetMachines.map((mid) => this.pool.query<PoolRow>(poolSql, [mid])),
+        // Fetch only scalar slot fields for pulls belonging to active pools (~8 KB vs >1 MB JSONB)
+        this.pool.query<{
+          pull_id: string;
+          machine_id: MachineId;
+          pool_id: string;
+          slot_index: number;
+          created_at: Date | string;
+        }>(`
+          SELECT sp.pull_id, sp.machine_id, sp.pool_id, sp.slot_index, sp.created_at
+          FROM sealpack_pulls sp
+          INNER JOIN sealpack_pools pl
+            ON pl.machine_id = sp.machine_id AND pl.pool_id = sp.pool_id
+        `),
+        this.pool.query<{ tx_hash: string; consumed_for: string }>(
+          `SELECT tx_hash, consumed_for FROM sealpack_used_tx_hashes ORDER BY created_at DESC LIMIT 500`,
+        ),
+        this.pool.query<{ is_active: boolean; crate_number: number; record: GrailVaultState }>(
+          `SELECT is_active, COALESCE(crate_number, 1) AS crate_number, record FROM sealpack_vaults WHERE is_active = TRUE ORDER BY created_at DESC LIMIT 1`,
+        ),
+      ]),
+    );
 
-    const pools: Partial<Record<MachineId, MachinePool>> = {};
-    const batchCounters: Record<MachineId, number> = { spark: 1, nova: 1, sovereign: 1 };
+    const poolResults = allResults.slice(0, targetMachines.length) as Array<{ rows: PoolRow[] }>;
+    const activePullSlotsRes = allResults[targetMachines.length] as {
+      rows: Array<{ pull_id: string; machine_id: MachineId; pool_id: string; slot_index: number; created_at: Date | string }>;
+    };
+    const txRes = allResults[targetMachines.length + 1] as {
+      rows: Array<{ tx_hash: string; consumed_for: string }>;
+    };
+    const activeVaultRes = allResults[targetMachines.length + 2] as {
+      rows: Array<{ is_active: boolean; crate_number: number; record: GrailVaultState }>;
+    };
 
-    for (const row of [...sparkRes.rows, ...novaRes.rows, ...sovereignRes.rows]) {
-      pools[row.machine_id] = {
-        poolId: row.pool_id,
-        machineId: row.machine_id,
-        batchNumber: row.batch_number,
-        merkleRoot: row.merkle_root,
-        walrusSeal: row.walrus_seal || undefined,
-        slots: row.slots,
-        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
-      };
-      batchCounters[row.machine_id] = row.batch_number;
+    const pools: Record<MachineId, MachinePool> = {};
+    const batchCounters: Record<MachineId, number> = {};
+
+    for (const res of poolResults) {
+      for (const row of res.rows) {
+        pools[row.machine_id] = {
+          poolId: row.pool_id,
+          machineId: row.machine_id,
+          batchNumber: row.batch_number,
+          merkleRoot: row.merkle_root,
+          walrusSeal: row.walrus_seal || undefined,
+          slots: row.slots,
+          createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+        };
+        batchCounters[row.machine_id] = row.batch_number;
+      }
     }
 
-    if (!pools.spark || !pools.nova || !pools.sovereign) {
+    if (!machineIds && (!pools.spark || !pools.nova || !pools.sovereign)) {
+      return null;
+    }
+    if (Object.keys(pools).length === 0) {
       return null;
     }
 
@@ -1816,27 +1952,21 @@ export class PostgresRepository implements IStateRepository {
 
     // Defensively reconcile any already-committed pull slots against the active pool snapshot
     for (const row of activePullSlotsRes.rows) {
-      if (row.machine_id === "spark" || row.machine_id === "nova" || row.machine_id === "sovereign") {
-        const pool = pools[row.machine_id];
-        if (pool && pool.poolId === row.pool_id) {
-          const slot = pool.slots[row.slot_index];
-          if (slot && !slot.opened) {
-            slot.opened = true;
-            slot.openedAt =
-              row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at);
-            slot.pullId = row.pull_id;
-          }
+      const pool = pools[row.machine_id];
+      if (pool && pool.poolId === row.pool_id) {
+        const slot = pool.slots[row.slot_index];
+        if (slot && !slot.opened) {
+          slot.opened = true;
+          slot.openedAt =
+            row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at);
+          slot.pullId = row.pull_id;
         }
       }
     }
 
     return {
       version: 1,
-      pools: {
-        spark: pools.spark,
-        nova: pools.nova,
-        sovereign: pools.sovereign,
-      },
+      pools,
       batchCounters,
       usedTxHashes,
       pulls: [],
@@ -1852,8 +1982,7 @@ export class PostgresRepository implements IStateRepository {
   async importFullState(state: PersistedState): Promise<TableCounts> {
     await this.init();
     await this.withTx(async (client) => {
-      for (const machineId of ["spark", "nova", "sovereign"] as const) {
-        const pool = state.pools[machineId];
+      for (const pool of Object.values(state.pools || {})) {
         if (pool) {
           await this.upsertPool(client, pool);
         }

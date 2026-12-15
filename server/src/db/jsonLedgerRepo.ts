@@ -1,5 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { P0_COLLECTIONS, getAllCollectionCardSeeds, type RarityTier } from "../catalog/cards.js";
+import {
+  DAILY_CAPSULE_CARDS,
+  VAULT_GRAIL_CARDS,
+  type CollectionCardSeedRow,
+  type RarityTier,
+} from "../catalog/cards.js";
+import { getLiveCatalogSnapshot, getRegisteredCollections } from "../catalog/registry.js";
 import { getNetworkConfig, type NetworkId, type NetworkRuntimeConfig } from "../config.js";
 import {
   computeCardIndividualScoreV1,
@@ -977,12 +983,74 @@ export class JsonP0StoreHelper {
       rarity: p.card.rarity as RarityTier,
       ownershipState: this.getEffectiveOwnershipState(p),
     }));
-    const score = computeCollectionScoreV1(forScore);
+    const collectionsSnapshot = getRegisteredCollections({ includeDraft: true, includeArchived: true });
+    const score = computeCollectionScoreV1(forScore, collectionsSnapshot);
     const setBreakMap = new Map(score.sets.map((s) => [s.collectionId, s]));
-    const seeds = getAllCollectionCardSeeds();
+    const liveCatalog = getLiveCatalogSnapshot();
+    const allCardSeeds: CollectionCardSeedRow[] = [];
+    for (const col of collectionsSnapshot) {
+      const colList = liveCatalog.cardsByCollection[col.collectionId] || [];
+      if (colList.length > 0) {
+        colList.forEach((c, idx) => {
+          allCardSeeds.push({
+            cardDefinitionId: c.id,
+            collectionId: col.collectionId,
+            name: c.name,
+            setName: c.set,
+            rarity: c.rarity,
+            grade: c.grade,
+            fmvUsdc: c.fmvUsdc,
+            edition: c.edition,
+            tagline: c.tagline,
+            artworkId: c.artworkId,
+            imageUrl: c.imageUrl ?? null,
+            combatFaction: c.combatFaction ?? null,
+            metadata: c.metadata,
+            poolCopies: c.poolCopies,
+            sortOrder: idx + 1,
+          });
+        });
+      } else if (col.collectionId === "grail_vault") {
+        VAULT_GRAIL_CARDS.forEach((c, idx) => {
+          allCardSeeds.push({
+            cardDefinitionId: c.id,
+            collectionId: "grail_vault",
+            name: c.name,
+            setName: c.set,
+            rarity: c.rarity,
+            grade: c.grade,
+            fmvUsdc: c.fmvUsdc,
+            edition: c.edition,
+            tagline: c.tagline,
+            artworkId: c.artworkId,
+            imageUrl: c.imageUrl ?? null,
+            poolCopies: 1,
+            sortOrder: idx + 1,
+          });
+        });
+      } else if (col.collectionId === "daily_capsule") {
+        DAILY_CAPSULE_CARDS.forEach((c, idx) => {
+          allCardSeeds.push({
+            cardDefinitionId: c.id,
+            collectionId: "daily_capsule",
+            name: c.name,
+            setName: c.set,
+            rarity: c.rarity,
+            grade: c.grade,
+            fmvUsdc: c.fmvUsdc,
+            edition: c.edition,
+            tagline: c.tagline,
+            artworkId: c.artworkId,
+            imageUrl: c.imageUrl ?? null,
+            poolCopies: c.poolCopies,
+            sortOrder: idx + 1,
+          });
+        });
+      }
+    }
 
-    const collections: BinderCollectionDTO[] = P0_COLLECTIONS.map((col) => {
-      const colCards = seeds.filter((c) => c.collectionId === col.collectionId);
+    const collections: BinderCollectionDTO[] = collectionsSnapshot.map((col) => {
+      const colCards = allCardSeeds.filter((c) => c.collectionId === col.collectionId);
       const setBreak = setBreakMap.get(col.collectionId);
       let uniqueHistorical = 0;
       const slots = colCards.map((c) => {
@@ -1015,7 +1083,12 @@ export class JsonP0StoreHelper {
         collectionId: col.collectionId,
         name: col.name,
         subtitle: col.subtitle,
+        category: col.category,
+        categoryLabel: col.categoryLabel,
+        bannerUrl: col.bannerUrl ?? null,
+        status: col.status,
         countsTowardSetMilestones: col.countsTowardSetMilestones,
+        countsTowardCollectionScore: col.countsTowardCollectionScore,
         totalCards: col.totalCards,
         uniqueOwned: setBreak?.uniqueOwned ?? 0,
         uniqueHistorical,
@@ -1959,7 +2032,9 @@ export class JsonP0StoreHelper {
     ).size;
 
     const milestoneCols = new Map(
-      P0_COLLECTIONS.filter((c) => c.countsTowardSetMilestones).map((c) => [c.collectionId as string, c.totalCards]),
+      getRegisteredCollections({ includeDraft: true, includeArchived: true })
+        .filter((c) => c.countsTowardSetMilestones)
+        .map((c) => [c.collectionId, c.totalCards]),
     );
     const walletColDefs = new Map<string, Set<string>>();
     for (const p of pulls) {

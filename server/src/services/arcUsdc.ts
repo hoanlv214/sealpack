@@ -15,6 +15,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
+import { resolveOnchainMachineId } from "../catalog/registry.js";
 import { SEALPACK_VAULT_ROUTER_ABI } from "../contracts/SealPackVaultRouterArtifact.js";
 
 function normalizeBytes32(raw?: string): `0x${string}` {
@@ -60,6 +61,12 @@ export const MACHINE_ID_TO_UINT8: Record<string, number> = {
   nova: 1,
   sovereign: 2,
 };
+
+export function resolveOnchainMachineIndex(machineId: string): number | undefined {
+  const fromRegistry = resolveOnchainMachineId(machineId);
+  if (fromRegistry !== undefined) return fromRegistry;
+  return MACHINE_ID_TO_UINT8[machineId];
+}
 
 export interface VerifyInboundPaymentOptions {
   expectedKind?: number;

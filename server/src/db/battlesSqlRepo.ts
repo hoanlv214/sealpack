@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { MACHINE_MAP, type CardTemplate, type MachineConfig, type MachineId, type RarityTier } from "../catalog/cards.js";
+import { type CardTemplate, type MachineConfig, type MachineId, type RarityTier } from "../catalog/cards.js";
+import { getRegisteredMachine } from "../catalog/registry.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { computeDuelTier, STARTING_RATING } from "../services/deckDuelEngine.js";
 import { computeCollectionScoreV1 } from "../services/progression.js";
@@ -338,7 +339,8 @@ async function resolveBattleLockedSql(
     throw new Error(`Battle ${battleId} has unverified legacy funding provenance and cannot be resolved.`);
   }
 
-  const machine: MachineConfig = MACHINE_MAP[battle.machine_id];
+  const machine: MachineConfig | undefined = getRegisteredMachine(battle.machine_id);
+  if (!machine) throw new Error(`Unknown machine "${battle.machine_id}" for battle ${battleId}.`);
   const partsRes = await client.query<{
     seat_index: number;
     wallet: string;

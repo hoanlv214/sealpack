@@ -31,7 +31,7 @@ interface BattlesViewProps {
   treasury: TreasuryStatus | null;
   isConnected: boolean;
   onCreateBattle: (params: {
-    machineId: "spark" | "nova" | "sovereign";
+    machineId: string;
     mode: BattleMode;
     winRule: BattleWinRule;
     packsPerPlayer: number;
@@ -111,7 +111,7 @@ export function BattlesView({
   onOpenConnect,
   isPromoSession = false,
 }: BattlesViewProps) {
-  const [machineId, setMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
+  const [machineId, setMachineId] = useState<string>(() => machines[0]?.config.id || "spark");
   const [mode, setMode] = useState<BattleMode>("1V1");
   const [winRule, setWinRule] = useState<BattleWinRule>("HIGHEST_FMV");
   const [packsPerPlayer, setPacksPerPlayer] = useState<number>(1);
@@ -267,8 +267,8 @@ export function BattlesView({
           <div>
             <div className="ax-label">1 · Machine</div>
             <div className="ax-seg">
-              {(["spark", "nova", "sovereign"] as const).map((id) => {
-                const m = machines.find((x) => x.config.id === id);
+              {machines.map((m) => {
+                const id = m.config.id;
                 return (
                   <button
                     key={id}
@@ -278,8 +278,7 @@ export function BattlesView({
                     onClick={() => setMachineId(id)}
                   >
                     <span>
-                      {id.charAt(0).toUpperCase() + id.slice(1)}
-                      {m ? ` · $${m.config.packPriceUsdc.toFixed(2)}` : ""}
+                      {m.config.name.replace(/\s+pack$/i, "")} · ${m.config.packPriceUsdc.toFixed(2)}
                     </span>
                   </button>
                 );

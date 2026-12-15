@@ -13,9 +13,47 @@ export interface RarityRow {
   avgFmvUsdc: number;
 }
 
+export type MachineId = string;
+
+export interface PackVisualConfig {
+  artUrl?: string | null;
+  shellBg?: string;
+  crimpBg?: string;
+  accent?: string;
+  secondary?: string;
+  glow?: string;
+  deep?: string;
+  titleGradient?: string;
+  sparkHue?: number;
+  label?: string;
+}
+
+export interface CategorySummary {
+  slug: string;
+  label: string;
+  machineCount: number;
+  collectionCount: number;
+}
+
+export interface CatalogCollectionSummary {
+  collectionId: string;
+  name: string;
+  subtitle: string;
+  category: string;
+  categoryLabel: string;
+  description?: string;
+  bannerUrl?: string | null;
+  status: "DRAFT" | "ACTIVE" | "SOLD_OUT" | "ARCHIVED";
+  combatFaction: "spark" | "nova" | "sovereign";
+  countsTowardSetMilestones: boolean;
+  countsTowardCollectionScore: boolean;
+  totalCards: number;
+  sortOrder: number;
+}
+
 export interface CardTemplate {
   id: string;
-  machineId: "spark" | "nova" | "sovereign" | "daily_capsule";
+  machineId: string;
   name: string;
   set: string;
   rarity: "common" | "uncommon" | "rare" | "epic" | "mythic";
@@ -25,6 +63,7 @@ export interface CardTemplate {
   tagline: string;
   artworkId: string;
   imageUrl?: string | null;
+  combatFaction?: "spark" | "nova" | "sovereign";
   poolCopies: number;
 }
 
@@ -47,19 +86,27 @@ export interface WalrusAnchor {
 
 export interface MachineSummary {
   config: {
-    id: "spark" | "nova" | "sovereign";
+    id: string;
+    onchainMachineId?: number;
+    collectionId?: string;
     name: string;
     subtitle: string;
     theme: string;
+    category?: string;
+    categoryLabel?: string;
+    status?: "DRAFT" | "ACTIVE" | "SOLD_OUT" | "ARCHIVED";
+    maxBatches?: number | null;
     packPriceUsdc: number;
     buybackRate: number;
     totalSlots: number;
     accentHex: string;
     foilGradient: string;
+    packArtUrl?: string | null;
+    packVisual?: PackVisualConfig;
     cards: CardTemplate[];
   };
   stats: {
-    machineId: "spark" | "nova" | "sovereign";
+    machineId: string;
     poolId: string;
     batchNumber: number;
     remainingCount: number;
@@ -101,7 +148,7 @@ export type OwnershipState =
 
 export interface PullRecord {
   pullId: string;
-  machineId: "spark" | "nova" | "sovereign" | "daily_capsule";
+  machineId: string;
   poolId: string;
   batchNumber: number;
   slotIndex: number;
@@ -431,7 +478,20 @@ export const api = {
     ),
   getHealth: () =>
     reqJson<{ ok: boolean; treasury: TreasuryStatus; morse: Record<string, unknown> }>("/api/health"),
-  getMachines: () => reqJson<{ ok: boolean; machines: MachineSummary[] }>("/api/machines"),
+  getMachines: (category?: string) => {
+    const qs = category && category !== "all" ? `?category=${encodeURIComponent(category)}` : "";
+    return reqJson<{ ok: boolean; machines: MachineSummary[]; categories?: CategorySummary[] }>(
+      `/api/machines${qs}`,
+    );
+  },
+  getCollections: (category?: string) => {
+    const qs = category && category !== "all" ? `?category=${encodeURIComponent(category)}` : "";
+    return reqJson<{
+      ok: boolean;
+      collections: CatalogCollectionSummary[];
+      categories: CategorySummary[];
+    }>(`/api/collections${qs}`);
+  },
   getManifest: (id: string) =>
     reqJson<{
       ok: boolean;
@@ -630,7 +690,7 @@ export const api = {
   getBattleDetail: (battleId: string) =>
     reqJson<{ ok: boolean; battle: BattleDetail }>(`/api/battles/${encodeURIComponent(battleId)}`),
   createBattle: (body: {
-    machineId: "spark" | "nova" | "sovereign";
+    machineId: string;
     mode: BattleMode;
     winRule?: BattleWinRule;
     packsPerPlayer?: number;
@@ -690,7 +750,7 @@ export const api = {
     );
   },
   createGiftPack: (body: {
-    machineId: "spark" | "nova" | "sovereign";
+    machineId: string;
     quantity: 1 | 3 | 5;
     senderWallet: string;
     recipientWallet: string;
@@ -1096,7 +1156,7 @@ export interface BattleRoundPull {
 
 export interface BattleDetail {
   battleId: string;
-  machineId: "spark" | "nova" | "sovereign";
+  machineId: string;
   mode: BattleMode;
   winRule: BattleWinRule;
   maxPlayers: number;
@@ -1151,7 +1211,7 @@ export interface PaginationMeta {
 }
 
 export type CollectionFilterStatus = "ALL" | "OWNED" | "BOUGHT_BACK";
-export type CollectionSetFilter = "all" | "spark" | "nova" | "sovereign" | "daily_capsule";
+export type CollectionSetFilter = string;
 export type CollectionSortBy = "newest" | "fmv-desc" | "fmv-asc";
 
 export interface CollectionSetCounts {
@@ -1160,6 +1220,7 @@ export interface CollectionSetCounts {
   nova: number;
   sovereign: number;
   daily_capsule: number;
+  [collectionId: string]: number;
 }
 
 export interface CollectionStatusCounts {
@@ -1194,7 +1255,7 @@ export type GiftStatus = "PENDING" | "CLAIMED" | "OPENED" | "CANCELLED" | "EXPIR
 
 export interface GiftPackDTO {
   giftId: string;
-  machineId: "spark" | "nova" | "sovereign";
+  machineId: string;
   quantity: 1 | 3 | 5;
   totalCostUsdc: number;
   senderWallet: string;

@@ -41,6 +41,7 @@ import {
   type BattleDetail,
   type BattleMode,
   type BattleWinRule,
+  type CategorySummary,
   type DuelRecordDTO,
   type GiftPackDTO,
   type GiftStatus,
@@ -70,7 +71,7 @@ function resolveLegalDocFromLocation(): LegalDocId | null {
 
 interface PendingRipTxRecord {
   txHash: string;
-  machineId: "spark" | "nova" | "sovereign";
+  machineId: string;
   quantity: 1 | 3 | 5;
   wallet: string;
   turboAutoBuyback: boolean;
@@ -106,10 +107,7 @@ function readPendingRipTx(networkId: string, wallet: string): PendingRipTxRecord
     const qty = parsed.quantity === 3 || parsed.quantity === 5 ? parsed.quantity : 1;
     return {
       txHash: parsed.txHash,
-      machineId:
-        parsed.machineId === "nova" || parsed.machineId === "sovereign"
-          ? parsed.machineId
-          : "spark",
+      machineId: String(parsed.machineId || "spark").trim() || "spark",
       quantity: qty,
       wallet: String(parsed.wallet || wallet),
       turboAutoBuyback: Boolean(parsed.turboAutoBuyback),
@@ -159,10 +157,12 @@ export function App() {
     window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, [activeModule, activeSubTab]);
   const [machines, setMachines] = useState<MachineSummary[]>([]);
+  const [categories, setCategories] = useState<CategorySummary[]>([]);
+  const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [initialLoading, setInitialLoading] = useState(true);
   const [collectionLoading, setCollectionLoading] = useState(false);
   const [activityLoading, setActivityLoading] = useState(false);
-  const [selectedMachineId, setSelectedMachineId] = useState<"spark" | "nova" | "sovereign">("spark");
+  const [selectedMachineId, setSelectedMachineId] = useState<string>("spark");
   const [treasury, setTreasury] = useState<TreasuryStatus | null>(null);
   const [vault, setVault] = useState<VaultState | null>(null);
   const [archivedVaults, setArchivedVaults] = useState<VaultState[]>([]);
@@ -603,6 +603,7 @@ export function App() {
       ]);
       setTreasury(healthRes.treasury);
       setMachines(machRes.machines);
+      setCategories(machRes.categories || []);
       setFeed(feedRes.items);
       setFeedPagination(feedRes.pagination ?? null);
       setVault(vaultRes.activeVault);
@@ -700,7 +701,20 @@ export function App() {
     }
   };
 
-  const selectedMachine = machines.find((m) => m.config.id === selectedMachineId) || machines[0];
+  const visibleMachines =
+    selectedCategory === "all"
+      ? machines
+      : machines.filter((m) => (m.config.category || "core") === selectedCategory);
+  const selectedMachine =
+    visibleMachines.find((m) => m.config.id === selectedMachineId) ||
+    visibleMachines[0] ||
+    machines[0];
+
+  useEffect(() => {
+    if (visibleMachines.length > 0 && !visibleMachines.some((m) => m.config.id === selectedMachineId)) {
+      setSelectedMachineId(visibleMachines[0].config.id);
+    }
+  }, [visibleMachines, selectedMachineId]);
 
   const submitPaidActionWithAuthRetry = useCallback(
     async <T,>(fn: () => Promise<T>): Promise<T> => {
@@ -718,7 +732,7 @@ export function App() {
   );
 
   const handleCreateBattle = async (params: {
-    machineId: "spark" | "nova" | "sovereign";
+    machineId: string;
     mode: BattleMode;
     winRule: BattleWinRule;
     packsPerPlayer: number;
@@ -749,9 +763,11 @@ export function App() {
         });
       } else {
         await ensureWalletSession({ verifyServer: true });
+        const targetMachine = machines.find((m) => m.config.id === params.machineId);
         const txHash = await createBattleViaRouter({
           battleRef: `${params.machineId}:${params.mode}:${params.packsPerPlayer}:${walletAddress}:${Date.now()}`,
           machineId: params.machineId,
+          onchainMachineId: targetMachine?.config.onchainMachineId,
           packCount: params.packsPerPlayer as 1 | 3 | 5,
           entryCostUsdc: params.entryCostUsdc,
           fallbackTreasury: treasury!.treasuryAddress,
@@ -858,7 +874,7 @@ export function App() {
   };
 
   const handleCreateGift = async (params: {
-    machineId: "spark" | "nova" | "sovereign";
+    machineId: string;
     quantity: 1 | 3 | 5;
     recipientWallet: string;
     message?: string;
@@ -883,10 +899,12 @@ export function App() {
       }
       if (!params.useSponsored && treasury) {
         await ensureWalletSession({ verifyServer: true });
+        const targetMachine = machines.find((m) => m.config.id === params.machineId);
         const txHash = await createGiftPackViaRouter({
           giftRef: `${params.machineId}:${params.quantity}:${walletAddress}:${params.recipientWallet}:${Date.now()}`,
           recipient: params.recipientWallet,
           machineId: params.machineId,
+          onchainMachineId: targetMachine?.config.onchainMachineId,
           packCount: params.quantity,
           totalCostUsdc: params.totalCostUsdc,
           fallbackTreasury: treasury.treasuryAddress,
@@ -1053,6 +1071,7 @@ export function App() {
       toast.loading("Confirm SealPackVaultRouter escrow tx in your wallet...", { id: toastId });
       const txHash = await openPackViaRouter({
         machineId: selectedMachine.config.id,
+        onchainMachineId: selectedMachine.config.onchainMachineId,
         packCount: packQuantity,
         poolId: selectedMachine.stats.poolId,
         walrusCommitHash: selectedMachine.walrusSeal?.contentSha256 || selectedMachine.merkleRoot,
@@ -1568,8 +1587,24 @@ export function App() {
                     />
                     {/* Top Compact Booster Pack Selector Row */}
                     <PackStrip
-                      machines={machines}
-                      selectedId={selectedMachineId}
+                      machines={visibleMachines}
+                      selectedId={selectedMachine.config.id}
+                      categories={categories}
+                      selectedCategory={selectedCategory}
+                      onSelectCategory={(nextCat) => {
+                        soundEngine.playClick();
+                        setSelectedCategory(nextCat);
+                        const filtered =
+                          nextCat === "all"
+                            ? machines
+                            : machines.filter((m) => (m.config.category || "core") === nextCat);
+                        if (filtered.length > 0 && !filtered.some((m) => m.config.id === selectedMachineId)) {
+                          setSelectedMachineId(filtered[0].config.id);
+                          setLandedPulls([]);
+                          setReelPhase("idle");
+                          setRipError("");
+                        }
+                      }}
                       disabled={ripBusy}
                       onSelect={(id) => {
                         soundEngine.playClick();
@@ -1706,6 +1741,7 @@ export function App() {
                   <CollectionView
                     walletAddress={activeWallet}
                     items={collection.items}
+                    machines={machines}
                     loading={collectionLoading}
                     totalOwned={collection.totalOwned}
                     totalFmv={collection.totalPortfolioFmvUsdc}

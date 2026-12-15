@@ -15,8 +15,8 @@ import {
   CARD_ASPECT_RATIO,
   PACK_ASPECT_RATIO,
   PACK_TO_CARD_WIDTH_RATIO,
-  PACK_VISUALS,
   ProgressiveTearPack,
+  resolvePackVisual,
   SEAL_HEIGHT_RATIO,
 } from "./FoilPackArt";
 import { cn } from "../utils/cn";
@@ -572,7 +572,7 @@ export function ComboPackReveal({
     const K = kRef.current;
     const g = geomRef.current;
     const heroNow = pullsRef.current[heroIndex];
-    const packMeta = PACK_VISUALS[machine.config.id] || PACK_VISUALS.spark;
+    const packMeta = resolvePackVisual(machine.config.id, machine.config);
     const wait = (ms: number) => new Promise<void>((r) => window.setTimeout(r, Math.max(0, ms * K)));
 
     const cancelAllAnimNodes = () => {
@@ -942,7 +942,7 @@ export function ComboPackReveal({
   );
 
   const heroColor = heroPull ? RARITY_COLORS[heroPull.card.rarity].border : "#C7F284";
-  const sparkColor = MACHINE_SPARK_COLORS[machine.config.id] || "#C7F284";
+    const sparkColor = machine.config.accentHex || MACHINE_SPARK_COLORS[machine.config.id] || "#C7F284";
 
   const handleBuybackSelected = async () => {
     if (!selectedPull) return;
@@ -1014,6 +1014,7 @@ export function ComboPackReveal({
           {/* Progressive-Tear 2.25:1 Foil Booster Pack */}
           <ProgressiveTearPack
             machineId={machine.config.id}
+            packConfig={machine.config}
             priceUsdc={machine.config.packPriceUsdc * count}
             quantity={count}
             widthPx={geom.PW}

@@ -148,10 +148,7 @@ export function SetBinderView({
               const isOwned = slot.status === "OWNED";
               const isPrev = slot.status === "PREVIOUSLY_OWNED";
               const clickableId = slot.primaryInstanceId || slot.latestInstanceId;
-              const machineId: CardTemplate["machineId"] =
-                slot.collectionId === "spark" || slot.collectionId === "nova" || slot.collectionId === "sovereign"
-                  ? slot.collectionId
-                  : "sovereign";
+              const machineId: CardTemplate["machineId"] = slot.collectionId || "sovereign";
 
               const cardObj: CardTemplate = {
                 id: slot.cardDefinitionId,

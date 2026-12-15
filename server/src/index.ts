@@ -3,7 +3,9 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import cors from "cors";
 import express from "express";
-import type { MachineId } from "./catalog/cards.js";
+import type { CatalogStatus, MachineId } from "./catalog/cards.js";
+import { getRegisteredMachine } from "./catalog/registry.js";
+import { isAssetStorageConfigured, uploadCardAssetBlob } from "./services/assetStorage.js";
 import {
   CONFIG,
   buildPublicRuntimeConfig,
@@ -281,7 +283,13 @@ export function createApp(customDeps?: {
         : undefined,
     ),
   );
-  app.use(express.json({ limit: "1mb" }));
+  const json1mb = express.json({ limit: "1mb" });
+  app.use((req, res, next) => {
+    if (req.path === "/api/admin/catalog/assets/upload") {
+      return next();
+    }
+    return json1mb(req, res, next);
+  });
 
   // Public runtime network & contract discovery endpoint (strictly zero secrets)
   app.get("/api/config", async (_req, res) => {
@@ -1102,12 +1110,173 @@ export function createApp(customDeps?: {
   app.get("/api/machines", async (req, res) => {
     try {
       const ctx = ctxOf(req);
-      const machines = await ctx.store.getMachinesSummary();
-      res.json({ ok: true, machines });
+      const rawCategory =
+        typeof req.query.category === "string" && req.query.category.trim()
+          ? req.query.category.trim().toLowerCase()
+          : undefined;
+      const machines = await ctx.store.getMachinesSummary(
+        rawCategory && rawCategory !== "all" ? { category: rawCategory } : undefined,
+      );
+      const categories = ctx.store.getCategoriesSummary();
+      res.json({ ok: true, machines, categories });
     } catch (err) {
       res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   });
+
+  app.get("/api/collections", async (req, res) => {
+    try {
+      const ctx = ctxOf(req);
+      const rawCategory =
+        typeof req.query.category === "string" && req.query.category.trim()
+          ? req.query.category.trim().toLowerCase()
+          : undefined;
+      const collections = await ctx.store.getCollectionsSummary(
+        rawCategory && rawCategory !== "all" ? { category: rawCategory } : undefined,
+      );
+      const categories = ctx.store.getCategoriesSummary();
+      res.json({ ok: true, collections, categories });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  const requireCatalogAdminAuth: express.RequestHandler = (req, res, next) => {
+    const ctx = ctxOf(req);
+    const aReq = req as AuthedRequest;
+    if (!aReq.isAdminAuth && !ctx.walletAuth.isAdminWallet(aReq.authWallet)) {
+      res.status(403).json({
+        ok: false,
+        code: "ADMIN_WALLET_REQUIRED",
+        error: "Connected wallet is not authorized as a SealPack Admin.",
+      });
+      return;
+    }
+    next();
+  };
+
+  app.get(
+    "/api/admin/catalog",
+    rateLimitRead,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    requireCatalogAdminAuth,
+    async (req, res) => {
+      try {
+        const ctx = ctxOf(req);
+        const snapshot = await ctx.store.getCatalogAdminSnapshot();
+        res.json({
+          ok: true,
+          ...snapshot,
+          assetStorageConfigured: isAssetStorageConfigured(),
+        });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.post(
+    "/api/admin/catalog/collections",
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    requireCatalogAdminAuth,
+    async (req, res) => {
+      try {
+        const ctx = ctxOf(req);
+        const body = req.body || {};
+        const result = await ctx.store.upsertCollectionCatalog({
+          collectionId: body.collectionId,
+          name: body.name,
+          subtitle: body.subtitle,
+          category: body.category || "core",
+          categoryLabel: body.categoryLabel,
+          description: body.description,
+          bannerUrl: body.bannerUrl ?? null,
+          status: body.status,
+          combatFaction: body.combatFaction,
+          countsTowardSetMilestones: body.countsTowardSetMilestones,
+          countsTowardCollectionScore: body.countsTowardCollectionScore,
+          sortOrder: body.sortOrder,
+          machine: body.machine ?? null,
+          cards: Array.isArray(body.cards) ? body.cards : [],
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  app.patch(
+    "/api/admin/catalog/machines/:machineId/status",
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    requireCatalogAdminAuth,
+    async (req, res) => {
+      try {
+        const ctx = ctxOf(req);
+        const rawStatus = String(req.body?.status || "").trim().toUpperCase();
+        if (
+          rawStatus !== "DRAFT" &&
+          rawStatus !== "ACTIVE" &&
+          rawStatus !== "SOLD_OUT" &&
+          rawStatus !== "ARCHIVED"
+        ) {
+          res.status(400).json({ ok: false, error: "status must be DRAFT, ACTIVE, SOLD_OUT, or ARCHIVED." });
+          return;
+        }
+        const result = await ctx.store.setMachineStatus(String(req.params.machineId || ""), rawStatus as CatalogStatus);
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(msg.includes("Unknown") ? 404 : 400).json({ ok: false, error: msg });
+      }
+    },
+  );
+
+  app.post(
+    "/api/admin/catalog/assets/upload",
+    express.json({ limit: "8mb" }),
+    rateLimitWrite,
+    requireWalletAuth(undefined, { allowAdminKey: true }),
+    requireCatalogAdminAuth,
+    async (req, res) => {
+      try {
+        if (!isAssetStorageConfigured()) {
+          res.status(503).json({
+            ok: false,
+            code: "BLOB_STORAGE_NOT_CONFIGURED",
+            error:
+              "BLOB_READ_WRITE_TOKEN is not configured. Connect Vercel Blob (vercel blob create-store) or run uploadCardAssets CLI.",
+          });
+          return;
+        }
+        const body = req.body || {};
+        const collectionId = String(body.collectionId || "").trim();
+        const filename = String(body.filename || "card.webp").trim();
+        const contentType = String(body.contentType || "image/webp").trim();
+        const base64Raw = String(body.base64Data || "").trim();
+        const folder =
+          body.folder === "packs" || body.folder === "banners" ? body.folder : "cards";
+        if (!collectionId || !base64Raw) {
+          res.status(400).json({ ok: false, error: "collectionId and base64Data are required." });
+          return;
+        }
+        const cleanB64 = base64Raw.replace(/^data:[^;]+;base64,/i, "");
+        const data = Buffer.from(cleanB64, "base64");
+        const uploaded = await uploadCardAssetBlob({
+          collectionId,
+          filename,
+          contentType,
+          data,
+          folder,
+        });
+        res.json({ ok: true, ...uploaded });
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
   app.get("/api/machines/:id/manifest", async (req, res) => {
     try {
@@ -2476,11 +2645,12 @@ export function createApp(customDeps?: {
   app.get("/api/ai/scout/snapshot", rateLimitRead, async (req, res) => {
     try {
       const ctx = ctxOf(req);
+      await ctx.store.ensureInitialized();
       const wallet = typeof req.query.wallet === "string" ? req.query.wallet.trim() : undefined;
       const rawMachine =
         typeof req.query.machineId === "string" ? req.query.machineId.trim().toLowerCase() : undefined;
       const machineId =
-        rawMachine === "spark" || rawMachine === "nova" || rawMachine === "sovereign"
+        rawMachine && getRegisteredMachine(rawMachine)
           ? (rawMachine as MachineId)
           : undefined;
       const pullId = typeof req.query.pullId === "string" ? req.query.pullId.trim() : undefined;
@@ -2532,13 +2702,14 @@ export function createApp(customDeps?: {
         ? body.previousInteractionId.trim()
         : undefined;
 
+    await ctx.store.ensureInitialized();
     const rawCtx = body.context && typeof body.context === "object" ? body.context : {};
     const rawMachine =
       typeof rawCtx.machineId === "string" ? rawCtx.machineId.trim().toLowerCase() : undefined;
     const context: ScoutContext = {
       tab: typeof rawCtx.tab === "string" ? rawCtx.tab.slice(0, 40) : undefined,
       machineId:
-        rawMachine === "spark" || rawMachine === "nova" || rawMachine === "sovereign"
+        rawMachine && getRegisteredMachine(rawMachine)
           ? (rawMachine as MachineId)
           : undefined,
       wallet: typeof rawCtx.wallet === "string" ? rawCtx.wallet.trim() : undefined,

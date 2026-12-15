@@ -1,14 +1,27 @@
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import {
-  MACHINE_MAP,
-  MACHINES,
   type CardMachineId,
   type CardTemplate,
+  type CatalogStatus,
+  type CollectionMeta,
   type MachineConfig,
   type MachineId,
   type RarityTier,
 } from "../catalog/cards.js";
+import {
+  getDefaultCatalogSnapshot,
+  getLiveCatalogSnapshot,
+  getRegisteredCategories,
+  getRegisteredCollection,
+  getRegisteredCollections,
+  getRegisteredMachine,
+  getRegisteredMachines,
+  syncCatalogRegistry,
+  type CategorySummaryDTO,
+  type DynamicCatalogSnapshot,
+  type UpsertCollectionCatalogInput,
+} from "../catalog/registry.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { PlayDeckDuelParams } from "../db/deckDuelSqlRepo.js";
 import { buildPaginationMeta, parsePaginationParams } from "../db/pagination.js";
@@ -61,7 +74,7 @@ import {
 } from "../db/repository.js";
 import {
   BroadcastAmbiguousError,
-  MACHINE_ID_TO_UINT8,
+  resolveOnchainMachineIndex,
   VAULT_ORDER_KIND,
   type ArcPaymentProof,
   type ArcPayoutReceipt,
@@ -204,6 +217,7 @@ export class SealPackStore {
   private disableOutboxTimer: boolean;
   private state: PersistedState | null = null;
   private initPromise: Promise<void> | null = null;
+  private catalogLoaded = false;
 
   private inflightTxHashes = new Set<string>();
   private inflightBuybacks = new Set<string>();
@@ -943,15 +957,50 @@ export class SealPackStore {
     return vault;
   }
 
+  async refreshCatalog(): Promise<DynamicCatalogSnapshot> {
+    const snap = this.repo.loadCatalogSnapshot
+      ? await this.repo.loadCatalogSnapshot()
+      : getDefaultCatalogSnapshot();
+    syncCatalogRegistry(snap);
+    this.catalogLoaded = true;
+    return getLiveCatalogSnapshot();
+  }
+
+  private async initializePoolForMachine(machine: MachineConfig, batchNumber = 1): Promise<MachinePool> {
+    const candidate = generateMachinePool(machine.id, batchNumber, machine);
+    if (this.repo.claimNextOutboxJob) {
+      const poolSealOutbox = this.stagePoolForAsyncSeal(candidate);
+      this.state!.pools[machine.id] = candidate;
+      this.state!.batchCounters[machine.id] = batchNumber;
+      await this.repo.savePool(candidate, this.state!, poolSealOutbox);
+      this.kickOutboxAnchor([`pool:${candidate.poolId}`], poolSealOutbox.jobId);
+      return candidate;
+    }
+    const fresh = await this.sealPoolToWalrus(candidate);
+    this.state!.pools[machine.id] = fresh;
+    this.state!.batchCounters[machine.id] = batchNumber;
+    await this.repo.savePool(fresh, this.state!);
+    return fresh;
+  }
+
   async ensureInitialized(): Promise<void> {
     if (this.state) return;
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
       await this.repo.init();
-      const loaded = await this.repo.loadState();
-      if (loaded && loaded.pools && loaded.pools.spark && loaded.pools.nova && loaded.pools.sovereign) {
+      const catalog = await this.refreshCatalog();
+      const activeMachines = catalog.machines.filter((m) => m.status === "ACTIVE");
+      const activeIds = activeMachines.map((m) => m.id);
+      const loaded = await this.repo.loadState(activeIds);
+      if (loaded && loaded.pools && Object.keys(loaded.pools).length > 0) {
         this.state = loaded;
+        // Initialize batch-1 pools for any newly activated DB machines that lack a pool yet
+        for (const m of activeMachines) {
+          if (!this.state.pools[m.id]) {
+            await this.initializePoolForMachine(m, 1);
+          }
+        }
         if (this.repo.kind === "postgres" && !this.disableOutboxTimer) {
           this.outboxWorker.start(3000);
           this.backfillReconciler.start(5 * 60_000);
@@ -959,19 +1008,18 @@ export class SealPackStore {
         return;
       }
 
-      const sparkPool = await this.sealPoolToWalrus(generateMachinePool("spark", 1));
-      const novaPool = await this.sealPoolToWalrus(generateMachinePool("nova", 1));
-      const sovereignPool = await this.sealPoolToWalrus(generateMachinePool("sovereign", 1));
+      const pools: Record<MachineId, MachinePool> = {};
+      const batchCounters: Record<MachineId, number> = {};
+      for (const m of activeMachines) {
+        pools[m.id] = await this.sealPoolToWalrus(generateMachinePool(m.id, 1, m));
+        batchCounters[m.id] = 1;
+      }
       const initialVault = await this.sealVaultToWalrus(createGrailVaultState(1));
 
       this.state = {
         version: 1,
-        pools: {
-          spark: sparkPool,
-          nova: novaPool,
-          sovereign: sovereignPool,
-        },
-        batchCounters: { spark: 1, nova: 1, sovereign: 1 },
+        pools,
+        batchCounters,
         usedTxHashes: {},
         pulls: [],
         activeVault: initialVault,
@@ -994,13 +1042,18 @@ export class SealPackStore {
   private async ensurePoolRestockedUnlocked(machineId: MachineId): Promise<MachinePool> {
     await this.ensureInitialized();
     const state = this.state!;
+    const machine = getRegisteredMachine(machineId);
+    if (!machine) throw new Error(`Unknown machine: ${machineId}`);
     const current = state.pools[machineId];
-    const hasRemaining = current.slots.some((s) => !s.opened);
-    if (hasRemaining) return current;
+    if (current && current.slots.some((s) => !s.opened)) return current;
 
-    const nextBatch = (state.batchCounters[machineId] || 1) + 1;
+    if (machine.maxBatches && current && current.batchNumber >= machine.maxBatches) {
+      throw new Error(`Machine "${machine.id}" has reached its max batch limit (${machine.maxBatches}) and is sold out.`);
+    }
+
+    const nextBatch = (state.batchCounters[machineId] || (current?.batchNumber ?? 0)) + 1;
     state.batchCounters[machineId] = nextBatch;
-    const candidate = generateMachinePool(machineId, nextBatch);
+    const candidate = generateMachinePool(machineId, nextBatch, machine);
     if (this.repo.claimNextOutboxJob) {
       const poolSealOutbox = this.stagePoolForAsyncSeal(candidate);
       state.pools[machineId] = candidate;
@@ -1029,6 +1082,8 @@ export class SealPackStore {
     return this.withMachineLock(machineId, async () => {
       await this.ensureInitialized();
       const state = this.state!;
+      const machine = getRegisteredMachine(machineId);
+      if (!machine) throw new Error(`Unknown machine: ${machineId}`);
       if (this.repo.getPoolSnapshot) {
         const dbPool = await this.repo.getPoolSnapshot(machineId);
         if (dbPool) {
@@ -1036,16 +1091,25 @@ export class SealPackStore {
           state.batchCounters[machineId] = Math.max(state.batchCounters[machineId] || 1, dbPool.batchNumber);
         }
       }
-      const current = state.pools[machineId];
+      let current = state.pools[machineId];
+      if (!current) {
+        current = await this.initializePoolForMachine(machine, 1);
+      }
       const remainingCount = current.slots.filter((s) => !s.opened).length;
       if (remainingCount >= neededSlots) {
         return { activePool: current };
       }
 
+      if (machine.maxBatches && current.batchNumber >= machine.maxBatches) {
+        throw new Error(
+          `Machine "${machine.id}" only has ${remainingCount} remaining slot(s) and reached max batches (${machine.maxBatches}).`,
+        );
+      }
+
       // M1: Prepare overflowPool WITHOUT discarding or replacing activePool's remaining slots.
       const nextBatch = (state.batchCounters[machineId] || 1) + 1;
       state.batchCounters[machineId] = nextBatch;
-      const candidate = generateMachinePool(machineId, nextBatch);
+      const candidate = generateMachinePool(machineId, nextBatch, machine);
       if (this.repo.claimNextOutboxJob) {
         const overflowPoolSealOutbox = this.stagePoolForAsyncSeal(candidate);
         return { activePool: current, overflowPool: candidate, overflowPoolSealOutbox };
@@ -1080,26 +1144,119 @@ export class SealPackStore {
     };
   }
 
-  async getMachinesSummary(): Promise<Array<{ config: MachineConfig; stats: LiveMachineStats; walrusSeal?: WalrusSealAnchor; merkleRoot: string }>> {
+  getCategoriesSummary(opts?: { includeDraft?: boolean }): CategorySummaryDTO[] {
+    return getRegisteredCategories(opts);
+  }
+
+  async getCollectionsSummary(opts?: {
+    includeDraft?: boolean;
+    includeArchived?: boolean;
+    category?: string;
+  }): Promise<CollectionMeta[]> {
+    await this.ensureInitialized();
+    return getRegisteredCollections(opts);
+  }
+
+  async getMachinesSummary(opts?: {
+    category?: string;
+    includeDraft?: boolean;
+    includeArchived?: boolean;
+  }): Promise<Array<{ config: MachineConfig; stats: LiveMachineStats; walrusSeal?: WalrusSealAnchor; merkleRoot: string }>> {
     await this.ensureInitialized();
     const state = this.state!;
-    return MACHINES.map((machine) => {
-      const pool = state.pools[machine.id];
+    const activeMachines = getRegisteredMachines(opts);
+    const out: Array<{ config: MachineConfig; stats: LiveMachineStats; walrusSeal?: WalrusSealAnchor; merkleRoot: string }> = [];
+    for (const machine of activeMachines) {
+      let pool = state.pools[machine.id];
+      if (!pool && machine.status === "ACTIVE") {
+        pool = await this.initializePoolForMachine(machine, 1);
+      }
+      if (!pool) continue;
       const rawStats = computeLiveMachineStats(machine, pool);
-      return {
+      out.push({
         config: machine,
         stats: SealPackStore.sanitizePublicMachineStats(machine, rawStats),
         walrusSeal: pool.walrusSeal,
         merkleRoot: pool.merkleRoot,
-      };
-    });
+      });
+    }
+    return out;
+  }
+
+  async getCatalogAdminSnapshot(): Promise<DynamicCatalogSnapshot & { categories: CategorySummaryDTO[]; catalogLoaded: boolean }> {
+    await this.ensureInitialized();
+    await this.refreshCatalog();
+    const snap = getLiveCatalogSnapshot();
+    return {
+      ...snap,
+      categories: getRegisteredCategories({ includeDraft: true }),
+      catalogLoaded: this.catalogLoaded,
+    };
+  }
+
+  async upsertCollectionCatalog(input: UpsertCollectionCatalogInput): Promise<{
+    collection: CollectionMeta;
+    machine: MachineConfig | null;
+    cards: CardTemplate[];
+    poolInitialized: boolean;
+    onchainSetupHint: string | null;
+  }> {
+    if (!this.repo.upsertCollectionCatalog) {
+      throw new Error("Catalog persistence is not supported by the active repository.");
+    }
+    await this.ensureInitialized();
+    const saved = await this.repo.upsertCollectionCatalog(input);
+    await this.refreshCatalog();
+
+    let poolInitialized = false;
+    let onchainSetupHint: string | null = null;
+    if (saved.machine) {
+      const registered = getRegisteredMachine(saved.machine.id) ?? saved.machine;
+      if (registered.status === "ACTIVE" && !this.state!.pools[registered.id]) {
+        await this.initializePoolForMachine(registered, 1);
+        poolInitialized = true;
+      }
+      if (registered.onchainMachineId >= 3) {
+        const priceAtomic = BigInt(Math.round(registered.packPriceUsdc * 1_000_000)).toString();
+        onchainSetupHint = `If SealPackVaultRouter is active on-chain, call setMachinePrice(${registered.onchainMachineId}, ${priceAtomic}) before live router purchases.`;
+      }
+    }
+
+    return {
+      ...saved,
+      poolInitialized,
+      onchainSetupHint,
+    };
+  }
+
+  async setMachineStatus(
+    machineId: string,
+    status: CatalogStatus,
+  ): Promise<{ machine: MachineConfig; poolInitialized: boolean }> {
+    if (!this.repo.updateMachineStatus) {
+      throw new Error("Catalog persistence is not supported by the active repository.");
+    }
+    await this.ensureInitialized();
+    const updated = await this.repo.updateMachineStatus(machineId, status);
+    if (!updated) {
+      throw new Error(`Unknown machine: ${machineId}`);
+    }
+    await this.refreshCatalog();
+    const registered = getRegisteredMachine(updated.id) ?? updated;
+    let poolInitialized = false;
+    if (registered.status === "ACTIVE" && !this.state!.pools[registered.id]) {
+      await this.initializePoolForMachine(registered, 1);
+      poolInitialized = true;
+    }
+    return { machine: registered, poolInitialized };
   }
 
   async getMachineManifest(machineId: MachineId) {
     await this.ensureInitialized();
-    const machine = MACHINE_MAP[machineId];
+    const machine = getRegisteredMachine(machineId);
     if (!machine) throw new Error(`Unknown machine: ${machineId}`);
-    const pool = this.state!.pools[machineId];
+    const pool = this.state!.pools[machine.id];
+    if (!pool) throw new Error(`Active pool not initialized for machine: ${machineId}`);
     return {
       poolId: pool.poolId,
       machineId: pool.machineId,
@@ -1132,9 +1289,10 @@ export class SealPackStore {
     }>
   > {
     await this.ensureInitialized();
-    const machine = MACHINE_MAP[machineId];
+    const machine = getRegisteredMachine(machineId);
     if (!machine) throw new Error(`Unknown machine: ${machineId}`);
-    const pool = this.state!.pools[machineId];
+    const pool = this.state!.pools[machine.id];
+    if (!pool) return [];
     const counts = new Map<string, number>();
     for (const slot of pool.slots) {
       if (!slot.opened) {
@@ -1222,8 +1380,12 @@ export class SealPackStore {
     machineStats: LiveMachineStats;
     recovered?: boolean;
   }> {
-    const machine = MACHINE_MAP[params.machineId];
+    await this.ensureInitialized();
+    const machine = getRegisteredMachine(params.machineId);
     if (!machine) throw new Error(`Unknown machine '${params.machineId}'.`);
+    if (machine.status !== "ACTIVE") {
+      throw new Error(`Machine '${machine.id}' is currently ${machine.status} and cannot be opened.`);
+    }
 
     const qtyRaw = params.quantity === undefined ? 1 : Number(params.quantity);
     if (qtyRaw !== 1 && qtyRaw !== 3 && qtyRaw !== 5) {
@@ -1237,7 +1399,6 @@ export class SealPackStore {
       "Valid EVM wallet address (0x...) is required.",
     );
 
-    await this.ensureInitialized();
     const state = this.state!;
 
     assertNoMixedFundingFlags(params.txHash, params.demoSponsored);
@@ -1261,7 +1422,7 @@ export class SealPackStore {
       try {
         payment = await this.arc.verifyInboundPayment(normalizedTx, totalPriceUsdc, cleanWallet, {
           expectedKind: VAULT_ORDER_KIND.PACK_OPEN,
-          expectedMachineId: MACHINE_ID_TO_UINT8[machine.id],
+          expectedMachineId: resolveOnchainMachineIndex(machine.id),
           expectedPackCount: quantity,
         });
         assertPaymentPayerMatches(payment, cleanWallet);
@@ -1930,7 +2091,11 @@ export class SealPackStore {
           : "ALL";
     const rawSet = typeof opts?.set === "string" ? opts.set.trim().toLowerCase() : "all";
     const setFilter: CollectionSetFilter =
-      rawSet === "spark" || rawSet === "nova" || rawSet === "sovereign" || rawSet === "daily_capsule"
+      rawSet &&
+      rawSet !== "all" &&
+      (rawSet === "daily_capsule" ||
+        Boolean(getRegisteredCollection(rawSet)) ||
+        Boolean(getRegisteredMachine(rawSet)))
         ? rawSet
         : "all";
     const rawRarity = typeof opts?.rarity === "string" ? opts.rarity.trim().toLowerCase() : "all";
@@ -2002,6 +2167,16 @@ export class SealPackStore {
       sovereign: baseItems.filter((i) => i.machineId === "sovereign").length,
       daily_capsule: baseItems.filter((i) => i.machineId === "daily_capsule").length,
     };
+    for (const item of baseItems) {
+      if (
+        item.machineId !== "spark" &&
+        item.machineId !== "nova" &&
+        item.machineId !== "sovereign" &&
+        item.machineId !== "daily_capsule"
+      ) {
+        setCounts[item.machineId] = (setCounts[item.machineId] || 0) + 1;
+      }
+    }
     const statusCounts: CollectionStatusCountsDTO = {
       all: baseItems.length,
       owned: owned.length,
@@ -2072,7 +2247,7 @@ export class SealPackStore {
     await this.ensureInitialized();
     const rawMachine = typeof params?.machineId === "string" ? params.machineId.trim().toLowerCase() : "";
     const machineId =
-      rawMachine === "spark" || rawMachine === "nova" || rawMachine === "sovereign"
+      rawMachine && getRegisteredMachine(rawMachine)
         ? (rawMachine as MachineId)
         : undefined;
     const rawWalrusNet =
@@ -2460,11 +2635,15 @@ export class SealPackStore {
     demoSponsored?: boolean;
     fillWithBot?: boolean;
   }): Promise<BattleDetailDTO> {
+    await this.ensureInitialized();
     if (!this.repo.createBattle || !this.repo.getBattleDetail) {
       throw new Error("Battle repository not available (requires Postgres).");
     }
-    const machine = MACHINE_MAP[params.machineId];
+    const machine = getRegisteredMachine(params.machineId);
     if (!machine) throw new Error(`Unknown machine '${params.machineId}'.`);
+    if (machine.status !== "ACTIVE") {
+      throw new Error(`Machine '${machine.id}' is currently ${machine.status} and unavailable for battles.`);
+    }
 
     const mode = params.mode;
     const modeMaxPlayers: Record<BattleMode, number> = { "1V1": 2, "3P": 3, "4P": 4 };
@@ -2506,7 +2685,7 @@ export class SealPackStore {
       sponsorEntityId: `battle_create:${machine.id}:${Date.now()}`,
       verifyOptions: {
         expectedKind: VAULT_ORDER_KIND.BATTLE_CREATE,
-        expectedMachineId: MACHINE_ID_TO_UINT8[machine.id],
+        expectedMachineId: resolveOnchainMachineIndex(machine.id),
         expectedPackCount: packsPerPlayer,
       },
     });
@@ -2884,11 +3063,15 @@ export class SealPackStore {
     txHash?: string;
     demoSponsored?: boolean;
   }): Promise<GiftPackDTO> {
+    await this.ensureInitialized();
     if (!this.repo.createGiftPack || !this.repo.getGiftDetail) {
       throw new Error("Gift repository not available (requires Postgres).");
     }
-    const machine = MACHINE_MAP[params.machineId];
+    const machine = getRegisteredMachine(params.machineId);
     if (!machine) throw new Error(`Unknown machine '${params.machineId}'.`);
+    if (machine.status !== "ACTIVE") {
+      throw new Error(`Machine '${machine.id}' is currently ${machine.status} and unavailable for gifts.`);
+    }
 
     const rawQuantity = params.quantity === undefined ? 1 : Number(params.quantity);
     if (rawQuantity !== 1 && rawQuantity !== 3 && rawQuantity !== 5) {
@@ -2919,7 +3102,7 @@ export class SealPackStore {
       sponsorEntityId: `gift:${machine.id}:${Date.now()}`,
       verifyOptions: {
         expectedKind: VAULT_ORDER_KIND.GIFT_PACK,
-        expectedMachineId: MACHINE_ID_TO_UINT8[machine.id],
+        expectedMachineId: resolveOnchainMachineIndex(machine.id),
         expectedPackCount: quantity,
         expectedRecipient: recipientWallet,
       },

@@ -17,6 +17,7 @@
     "@mysten/seal": "1.5.2",
     "@mysten/sui": "2.38.0",
     "@mysten/walrus": "1.2.37",
+    "@vercel/blob": "^2.9.0",
     "cors": "^2.8.5",
     "express": "^4.21.2",
     "pg": "^8.23.1",

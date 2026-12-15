@@ -20,6 +20,7 @@ import { applyPaginationIndexesMigration } from "./016_pagination_indexes.js";
 import { applyOutboxPoolSealAndLanesMigration } from "./017_outbox_pool_seal_and_lanes.js";
 import { applySecurityAuditRound3HardeningMigration } from "./018_security_audit_round3_hardening.js";
 import { applyCardImageUrlMigration } from "./019_card_image_url.js";
+import { applyDynamicCatalogMigration } from "./020_dynamic_catalog.js";
 
 const DDL_ADVISORY_LOCK_KEY = 904200201;
 
@@ -53,9 +54,9 @@ export async function withDdlTx<T>(pool: Pool, fn: (client: PoolClient) => Promi
 export async function ensureSchemaAndSeedFast(pool: Pool): Promise<void> {
   try {
     const check = await pool.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010', '011', '012', '013', '013_seed', '014', '014_seed', '015', '016', '017', '018', '019')`,
+      `SELECT COUNT(*)::int AS cnt FROM sealpack_schema_migrations WHERE version IN ('001', '002', '002_seed', '003', '003_seed', '004', '004_seed', '005', '006', '007', '008', '009', '010', '011', '012', '013', '013_seed', '014', '014_seed', '015', '016', '017', '018', '019', '020')`,
     );
-    if ((check.rows[0]?.cnt ?? 0) >= 24) {
+    if ((check.rows[0]?.cnt ?? 0) >= 25) {
       return;
     }
   } catch {
@@ -92,6 +93,7 @@ export async function runSchemaAndSeedMigrations(pool: Pool): Promise<void> {
     if (!applied.has("017")) await applyOutboxPoolSealAndLanesMigration(client);
     if (!applied.has("018")) await applySecurityAuditRound3HardeningMigration(client);
     if (!applied.has("019")) await applyCardImageUrlMigration(client);
+    if (!applied.has("020")) await applyDynamicCatalogMigration(client);
 
     await applyP0Seed(client);
     await client.query(

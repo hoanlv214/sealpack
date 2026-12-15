@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { MACHINE_MAP, type CardTemplate, type MachineConfig, type MachineId, type RarityTier } from "../catalog/cards.js";
+import { type CardTemplate, type MachineConfig, type MachineId, type RarityTier } from "../catalog/cards.js";
+import { getRegisteredMachine } from "../catalog/registry.js";
 import { getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import { canonicalJson, roundUsdc, selectVerifiableSlot, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
 import type { ArcPaymentProof } from "../services/arcUsdc.js";
@@ -209,7 +210,8 @@ export async function claimGiftPackSql(
   let currentPool: MachinePool = workingPool;
   let rolledOverToOverflow = false;
 
-  const machine: MachineConfig = MACHINE_MAP[gift.machine_id];
+  const machine: MachineConfig | undefined = getRegisteredMachine(gift.machine_id);
+  if (!machine) throw new Error(`Unknown machine "${gift.machine_id}" for gift ${params.giftId}.`);
   const now = new Date().toISOString();
   const buybackExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
   const drawn: Array<{

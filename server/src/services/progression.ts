@@ -1,5 +1,6 @@
-import type { RarityTier } from "../catalog/cards.js";
+import type { CollectionMeta, RarityTier } from "../catalog/cards.js";
 import { MACHINES, P0_COLLECTIONS } from "../catalog/cards.js";
+import { getRegisteredCollections } from "../catalog/registry.js";
 
 export const COLLECTION_SCORE_VERSION = "v1" as const;
 
@@ -67,7 +68,17 @@ export function computeCardIndividualScoreV1(rarity: RarityTier, isExtraDuplicat
  * - Up to 3 extra owned copies of the same card_definition_id award 20% rarity points each (4th+ duplicate adds 0).
  * - Standard collections (countsTowardSetMilestones = true) award +50/+125/+250/+500 at 25%/50%/75%/100% unique set completion.
  */
-export function computeCollectionScoreV1(instances: OwnedCardForScore[]): CollectionScoreBreakdown {
+export function computeCollectionScoreV1(
+  instances: OwnedCardForScore[],
+  collectionsOverride?: CollectionMeta[],
+): CollectionScoreBreakdown {
+  const collections =
+    collectionsOverride && collectionsOverride.length > 0
+      ? collectionsOverride
+      : getRegisteredCollections({ includeDraft: true, includeArchived: true });
+  const scoreEligibleIds = new Set<string>(
+    collections.filter((c) => c.countsTowardCollectionScore).map((c) => c.collectionId),
+  );
   const owned = instances.filter((c) => c.ownershipState === "OWNED");
 
   const countsByCardDef = new Map<string, { collectionId: string; rarity: RarityTier; count: number }>();
@@ -90,7 +101,7 @@ export function computeCollectionScoreV1(instances: OwnedCardForScore[]): Collec
   const copiesByCollection = new Map<string, number>();
 
   for (const [cardDefId, info] of countsByCardDef.entries()) {
-    if (SCORE_ELIGIBLE_COLLECTION_IDS.has(info.collectionId)) {
+    if (scoreEligibleIds.has(info.collectionId)) {
       const basePts = RARITY_SCORE_POINTS[info.rarity] || 0;
       uniqueCardPoints += basePts;
 
@@ -108,7 +119,7 @@ export function computeCollectionScoreV1(instances: OwnedCardForScore[]): Collec
   }
 
   let setMilestonePoints = 0;
-  const sets: SetScoreBreakdown[] = P0_COLLECTIONS.map((col) => {
+  const sets: SetScoreBreakdown[] = collections.map((col) => {
     const uniqueOwned = uniqueByCollection.get(col.collectionId)?.size || 0;
     const totalOwnedCopies = copiesByCollection.get(col.collectionId) || 0;
     const completionPct = col.totalCards > 0 ? Math.round((uniqueOwned / col.totalCards) * 1000) / 10 : 0;

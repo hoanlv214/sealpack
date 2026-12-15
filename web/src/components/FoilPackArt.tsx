@@ -25,7 +25,7 @@ export interface PackVisualTheme {
   label: string;
 }
 
-export const PACK_VISUALS: Record<MachineId, PackVisualTheme> = {
+export const PACK_VISUALS: Record<string, PackVisualTheme> = {
   spark: {
     art: "/packs/spark.jpg",
     shellBg: "linear-gradient(150deg, #063834 0%, #072226 54%, #040d10 100%)",
@@ -63,6 +63,35 @@ export const PACK_VISUALS: Record<MachineId, PackVisualTheme> = {
     label: "SOVEREIGN",
   },
 };
+
+export function resolvePackVisual(
+  machineId: string,
+  packConfig?: Partial<MachineSummary["config"]>,
+): PackVisualTheme {
+  const preset = PACK_VISUALS[machineId];
+  const custom = packConfig?.packVisual;
+  if (preset && !custom && !packConfig?.packArtUrl) {
+    return preset;
+  }
+  const accent = custom?.accent || packConfig?.accentHex || preset?.accent || "#C7F284";
+  const label =
+    custom?.label ||
+    (packConfig?.name ? packConfig.name.replace(/\s+pack$/i, "").toUpperCase() : preset?.label || machineId.toUpperCase());
+  const art = custom?.artUrl || packConfig?.packArtUrl || preset?.art || "/packs/spark.jpg";
+  return {
+    art,
+    shellBg: custom?.shellBg || preset?.shellBg || `linear-gradient(150deg, ${accent}33 0%, #0b141c 56%, #05080b 100%)`,
+    crimpBg: custom?.crimpBg || preset?.crimpBg || `linear-gradient(180deg, #ffffff 0%, ${accent} 38%, #0c1720 88%)`,
+    accent,
+    secondary: custom?.secondary || preset?.secondary || "#e2f8ff",
+    glow: custom?.glow || preset?.glow || accent,
+    deep: custom?.deep || preset?.deep || "#0b141c",
+    titleGradient:
+      custom?.titleGradient || preset?.titleGradient || `linear-gradient(180deg, #ffffff 12%, ${accent} 78%)`,
+    sparkHue: custom?.sparkHue ?? preset?.sparkHue ?? 168,
+    label,
+  };
+}
 
 /* ---------------------------------------------------------------------------
  * Tall angular foil booster silhouette (exact 2.25:1 height:width):
@@ -199,17 +228,17 @@ export function PackFace({
 }) {
   const isThumb = size === "thumb";
   const isRip = size === "rip";
-  const isSovereign = machineId === "sovereign";
+  const isLongLabel = vis.label.length > 7;
 
   const titleSize = isThumb
-    ? isSovereign
+    ? isLongLabel
       ? "text-[7.5px]"
       : "text-[9px]"
     : isRip
-      ? isSovereign
+      ? isLongLabel
         ? "text-[17.5px]"
         : "text-[22px]"
-      : isSovereign
+      : isLongLabel
         ? "text-[15.5px]"
         : "text-[20px]";
   const specSize = isRip ? "text-[7.5px]" : "text-[6.5px]";
@@ -445,6 +474,7 @@ export function PackFace({
  */
 export function ProgressiveTearPack({
   machineId,
+  packConfig,
   priceUsdc,
   quantity = 1,
   widthPx,
@@ -461,6 +491,7 @@ export function ProgressiveTearPack({
   sparkRef,
 }: {
   machineId: MachineId;
+  packConfig?: Partial<MachineSummary["config"]>;
   priceUsdc: number;
   quantity?: number;
   widthPx: number;
@@ -476,7 +507,7 @@ export function ProgressiveTearPack({
   mouthRef: RefObject<HTMLDivElement>;
   sparkRef: RefObject<HTMLDivElement>;
 }) {
-  const vis = PACK_VISUALS[machineId] || PACK_VISUALS.spark;
+  const vis = resolvePackVisual(machineId, packConfig);
   const stripH = sealPx + widthPx * 0.04;
   const sparkSize = Math.max(6, widthPx * 0.07);
   const faceScale = widthPx / FACE_DESIGN_W;
@@ -592,6 +623,7 @@ export function ProgressiveTearPack({
 
 export function FoilPackArt({
   machineId,
+  packConfig,
   priceUsdc,
   quantity = 1,
   size = "stage",
@@ -601,6 +633,7 @@ export function FoilPackArt({
   className,
 }: {
   machineId: MachineId;
+  packConfig?: Partial<MachineSummary["config"]>;
   priceUsdc: number;
   quantity?: number;
   size?: "thumb" | "stage" | "rip";
@@ -610,7 +643,7 @@ export function FoilPackArt({
   state?: PackState;
   className?: string;
 }) {
-  const vis = PACK_VISUALS[machineId] || PACK_VISUALS.spark;
+  const vis = resolvePackVisual(machineId, packConfig);
   const resolvedState: PackState = state ?? (tearing ? "tear" : "idle");
   const isThumb = size === "thumb";
   const isRip = size === "rip";

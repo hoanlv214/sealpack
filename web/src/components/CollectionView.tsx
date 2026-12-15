@@ -7,6 +7,7 @@ import {
   type BinderResponse,
   type CollectionSetCounts,
   type CollectionStatusCounts,
+  type MachineSummary,
   type PaginationMeta,
   type ProgressionResponse,
   type PullRecord,
@@ -23,6 +24,7 @@ import { friendlyError } from "../utils/errors";
 interface CollectionViewProps {
   walletAddress: string;
   items: PullRecord[];
+  machines?: MachineSummary[];
   loading?: boolean;
   totalOwned: number;
   totalFmv: number;
@@ -43,6 +45,7 @@ interface CollectionViewProps {
 export function CollectionView({
   walletAddress,
   items,
+  machines = [],
   loading = false,
   totalOwned,
   totalFmv,
@@ -66,7 +69,7 @@ export function CollectionView({
     setInternalSubTab(next);
   };
   const [filter, setFilter] = useState<"ALL" | "OWNED" | "BOUGHT_BACK">("ALL");
-  const [setFilterId, setSetFilterId] = useState<"all" | "spark" | "nova" | "sovereign" | "daily_capsule">("all");
+  const [setFilterId, setSetFilterId] = useState<string>("all");
   const [rarityFilter, setRarityFilter] = useState<"all" | PullRecord["card"]["rarity"]>("all");
   const [sortBy, setSortBy] = useState<"newest" | "fmv-desc" | "fmv-asc">("newest");
   const [page, setPage] = useState(1);
@@ -179,13 +182,31 @@ export function CollectionView({
 
   const equippedFrameClass = progression?.equippedFrame?.cssClass || null;
 
-  const SET_TABS = [
+  const dynamicSetTabs: Array<{ id: string; label: string }> = [
     { id: "all", label: "All Sets" },
-    { id: "spark", label: "Spark · Cyber Relics" },
-    { id: "nova", label: "Nova · Mecha Guardians" },
-    { id: "sovereign", label: "Sovereign · Grails" },
-    { id: "daily_capsule", label: "Daily Capsule" },
-  ] as const;
+    ...(machines.length > 0
+      ? machines.map((m) => ({
+          id: m.config.id,
+          label: `${m.config.name.replace(/\s+pack$/i, "")} · ${m.config.theme}`,
+        }))
+      : [
+          { id: "spark", label: "Spark · Cyber Relics" },
+          { id: "nova", label: "Nova · Mecha Guardians" },
+          { id: "sovereign", label: "Sovereign · Grails" },
+        ]),
+  ];
+  for (const col of binder?.collections || []) {
+    if (
+      col.collectionId !== "grail_vault" &&
+      !dynamicSetTabs.some((t) => t.id === col.collectionId)
+    ) {
+      dynamicSetTabs.push({ id: col.collectionId, label: col.name });
+    }
+  }
+  if (!dynamicSetTabs.some((t) => t.id === "daily_capsule")) {
+    dynamicSetTabs.push({ id: "daily_capsule", label: "Daily Capsule" });
+  }
+  const SET_TABS = dynamicSetTabs;
   const RARITY_TABS = ["all", "common", "uncommon", "rare", "epic", "mythic"] as const;
 
   const fallbackVisible = items
@@ -204,8 +225,8 @@ export function CollectionView({
   const displayAllCount = summaryTotals?.totalItems ?? statusCounts?.all ?? items.length;
   const displayFmv = summaryTotals?.totalFmv ?? totalFmv;
   const displayBuyback = summaryTotals?.totalBuyback ?? totalBuyback;
-  const countBySet = (id: "all" | "spark" | "nova" | "sovereign" | "daily_capsule") =>
-    setCounts ? setCounts[id] : items.filter((i) => id === "all" || i.machineId === id).length;
+  const countBySet = (id: string) =>
+    setCounts ? (setCounts[id] ?? 0) : items.filter((i) => id === "all" || i.machineId === id).length;
 
   const triggerBuyback = async (pullId: string) => {
     setBusyId(pullId);

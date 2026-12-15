@@ -420,7 +420,8 @@ export function useSealPackWallet() {
 
   const openPackViaRouter = useCallback(
     async (params: {
-      machineId: "spark" | "nova" | "sovereign";
+      machineId: string;
+      onchainMachineId?: number;
       packCount: 1 | 3 | 5;
       poolId: string;
       walrusCommitHash?: string | null;
@@ -430,7 +431,7 @@ export function useSealPackWallet() {
       sendNativeRouterTx({
         functionName: "openPack",
         args: [
-          machineIdToIndex(params.machineId),
+          machineIdToIndex(params.machineId, params.onchainMachineId),
           params.packCount,
           toBytes32Anchor(params.poolId),
           toBytes32Anchor(params.walrusCommitHash || params.poolId),
@@ -463,7 +464,8 @@ export function useSealPackWallet() {
   const createBattleViaRouter = useCallback(
     async (params: {
       battleRef: string;
-      machineId: "spark" | "nova" | "sovereign";
+      machineId: string;
+      onchainMachineId?: number;
       packCount: 1 | 3 | 5;
       entryCostUsdc: number;
       fallbackTreasury: string;
@@ -472,7 +474,7 @@ export function useSealPackWallet() {
         functionName: "createBattle",
         args: [
           toBytes32Anchor(params.battleRef),
-          machineIdToIndex(params.machineId),
+          machineIdToIndex(params.machineId, params.onchainMachineId),
           params.packCount,
         ],
         amountUsdc: params.entryCostUsdc,
@@ -500,7 +502,8 @@ export function useSealPackWallet() {
     async (params: {
       giftRef: string;
       recipient: string;
-      machineId: "spark" | "nova" | "sovereign";
+      machineId: string;
+      onchainMachineId?: number;
       packCount: 1 | 3 | 5;
       totalCostUsdc: number;
       fallbackTreasury: string;
@@ -510,7 +513,7 @@ export function useSealPackWallet() {
         args: [
           toBytes32Anchor(params.giftRef),
           params.recipient as `0x${string}`,
-          machineIdToIndex(params.machineId),
+          machineIdToIndex(params.machineId, params.onchainMachineId),
           params.packCount,
         ],
         amountUsdc: params.totalCostUsdc,

@@ -1,7 +1,7 @@
 import { apiUrl, getActiveNetworkId } from "../config/networkConfig";
 import { getStoredAuthSession } from "./api";
 
-export type ScoutMachineId = "spark" | "nova" | "sovereign";
+export type ScoutMachineId = string;
 
 export interface ScoutContext {
   tab?: string;

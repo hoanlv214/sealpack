@@ -999,10 +999,16 @@ export async function getBinderDataSql(
       collection_id: string;
       name: string;
       subtitle: string;
+      category?: string | null;
+      category_label?: string | null;
+      banner_url?: string | null;
+      status?: string | null;
+      combat_faction?: string | null;
       counts_toward_set_milestones: boolean;
+      counts_toward_collection_score?: boolean | null;
       total_cards: number;
       sort_order: number;
-    }>(`SELECT * FROM sealpack_collections ORDER BY sort_order ASC`),
+    }>(`SELECT * FROM sealpack_collections ORDER BY sort_order ASC, collection_id ASC`),
     pool.query<{
       card_definition_id: string;
       collection_id: string;
@@ -1045,6 +1051,27 @@ export async function getBinderDataSql(
   const ownedInstances = instRes.rows.filter(
     (r) => r.current_owner_wallet === walletLower && r.ownership_state === "OWNED",
   );
+  const collectionOverrides = colsRes.rows.map((col) => ({
+    collectionId: col.collection_id,
+    name: col.name,
+    subtitle: col.subtitle,
+    category: col.category || "core",
+    categoryLabel: col.category_label || col.category || "Core Series",
+    bannerUrl: col.banner_url ?? null,
+    status: (col.status === "DRAFT" || col.status === "SOLD_OUT" || col.status === "ARCHIVED"
+      ? col.status
+      : "ACTIVE") as "DRAFT" | "ACTIVE" | "SOLD_OUT" | "ARCHIVED",
+    combatFaction: (col.combat_faction === "nova" || col.combat_faction === "sovereign"
+      ? col.combat_faction
+      : "spark") as "spark" | "nova" | "sovereign",
+    countsTowardSetMilestones: Boolean(col.counts_toward_set_milestones),
+    countsTowardCollectionScore:
+      col.counts_toward_collection_score !== null && col.counts_toward_collection_score !== undefined
+        ? Boolean(col.counts_toward_collection_score)
+        : col.collection_id !== "daily_capsule",
+    totalCards: Number(col.total_cards || 1),
+    sortOrder: Number(col.sort_order || 0),
+  }));
   const score = computeCollectionScoreV1(
     ownedInstances.map((r) => ({
       collectionId: r.collection_id,
@@ -1052,6 +1079,7 @@ export async function getBinderDataSql(
       rarity: r.rarity,
       ownershipState: r.ownership_state,
     })),
+    collectionOverrides,
   );
   const scoreSetMap = new Map(score.sets.map((s) => [s.collectionId, s]));
 
@@ -1103,7 +1131,17 @@ export async function getBinderDataSql(
       collectionId: col.collection_id,
       name: col.name,
       subtitle: col.subtitle,
+      category: col.category || "core",
+      categoryLabel: col.category_label || col.category || "Core Series",
+      bannerUrl: col.banner_url ?? null,
+      status: (col.status === "DRAFT" || col.status === "SOLD_OUT" || col.status === "ARCHIVED"
+        ? col.status
+        : "ACTIVE") as "DRAFT" | "ACTIVE" | "SOLD_OUT" | "ARCHIVED",
       countsTowardSetMilestones: col.counts_toward_set_milestones,
+      countsTowardCollectionScore:
+        col.counts_toward_collection_score !== null && col.counts_toward_collection_score !== undefined
+          ? Boolean(col.counts_toward_collection_score)
+          : col.collection_id !== "daily_capsule",
       totalCards: col.total_cards,
       uniqueOwned: setBreak?.uniqueOwned ?? 0,
       uniqueHistorical,
@@ -1469,17 +1507,13 @@ export async function getWalletCollectionPagedSql(
   const limitParam = `$${filterArgs.length + 1}`;
   const offsetParam = `$${filterArgs.length + 2}`;
 
-  const [summaryRes, filteredCountRes, pageRes] = await Promise.all([
+  const [summaryRes, setCountsRes, filteredCountRes, pageRes] = await Promise.all([
     pool.query<{
       total_items: number;
       total_owned: number;
       total_bought_back: number;
       total_portfolio_fmv_usdc: string | null;
       total_buyback_value_usdc: string | null;
-      count_spark: number;
-      count_nova: number;
-      count_sovereign: number;
-      count_daily_capsule: number;
     }>(
       `
       SELECT
@@ -1497,14 +1531,20 @@ export async function getWalletCollectionPagedSql(
                   AND ci.buyback_value_usdc > 0
               ), 0)::text`
             : `'0'::text`
-        } AS total_buyback_value_usdc,
-        COUNT(*) FILTER (WHERE ci.machine_id = 'spark')::int AS count_spark,
-        COUNT(*) FILTER (WHERE ci.machine_id = 'nova')::int AS count_nova,
-        COUNT(*) FILTER (WHERE ci.machine_id = 'sovereign')::int AS count_sovereign,
-        COUNT(*) FILTER (WHERE ci.machine_id = 'daily_capsule')::int AS count_daily_capsule
+        } AS total_buyback_value_usdc
       FROM sealpack_card_instances ci
       JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
       WHERE ${baseScopeSql}
+      `,
+      [walletLower],
+    ),
+    pool.query<{ machine_id: string; cnt: number }>(
+      `
+      SELECT ci.machine_id, COUNT(*)::int AS cnt
+      FROM sealpack_card_instances ci
+      JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
+      WHERE ${baseScopeSql}
+      GROUP BY ci.machine_id
       `,
       [walletLower],
     ),
@@ -1544,6 +1584,19 @@ export async function getWalletCollectionPagedSql(
   const totalOwned = Number(s?.total_owned ?? 0);
   const totalBoughtBack = includeHistorical ? Number(s?.total_bought_back ?? 0) : 0;
 
+  const setCounts: CollectionSetCountsDTO = {
+    all: totalItems,
+    spark: 0,
+    nova: 0,
+    sovereign: 0,
+    daily_capsule: 0,
+  };
+  for (const row of setCountsRes.rows) {
+    if (row.machine_id) {
+      setCounts[row.machine_id] = Number(row.cnt ?? 0);
+    }
+  }
+
   return {
     wallet: walletLower,
     totalOwned,
@@ -1552,13 +1605,7 @@ export async function getWalletCollectionPagedSql(
     totalBuybackValueUsdc: includeHistorical
       ? roundUsdc(Number(s?.total_buyback_value_usdc ?? 0), 4)
       : 0,
-    setCounts: {
-      all: totalItems,
-      spark: Number(s?.count_spark ?? 0),
-      nova: Number(s?.count_nova ?? 0),
-      sovereign: Number(s?.count_sovereign ?? 0),
-      daily_capsule: Number(s?.count_daily_capsule ?? 0),
-    },
+    setCounts,
     statusCounts: {
       all: totalItems,
       owned: totalOwned,

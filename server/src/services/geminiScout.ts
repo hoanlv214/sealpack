@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import type { MachineId } from "../catalog/cards.js";
+import { getRegisteredMachine } from "../catalog/registry.js";
 import { CONFIG, resolveGeminiModel } from "../config.js";
 import {
   computeMachineEvReport,
@@ -81,14 +82,13 @@ export const SCOUT_TOOLS = [
     type: "function" as const,
     name: "get_live_pack_odds_and_ev",
     description:
-      "Compute live deterministic pool Expected Value (EV), EV-to-pack-price ratio, pool temperature (HOT/NEUTRAL/COOLED), break-even hit probability, remaining rarity odds, chase cards, and Walrus seal metadata for one or all machines (spark, nova, sovereign).",
+      "Compute live deterministic pool Expected Value (EV), EV-to-pack-price ratio, pool temperature (HOT/NEUTRAL/COOLED), break-even hit probability, remaining rarity odds, chase cards, and Walrus seal metadata for one or all active pack machines.",
     parameters: {
       type: "object",
       properties: {
         machineId: {
           type: "string",
-          enum: ["spark", "nova", "sovereign"],
-          description: "Optional machine ID to inspect. Omit to compare all three machines.",
+          description: "Optional machine ID slug to inspect (e.g. spark, nova, sovereign, or any active collection machine). Omit to compare all active machines.",
         },
       },
       required: [] as string[],
@@ -279,7 +279,7 @@ export class GeminiScoutService {
         case "get_live_pack_odds_and_ev": {
           const rawMachine = args.machineId ? String(args.machineId).trim().toLowerCase() : undefined;
           const machineId =
-            rawMachine === "spark" || rawMachine === "nova" || rawMachine === "sovereign"
+            rawMachine && getRegisteredMachine(rawMachine)
               ? (rawMachine as MachineId)
               : undefined;
           out = await computeMachineEvReport(this.store, machineId);

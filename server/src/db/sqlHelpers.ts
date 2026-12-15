@@ -25,10 +25,7 @@ export function buildCardTemplateFromRow(row: {
   image_url?: string | null;
   pool_copies: number;
 }): CardTemplate {
-  const machineId: CardMachineId =
-    row.machine_id === "nova" || row.machine_id === "sovereign" || row.machine_id === "daily_capsule"
-      ? row.machine_id
-      : "spark";
+  const machineId: CardMachineId = row.machine_id?.trim() || "spark";
   const imageUrl = row.image_url && row.image_url.trim() ? row.image_url.trim() : undefined;
   return {
     id: row.card_definition_id,
