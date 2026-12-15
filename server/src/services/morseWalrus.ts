@@ -42,9 +42,77 @@ export interface MorseStatus {
   liveReady: boolean;
 }
 
+export const WALRUS_MAINNET_PUBLICATION_ID =
+  "0x4f2e35dbf5cfad86f4be9b8135237a067a8be1b8eb8b1b0c743561f5acbcafdc";
+export const WALRUS_TESTNET_PUBLICATION_ID =
+  "0x8079f1410895dbda1362ae01ddd97527617d8e43144cd013e90c9b029d813286";
+
+export interface WalrusProofVerifyContext {
+  publicationId?: string | null;
+  publicationSlug?: string | null;
+  walrusUrl?: string | null;
+  suiTxUrl?: string | null;
+  blobId?: string | null;
+  suiTxDigest?: string | null;
+  network?: NetworkId | null;
+}
+
+/**
+ * Returns true if an anchor comes from synthetic dev/test fixtures rather than a real Sui publication.
+ */
+export function isMockWalrusAnchor(ctx?: WalrusProofVerifyContext | null): boolean {
+  if (!ctx) return false;
+  const pub = (ctx.publicationId || "").trim();
+  if (pub) {
+    if (pub.toLowerCase() === "0xmockpub" || !/^0x[0-9a-fA-F]{64}$/.test(pub)) {
+      return true;
+    }
+  }
+  const blobId = (ctx.blobId || "").trim().toLowerCase();
+  if (blobId.startsWith("blob-gate-") || blobId.startsWith("blob-mock-")) {
+    return true;
+  }
+  const suiTxDigest = (ctx.suiTxDigest || "").trim().toLowerCase();
+  if (suiTxDigest.startsWith("suitx-") || suiTxDigest.startsWith("sui-mock-")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Infers whether a Walrus/Morse anchor was written to Sui/Walrus Mainnet or Testnet.
+ */
+export function inferWalrusAnchorNetwork(
+  ctx?: WalrusProofVerifyContext | null,
+  fallback: NetworkId = "testnet",
+): NetworkId {
+  if (ctx?.network === "mainnet" || ctx?.network === "testnet") {
+    return ctx.network;
+  }
+  const pubLower = (ctx?.publicationId || "").trim().toLowerCase();
+  if (pubLower === WALRUS_MAINNET_PUBLICATION_ID) return "mainnet";
+  if (pubLower === WALRUS_TESTNET_PUBLICATION_ID) return "testnet";
+
+  const walrusUrl = (ctx?.walrusUrl || "").toLowerCase();
+  if (walrusUrl.includes("walrus-mainnet")) return "mainnet";
+  if (walrusUrl.includes("walrus-testnet")) return "testnet";
+
+  const suiTxUrl = (ctx?.suiTxUrl || "").toLowerCase();
+  if (suiTxUrl.includes("/mainnet/")) return "mainnet";
+  if (suiTxUrl.includes("/testnet/")) return "testnet";
+
+  const slug = (ctx?.publicationSlug || "").trim().toLowerCase();
+  if (slug.includes("mainnet")) return "mainnet";
+  if (slug === "sealpack-gacha-vault") return "testnet";
+
+  return fallback;
+}
+
 export interface WalrusReadVerification {
   verified: boolean;
   source: string;
+  walrusNetwork?: NetworkId;
+  publicationId?: string | null;
   bytesLength: number;
   actualSha256: string | null;
   expectedSha256: string;
@@ -66,7 +134,12 @@ export interface IMorseWalrusService {
   sealEntry(collection: string, entryName: string, payload: unknown): Promise<WalrusSealAnchor>;
   revealEntryDirect(collection: string, entryId: number, payload: unknown): Promise<WalrusSealAnchor>;
   publishPublicEntry(collection: string, entryName: string, payload: unknown): Promise<WalrusSealAnchor>;
-  verifyEntryLive(collection: string, entryId: number | null, expectedSha256: string): Promise<WalrusReadVerification>;
+  verifyEntryLive(
+    collection: string,
+    entryId: number | null,
+    expectedSha256: string,
+    context?: WalrusProofVerifyContext,
+  ): Promise<WalrusReadVerification>;
 }
 
 function buildCliCmd(network: NetworkId, pubId: string, collection: string, entryId: number): string {
@@ -139,6 +212,24 @@ export class MorseWalrusService implements IMorseWalrusService {
 
   private makeClient(rpcUrl: string): SuiGrpcClient {
     return new SuiGrpcClient({ network: this.netCfg.morse.network, baseUrl: rpcUrl });
+  }
+
+  private resolveCfgForNetwork(targetNetwork: NetworkId) {
+    if (targetNetwork === this.netCfg.morse.network) {
+      const { cfg, rpcUrl } = this.resolveCfg();
+      return { cfg, rpcUrl };
+    }
+    const cfg = morseConfig({ network: targetNetwork });
+    const envRpc =
+      targetNetwork === "mainnet"
+        ? process.env.MORSE_MAINNET_SUI_RPC_URL
+        : process.env.MORSE_TESTNET_SUI_RPC_URL;
+    const rpcUrl = (envRpc || "").trim() || cfg.rpcUrl;
+    return { cfg, rpcUrl };
+  }
+
+  private makeClientForNetwork(network: NetworkId, rpcUrl: string): SuiGrpcClient {
+    return new SuiGrpcClient({ network, baseUrl: rpcUrl });
   }
 
   private loadKeypair(): Ed25519Keypair | null {
@@ -611,6 +702,7 @@ export class MorseWalrusService implements IMorseWalrusService {
     collection: string,
     entryId: number | null,
     expectedSha256: string,
+    context?: WalrusProofVerifyContext,
   ): Promise<WalrusReadVerification> {
     if (entryId === null || entryId < 0) {
       return {
@@ -625,22 +717,11 @@ export class MorseWalrusService implements IMorseWalrusService {
       };
     }
 
-    const cacheKey = `${collection}:${entryId}:${expectedSha256}`;
-    const cached = this.verifyCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.value;
-    }
-
-    const { cfg, rpcUrl } = this.resolveCfg();
-    const client = this.makeClient(rpcUrl);
-    if (!this.cachedPubId && this.netCfg.morse.privateKey) {
-      const kp = this.loadKeypair();
-      if (kp) await this.discoverIds(client, cfg, kp.toSuiAddress()).catch(() => {});
-    }
-    if (!this.cachedPubId) {
+    if (isMockWalrusAnchor(context)) {
       return {
         verified: false,
-        source: "publication_unavailable",
+        source: "mock_test_anchor",
+        publicationId: context?.publicationId || null,
         bytesLength: 0,
         actualSha256: null,
         expectedSha256,
@@ -650,9 +731,74 @@ export class MorseWalrusService implements IMorseWalrusService {
       };
     }
 
-    const publicationId = toPublicationId(this.cachedPubId);
+    const targetNetwork = inferWalrusAnchorNetwork(context, this.netCfg.morse.network);
+    const { cfg, rpcUrl } = this.resolveCfgForNetwork(targetNetwork);
+    const client = this.makeClientForNetwork(targetNetwork, rpcUrl);
+
+    const rawExplicitPub = (context?.publicationId || "").trim();
+    const explicitPubId = /^0x[0-9a-fA-F]{64}$/.test(rawExplicitPub) ? rawExplicitPub : "";
+    let targetPubId = explicitPubId;
+
+    if (!targetPubId) {
+      if (targetNetwork === this.netCfg.morse.network) {
+        if (!this.cachedPubId && this.netCfg.morse.privateKey) {
+          const kp = this.loadKeypair();
+          if (kp) await this.discoverIds(client, cfg, kp.toSuiAddress()).catch(() => {});
+        }
+        targetPubId = this.cachedPubId;
+      } else {
+        targetPubId =
+          targetNetwork === "mainnet" ? WALRUS_MAINNET_PUBLICATION_ID : WALRUS_TESTNET_PUBLICATION_ID;
+      }
+    }
+
+    if (!targetPubId) {
+      return {
+        verified: false,
+        source: "publication_unavailable",
+        walrusNetwork: targetNetwork,
+        publicationId: null,
+        bytesLength: 0,
+        actualSha256: null,
+        expectedSha256,
+        sha256Match: false,
+        encrypted: false,
+        payload: null,
+      };
+    }
+
+    const cacheKey = `${targetNetwork}:${targetPubId}:${collection}:${entryId}:${expectedSha256}`;
+    const cached = this.verifyCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+
+    const publicationId = toPublicationId(targetPubId);
+    const cliVerifyCommand = buildCliCmd(targetNetwork, publicationId, collection, entryId);
     const reader = RpcPublicationReader.fromMorseConfig(cfg, client);
-    const entry = await reader.getEntry(publicationId, collection, entryId);
+    let entry: Awaited<ReturnType<typeof reader.getEntry>>;
+    try {
+      entry = await reader.getEntry(publicationId, collection, entryId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/entry not found|not found|does not exist/i.test(msg)) {
+        return {
+          verified: false,
+          source: "entry_not_found",
+          walrusNetwork: targetNetwork,
+          publicationId,
+          bytesLength: 0,
+          actualSha256: null,
+          expectedSha256,
+          sha256Match: false,
+          encrypted: false,
+          payload: null,
+          cliVerifyCommand,
+        };
+      }
+      throw err;
+    }
+
     const targetIdx = entry.publicHead ?? entry.draftHead;
     if (targetIdx === null || targetIdx === undefined) {
       throw new Error(`Entry ${entryId} has no revisions.`);
@@ -662,13 +808,15 @@ export class MorseWalrusService implements IMorseWalrusService {
       return {
         verified: false,
         source: "sui_metadata_only",
+        walrusNetwork: targetNetwork,
+        publicationId,
         bytesLength: 0,
         actualSha256: null,
         expectedSha256,
         sha256Match: false,
         encrypted: true,
         payload: null,
-        cliVerifyCommand: buildCliCmd(this.netCfg.morse.network, publicationId, collection, entryId),
+        cliVerifyCommand,
       };
     }
 
@@ -685,9 +833,25 @@ export class MorseWalrusService implements IMorseWalrusService {
         }),
       ]);
     } catch {
-      const directReader = DefaultWalrusReadAdapter.fromConfig({ network: this.netCfg.morse.network, suiClient: client });
-      bytes = await directReader.readBlobRef(rev.blobRef);
-      source = "direct_storage_nodes";
+      try {
+        const directReader = DefaultWalrusReadAdapter.fromConfig({ network: targetNetwork, suiClient: client });
+        bytes = await directReader.readBlobRef(rev.blobRef);
+        source = "direct_storage_nodes";
+      } catch {
+        return {
+          verified: false,
+          source: "walrus_blob_unavailable",
+          walrusNetwork: targetNetwork,
+          publicationId,
+          bytesLength: 0,
+          actualSha256: null,
+          expectedSha256,
+          sha256Match: false,
+          encrypted: false,
+          payload: null,
+          cliVerifyCommand,
+        };
+      }
     } finally {
       if (aggTimer !== undefined) clearTimeout(aggTimer);
     }
@@ -704,13 +868,15 @@ export class MorseWalrusService implements IMorseWalrusService {
     const result: WalrusReadVerification = {
       verified: sha256Match,
       source,
+      walrusNetwork: targetNetwork,
+      publicationId,
       bytesLength: bytes.byteLength,
       actualSha256,
       expectedSha256,
       sha256Match,
       encrypted: false,
       payload,
-      cliVerifyCommand: buildCliCmd(this.netCfg.morse.network, publicationId, collection, entryId),
+      cliVerifyCommand,
     };
 
     if (sha256Match) {

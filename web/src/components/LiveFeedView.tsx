@@ -9,6 +9,8 @@ import { ActivityFeedSkeleton } from "./SkeletonScreens";
 interface LiveFeedViewProps {
   items: PullRecord[];
   feedPagination?: PaginationMeta | null;
+  feedWalrusNetwork?: "mainnet" | "testnet";
+  onFeedWalrusNetworkChange?: (net: "mainnet" | "testnet") => void;
   onFeedPageChange?: (page: number) => void;
   activityEvents?: ActivityEventDTO[];
   activityPagination?: PaginationMeta | null;
@@ -76,6 +78,8 @@ function CategoryIcon({ category }: { category: ActivityEventDTO["category"] }) 
 export function LiveFeedView({
   items,
   feedPagination,
+  feedWalrusNetwork = "mainnet",
+  onFeedWalrusNetworkChange,
   onFeedPageChange,
   activityEvents = [],
   activityPagination,
@@ -234,7 +238,27 @@ export function LiveFeedView({
         </div>
       ) : (
         <div className="panel" style={{ padding: 20, display: "grid", gap: 14 }}>
-          <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Global Pulls & Instant Buybacks</h3>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Global Pulls &amp; Instant Buybacks</h3>
+            {onFeedWalrusNetworkChange && (
+              <div style={{ display: "inline-flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${feedWalrusNetwork === "mainnet" ? "btn-primary" : ""}`}
+                  onClick={() => onFeedWalrusNetworkChange("mainnet")}
+                >
+                  Walrus Mainnet
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${feedWalrusNetwork === "testnet" ? "btn-primary" : ""}`}
+                  onClick={() => onFeedWalrusNetworkChange("testnet")}
+                >
+                  Walrus Testnet
+                </button>
+              </div>
+            )}
+          </div>
           <div style={{ overflowX: "auto" }}>
             <table className="odds-table">
               <thead>

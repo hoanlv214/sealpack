@@ -537,6 +537,7 @@ export interface IStateRepository {
   }>;
   listGlobalPullFeed?(params: {
     machineId?: MachineId;
+    walrusNetwork?: "mainnet" | "testnet" | "all";
     limit: number;
     offset: number;
   }): Promise<{ items: PullRecord[]; total: number }>;
@@ -2435,6 +2436,7 @@ export class PostgresRepository implements IStateRepository {
 
   async listGlobalPullFeed(params: {
     machineId?: MachineId;
+    walrusNetwork?: "mainnet" | "testnet" | "all";
     limit: number;
     offset: number;
   }): Promise<{ items: PullRecord[]; total: number }> {

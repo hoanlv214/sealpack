@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { getAllCollectionCardSeeds, P0_COLLECTIONS, type MachineId, type RarityTier } from "../catalog/cards.js";
 import { CONFIG, getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
+import { WALRUS_MAINNET_PUBLICATION_ID } from "../services/morseWalrus.js";
 import { computeCardIndividualScoreV1, computeCollectionScoreV1 } from "../services/progression.js";
 import { canonicalJson, roundUsdc, sha256Hex, type MachinePool, type WalrusSealAnchor } from "../services/poolEngine.js";
 import { resolvePullFundingSource } from "../services/provenance.js";
@@ -1565,9 +1566,28 @@ export async function getWalletCollectionPagedSql(
   };
 }
 
+const IS_MAINNET_WALRUS_SQL = `(
+  COALESCE(sp.record->'walrusPullProof'->>'publicationId', '') = '${WALRUS_MAINNET_PUBLICATION_ID}'
+  OR COALESCE(sp.record->'walrusPullProof'->>'walrusUrl', '') LIKE '%walrus-mainnet%'
+  OR COALESCE(sp.record->'walrusPullProof'->>'suiTxUrl', '') LIKE '%/mainnet/%'
+  OR LOWER(COALESCE(sp.record->'walrusPullProof'->>'publicationSlug', '')) LIKE '%mainnet%'
+  OR (
+    COALESCE(sp.record->'walrusPullProof'->>'mode', '') = 'local_staged'
+    AND (
+      COALESCE(sp.record->'walrusPoolSeal'->>'publicationId', '') = '${WALRUS_MAINNET_PUBLICATION_ID}'
+      OR LOWER(COALESCE(sp.record->'walrusPoolSeal'->>'publicationSlug', '')) LIKE '%mainnet%'
+    )
+  )
+)`;
+
 export async function listGlobalPullFeedSql(
   pool: Pool,
-  params: { machineId?: MachineId; limit: number; offset: number },
+  params: {
+    machineId?: MachineId;
+    walrusNetwork?: "mainnet" | "testnet" | "all";
+    limit: number;
+    offset: number;
+  },
 ): Promise<{ items: PullRecord[]; total: number }> {
   const safeLimit = Math.min(100, Math.max(1, Math.floor(params.limit || 20)));
   const safeOffset = Math.max(0, Math.floor(params.offset || 0));
@@ -1575,11 +1595,22 @@ export async function listGlobalPullFeedSql(
     `ci.funding_source <> 'FREE_DAILY'`,
     `ci.collection_id <> 'daily_capsule'`,
     `ci.machine_id <> 'daily_capsule'`,
+    `COALESCE(sp.record->'walrusPullProof'->>'publicationId', '') <> '0xmockpub'`,
+    `NOT (COALESCE(sp.record->'walrusPullProof'->>'mode', '') IN ('', 'local_staged') AND COALESCE(sp.record->'walrusPoolSeal'->>'publicationId', '') = '0xmockpub')`,
+    `COALESCE(sp.record->'walrusPullProof'->>'blobId', '') NOT LIKE 'blob-gate-%'`,
+    `COALESCE(sp.record->'walrusPullProof'->>'suiTxDigest', '') NOT LIKE 'suitx-%'`,
+    `sp.pull_id NOT LIKE 'bpull_leg_%'`,
+    `sp.pull_id NOT LIKE 'vaultpull_leg_%'`,
   ];
   const args: unknown[] = [];
   if (params.machineId) {
     args.push(params.machineId);
     conds.push(`ci.machine_id = $${args.length}`);
+  }
+  if (params.walrusNetwork === "mainnet") {
+    conds.push(IS_MAINNET_WALRUS_SQL);
+  } else if (params.walrusNetwork === "testnet") {
+    conds.push(`NOT ${IS_MAINNET_WALRUS_SQL}`);
   }
   const where = conds.join(" AND ");
   const pageArgs = [...args, safeLimit, safeOffset];
@@ -1589,6 +1620,7 @@ export async function listGlobalPullFeedSql(
       `
       SELECT COUNT(*)::int AS cnt
       FROM sealpack_card_instances ci
+      JOIN sealpack_pulls sp ON sp.pull_id = ci.legacy_pull_id
       WHERE ${where}
       `,
       args,

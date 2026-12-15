@@ -510,11 +510,17 @@ export const api = {
       pagination?: PaginationMeta;
     }>(`/api/collection/${encodeURIComponent(wallet)}${qs ? `?${qs}` : ""}`);
   },
-  getFeed: (params?: { page?: number; pageSize?: number; machineId?: string }) => {
+  getFeed: (params?: {
+    page?: number;
+    pageSize?: number;
+    machineId?: string;
+    walrusNetwork?: "mainnet" | "testnet" | "all";
+  }) => {
     const q = new URLSearchParams();
     if (params?.page) q.set("page", String(params.page));
     if (params?.pageSize) q.set("pageSize", String(params.pageSize));
     if (params?.machineId) q.set("machineId", params.machineId);
+    if (params?.walrusNetwork) q.set("walrusNetwork", params.walrusNetwork);
     const qs = q.toString();
     return reqJson<{ ok: boolean; items: PullRecord[]; pagination?: PaginationMeta }>(
       `/api/feed${qs ? `?${qs}` : ""}`,
@@ -531,6 +537,8 @@ export const api = {
       walrusVerification: {
         verified: boolean;
         source: string;
+        walrusNetwork?: "mainnet" | "testnet";
+        publicationId?: string | null;
         bytesLength: number;
         actualSha256: string | null;
         expectedSha256: string;

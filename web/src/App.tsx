@@ -177,6 +177,11 @@ export function App() {
   const [feedPage, setFeedPage] = useState(1);
   const feedPageRef = useRef(feedPage);
   feedPageRef.current = feedPage;
+  const [feedWalrusNetwork, setFeedWalrusNetwork] = useState<"mainnet" | "testnet">(
+    () => (networkConfig.walrus.network === "testnet" ? "testnet" : "mainnet"),
+  );
+  const feedWalrusNetworkRef = useRef(feedWalrusNetwork);
+  feedWalrusNetworkRef.current = feedWalrusNetwork;
   const [feedPagination, setFeedPagination] = useState<PaginationMeta | null>(null);
   const [feedLoading, setFeedLoading] = useState(false);
   const feedReqIdRef = useRef(0);
@@ -455,11 +460,11 @@ export function App() {
   );
 
   const refreshFeed = useCallback(
-    async (page = feedPageRef.current) => {
+    async (page = feedPageRef.current, walrusNetwork = feedWalrusNetworkRef.current) => {
       const reqId = ++feedReqIdRef.current;
       setFeedLoading(true);
       try {
-        const feedRes = await api.getFeed({ page, pageSize: 10 });
+        const feedRes = await api.getFeed({ page, pageSize: 10, walrusNetwork });
         if (reqId === feedReqIdRef.current) {
           setFeed(feedRes.items || []);
           setFeedPagination(feedRes.pagination ?? null);
@@ -577,7 +582,7 @@ export function App() {
       const [healthRes, machRes, feedRes, vaultRes, battlesRes, giftsRes, tradesRes] = await Promise.all([
         api.getHealth(),
         api.getMachines(),
-        api.getFeed({ page: feedPageRef.current, pageSize: 10 }),
+        api.getFeed({ page: feedPageRef.current, pageSize: 10, walrusNetwork: feedWalrusNetworkRef.current }),
         api.getVaults({ archivedPage: archivedVaultsPageRef.current, archivedPageSize: 6 }),
         api.getBattles({ page: battlesPageRef.current, pageSize: 10, status: battlesStatusRef.current }).catch(() => ({
           ok: true,
@@ -638,6 +643,9 @@ export function App() {
   useEffect(() => {
     if (prevNetRef.current !== activeNetwork) {
       prevNetRef.current = activeNetwork;
+      const defaultWalrus = networkConfig.walrus.network === "testnet" ? "testnet" : "mainnet";
+      setFeedWalrusNetwork(defaultWalrus);
+      feedWalrusNetworkRef.current = defaultWalrus;
       setLandedPulls([]);
       setReelPhase("idle");
       setRipError("");
@@ -651,7 +659,7 @@ export function App() {
       setTradesPage(1);
       setActivityPage(1);
     }
-  }, [activeNetwork]);
+  }, [activeNetwork, networkConfig.walrus.network]);
 
   useEffect(() => {
     void refreshAll();
@@ -1627,6 +1635,13 @@ export function App() {
                       feed={feed}
                       feedPagination={feedPagination}
                       feedLoading={feedLoading}
+                      feedWalrusNetwork={feedWalrusNetwork}
+                      onFeedWalrusNetworkChange={(nextNet) => {
+                        setFeedWalrusNetwork(nextNet);
+                        feedWalrusNetworkRef.current = nextNet;
+                        setFeedPage(1);
+                        void refreshFeed(1, nextNet);
+                      }}
                       onFeedPageChange={(nextPage) => {
                         setFeedPage(nextPage);
                         void refreshFeed(nextPage);
@@ -1820,6 +1835,13 @@ export function App() {
                   <LiveFeedView
                     items={feed}
                     feedPagination={feedPagination}
+                    feedWalrusNetwork={feedWalrusNetwork}
+                    onFeedWalrusNetworkChange={(nextNet) => {
+                      setFeedWalrusNetwork(nextNet);
+                      feedWalrusNetworkRef.current = nextNet;
+                      setFeedPage(1);
+                      void refreshFeed(1, nextNet);
+                    }}
                     onFeedPageChange={(nextPage) => {
                       setFeedPage(nextPage);
                       void refreshFeed(nextPage);

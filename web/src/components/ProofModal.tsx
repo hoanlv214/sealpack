@@ -24,6 +24,8 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
     walrusVerification: {
       verified: boolean;
       source: string;
+      walrusNetwork?: "mainnet" | "testnet";
+      publicationId?: string | null;
       bytesLength: number;
       actualSha256: string | null;
       expectedSha256: string;
@@ -65,6 +67,29 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
   }, [onClose]);
 
   const cliCmd = data?.walrusVerification.cliVerifyCommand || data?.pull.walrusPullProof?.cliVerifyCommand;
+  const walrusNet =
+    data?.walrusVerification.walrusNetwork ||
+    (data?.pull.walrusPullProof?.walrusUrl?.includes("walrus-mainnet") ||
+    data?.pull.walrusPullProof?.publicationSlug?.includes("mainnet")
+      ? "mainnet"
+      : data?.pull.walrusPullProof?.walrusUrl?.includes("walrus-testnet") ||
+          data?.pull.walrusPullProof?.publicationSlug === "sealpack-gacha-vault"
+        ? "testnet"
+        : networkConfig.walrus.network);
+  const walrusStatusLabel = (() => {
+    if (!data) return "STAGED";
+    if (data.walrusVerification.sha256Match) return "MATCH ✓";
+    switch (data.walrusVerification.source) {
+      case "mock_test_anchor":
+        return "MOCK TEST DATA";
+      case "entry_not_found":
+        return "ENTRY NOT FOUND";
+      case "walrus_blob_unavailable":
+        return "BLOB EXPIRED / UNAVAILABLE";
+      default:
+        return "STAGED";
+    }
+  })();
 
   const copyCli = async () => {
     if (!cliCmd) return;
@@ -191,13 +216,28 @@ export function ProofModal({ pullId, onClose, onAskScout }: ProofModalProps) {
 
             {/* Step 3: Walrus Public Pull Receipt */}
             <div style={{ padding: 12, borderRadius: 12, border: "1px solid var(--bdr)", background: "rgba(255,255,255,0.02)" }}>
-              <div className="mono" style={{ fontSize: 11, color: "var(--t3)", marginBottom: 4 }}>
-                3 · IMMUTABLE REVEAL RECEIPT (WALRUS STORAGE NODES)
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                <div className="mono" style={{ fontSize: 11, color: "var(--t3)" }}>
+                  3 · IMMUTABLE REVEAL RECEIPT (WALRUS STORAGE NODES)
+                </div>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 700,
+                    padding: "2px 7px",
+                    borderRadius: 999,
+                    border: `1px solid ${walrusNet === "mainnet" ? "rgba(199,242,132,0.35)" : "rgba(251,191,36,0.35)"}`,
+                    color: walrusNet === "mainnet" ? "#C7F284" : "#fbbf24",
+                  }}
+                >
+                  {walrusNet === "mainnet" ? "WALRUS MAINNET" : "WALRUS TESTNET"}
+                </span>
               </div>
               <div style={{ fontSize: 12.5 }}>
                 Read Source: <strong className="mono">{data.walrusVerification.source}</strong> ·{" "}
                 Live SHA-256: <strong style={{ color: data.walrusVerification.sha256Match ? "#34d399" : "#fbbf24" }}>
-                  {data.walrusVerification.sha256Match ? "MATCH ✓" : "STAGED"}
+                  {walrusStatusLabel}
                 </strong>
               </div>
               {data.walrusVerification.actualSha256 && (

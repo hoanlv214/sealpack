@@ -1220,6 +1220,7 @@ export function createApp(customDeps?: {
         limit: req.query.limit,
         offset: req.query.offset,
         machineId: req.query.machineId,
+        walrusNetwork: req.query.walrusNetwork,
       });
       res.json({ ok: true, items, pagination });
     } catch (err) {

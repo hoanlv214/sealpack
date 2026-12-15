@@ -12,6 +12,8 @@ interface WhatsInsideSectionProps {
   feed: PullRecord[];
   feedPagination?: PaginationMeta | null;
   feedLoading?: boolean;
+  feedWalrusNetwork?: "mainnet" | "testnet";
+  onFeedWalrusNetworkChange?: (net: "mainnet" | "testnet") => void;
   onFeedPageChange?: (page: number) => void;
   vault: VaultState | null;
   onSelectMachine: (id: MachineSummary["config"]["id"]) => void;
@@ -25,6 +27,8 @@ export function WhatsInsideSection({
   feed,
   feedPagination,
   feedLoading = false,
+  feedWalrusNetwork = "mainnet",
+  onFeedWalrusNetworkChange,
   onFeedPageChange,
   vault,
   onSelectMachine,
@@ -100,9 +104,46 @@ export function WhatsInsideSection({
           </div>
         ) : (
           <div className="rounded-2xl border border-white/[0.07] bg-[#11171D] overflow-hidden">
+            {onFeedWalrusNetworkChange ? (
+              <div className="flex items-center justify-between gap-2 flex-wrap px-4 py-2.5 border-b border-white/[0.06] bg-[#0B1015]">
+                <span className="text-[11px] font-medium text-slate-400">
+                  Walrus Proof Archive
+                </span>
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="feed-walrus-mainnet"
+                    onClick={() => onFeedWalrusNetworkChange("mainnet")}
+                    className={cn(
+                      "rounded-full px-3 py-1 text-[11px] font-semibold border transition-colors cursor-pointer",
+                      feedWalrusNetwork === "mainnet"
+                        ? "bg-[#C7F284]/15 text-[#C7F284] border-[#C7F284]/40"
+                        : "bg-transparent text-slate-400 border-white/10 hover:text-white",
+                    )}
+                  >
+                    Walrus Mainnet
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="feed-walrus-testnet"
+                    onClick={() => onFeedWalrusNetworkChange("testnet")}
+                    className={cn(
+                      "rounded-full px-3 py-1 text-[11px] font-semibold border transition-colors cursor-pointer",
+                      feedWalrusNetwork === "testnet"
+                        ? "bg-amber-400/15 text-amber-300 border-amber-400/40"
+                        : "bg-transparent text-slate-400 border-white/10 hover:text-white",
+                    )}
+                  >
+                    Walrus Testnet
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {feed.length === 0 ? (
               <div className="p-8 text-center text-[13px] text-slate-400">
-                No pulls yet. Be the first to unseal a slab!
+                {feedWalrusNetwork === "mainnet"
+                  ? "No Walrus Mainnet pulls yet. Be the first to unseal a slab!"
+                  : "No Walrus Testnet pulls yet."}
               </div>
             ) : (
               <div className="overflow-x-auto">

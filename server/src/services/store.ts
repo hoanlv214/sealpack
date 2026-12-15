@@ -70,7 +70,11 @@ import {
 } from "./arcUsdc.js";
 import type { NoncePurpose } from "../db/slabNftSqlRepo.js";
 import { ArcSlabNftService, classifySlabTxError, type IArcSlabNftService } from "./arcSlabNft.js";
-import type { IMorseWalrusService, WalrusReadVerification } from "./morseWalrus.js";
+import {
+  inferWalrusAnchorNetwork,
+  type IMorseWalrusService,
+  type WalrusReadVerification,
+} from "./morseWalrus.js";
 import {
   OutboxWorker,
   type OutboxLane,
@@ -2063,6 +2067,7 @@ export class SealPackStore {
     limit?: unknown;
     offset?: unknown;
     machineId?: unknown;
+    walrusNetwork?: unknown;
   }): Promise<{ items: PullRecord[]; pagination: PaginationMetaDTO }> {
     await this.ensureInitialized();
     const rawMachine = typeof params?.machineId === "string" ? params.machineId.trim().toLowerCase() : "";
@@ -2070,6 +2075,10 @@ export class SealPackStore {
       rawMachine === "spark" || rawMachine === "nova" || rawMachine === "sovereign"
         ? (rawMachine as MachineId)
         : undefined;
+    const rawWalrusNet =
+      typeof params?.walrusNetwork === "string" ? params.walrusNetwork.trim().toLowerCase() : "";
+    const walrusNetwork: "mainnet" | "testnet" | "all" =
+      rawWalrusNet === "mainnet" || rawWalrusNet === "testnet" ? rawWalrusNet : "all";
     const parsed = parsePaginationParams(
       {
         page: params?.page,
@@ -2083,6 +2092,7 @@ export class SealPackStore {
     if (this.repo.listGlobalPullFeed) {
       const res = await this.repo.listGlobalPullFeed({
         machineId,
+        walrusNetwork,
         limit: parsed.pageSize,
         offset: parsed.offset,
       });
@@ -2092,12 +2102,27 @@ export class SealPackStore {
       };
     }
 
-    const filtered = this.state!.pulls.filter(
-      (p) =>
-        resolvePullFundingSource(p) !== "FREE_DAILY" &&
-        p.machineId !== "daily_capsule" &&
-        (!machineId || p.machineId === machineId),
-    );
+    const filtered = this.state!.pulls.filter((p) => {
+      if (resolvePullFundingSource(p) === "FREE_DAILY" || p.machineId === "daily_capsule") return false;
+      if (machineId && p.machineId !== machineId) return false;
+      if (
+        p.walrusPullProof?.publicationId?.toLowerCase() === "0xmockpub" ||
+        p.walrusPullProof?.blobId?.startsWith("blob-gate-") ||
+        p.walrusPullProof?.suiTxDigest?.startsWith("suitx-") ||
+        p.pullId.startsWith("bpull_leg_") ||
+        p.pullId.startsWith("vaultpull_leg_")
+      ) {
+        return false;
+      }
+      if (walrusNetwork !== "all") {
+        const inferred = inferWalrusAnchorNetwork(
+          p.walrusPullProof ?? p.walrusPoolSeal,
+          this.netCfg.morse.network,
+        );
+        if (inferred !== walrusNetwork) return false;
+      }
+      return true;
+    });
     return {
       items: filtered.slice(parsed.offset, parsed.offset + parsed.pageSize),
       pagination: buildPaginationMeta(filtered.length, parsed.page, parsed.pageSize),
@@ -2213,6 +2238,14 @@ export class SealPackStore {
         pull.walrusPullProof.collection,
         pull.walrusPullProof.entryId,
         pull.walrusPullProof.contentSha256,
+        {
+          publicationId: pull.walrusPullProof.publicationId,
+          publicationSlug: pull.walrusPullProof.publicationSlug,
+          walrusUrl: pull.walrusPullProof.walrusUrl,
+          suiTxUrl: pull.walrusPullProof.suiTxUrl,
+          blobId: pull.walrusPullProof.blobId,
+          suiTxDigest: pull.walrusPullProof.suiTxDigest,
+        },
       );
     } else {
       walrusVerification = {
