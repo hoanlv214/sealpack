@@ -70,7 +70,7 @@ Deep-dive documentation:
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Provenance isolation, concurrency locking, PostgreSQL Outbox, ERC-721 state machine, Retention Foundation, 3-Slab Deck Duel, and auth model.
 - [docs/API.md](docs/API.md) — Complete REST & SSE endpoint reference, auth requirements, and payloads.
 - [docs/STAGING_CHECKLIST.md](docs/STAGING_CHECKLIST.md) — Pre-deploy secrets, Migration `012`–`014` rollout/rollback plan, live smoke tests, and commit batching.
-- [docs/MAINNET_ECONOMICS_ROADMAP.md](docs/MAINNET_ECONOMICS_ROADMAP.md) — Unit economics audit, Arc Mainnet `$5/$10/$25/$50` pricing & margin model, anti-sniping/anti-dead-pool design, lazy minting, and phased launch roadmap.
+- [docs/ECONOMICS_PUBLIC_SPEC.md](docs/ECONOMICS_PUBLIC_SPEC.md) — Public Arc Mainnet 500-slot catalog specs (odds, Cash Buyback RTP), measured Arc/Sui on-chain gas baseline, and provable fairness verification.
 - [docs/audit/sealpack-contracts-audit.md](docs/audit/sealpack-contracts-audit.md) — Internal security review of `SealPackVaultRouter.sol` & hardened `SealPackSlab.sol` (`262/262` Foundry tests, `45/45` Arc Testnet fork checks, Slither `0 High`).
 
 ---
@@ -86,13 +86,14 @@ sealpack/
 ├── docs/
 │   ├── ARCHITECTURE.md           # Deep-dive security, concurrency, dual-network, Retention & Deck Duel
 │   ├── API.md                    # Complete HTTP + SSE API documentation
-│   ├── MAINNET_ECONOMICS_ROADMAP.md # Arc Mainnet unit economics, EV/buyback tuning & anti-sniping roadmap
+│   ├── ECONOMICS_PUBLIC_SPEC.md  # Public Mainnet odds, Cash RTP, measured gas & fairness spec
 │   └── STAGING_CHECKLIST.md      # Staging env checklist, Migration 012–014 rollout/rollback & smoke tests
 ├── server/
 │   ├── src/
 │   │   ├── index.ts              # Dual-network Express app, /api/config, rate limiters & routes
 │   │   ├── config.ts             # Centralized Testnet/Mainnet presets, Mainnet gate & Gemini guard
 │   │   ├── catalog/cards.ts      # Spark / Nova / Sovereign, Daily Capsule & Grail Vault catalogs
+│   │   ├── catalog/mainnetCatalogSpec.ts # Single-source 500-slot Mainnet tier specs & invariants
 │   │   ├── contracts/            # SealPackSlab & SealPackVaultRouter artifacts
 │   │   ├── scripts/              # migrateDev.ts, bootstrapMorse.ts, migrateJsonToPg.ts, deploy
 │   │   ├── db/
@@ -133,6 +134,8 @@ sealpack/
 │       ├── deckDuelEngine.test.ts       # Unit tests: 3-Slab Deck Duel rules, golden vectors & caps
 │       ├── deckDuelHttp.test.ts         # HTTP tests: auth, Partial Intel, idempotency & rate limits
 │       ├── deckDuelBalance.sim.ts       # Full-catalog reproducible balance simulation (136,170 decks)
+│       ├── mainnetEconomicsSpec.test.ts # Unit tests: 500-slot Mainnet catalog specs & invariants
+│       ├── economicsMonteCarlo.sim.ts   # Reproducible 1M-trial equal-N variance & fairness simulator
 │       ├── *.dev.test.mjs (9 suites)    # Neon Dev PostgreSQL suites (ledger, battles, social, slabNft,
 │                                        # security.vault, economicIsolation, gate.recovery,
 │                                        # retentionFoundation, deckDuel)
