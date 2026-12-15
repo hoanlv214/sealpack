@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import type { RarityTier } from "../catalog/cards.js";
+import { resolveDefaultArtworkWebpPath, type RarityTier } from "../catalog/cards.js";
 import { CONFIG, getNetworkConfig, type NetworkRuntimeConfig } from "../config.js";
 import type { PullRecord } from "../services/store.js";
 import type { CardFundingSource, MintStatus, OwnershipState } from "./types.js";
@@ -840,6 +840,7 @@ export async function getTokenMetadataJsonSql(
     edition: string;
     tagline: string;
     artwork_id: string;
+    image_url: string | null;
   }>(
     `
     SELECT
@@ -848,7 +849,7 @@ export async function getTokenMetadataJsonSql(
       ci.vault_id, ci.grading_company, ci.grading_id, ci.generic_grade,
       ci.parallel_label, ci.release_year, ci.nft_standard, ci.current_owner_wallet,
       ci.receipt_content_sha256, ci.walrus_blob_id, ci.burn_tx_hash,
-      cc.name, cc.set_name, cc.grade, cc.edition, cc.tagline, cc.artwork_id
+      cc.name, cc.set_name, cc.grade, cc.edition, cc.tagline, cc.artwork_id, cc.image_url
     FROM sealpack_card_instances ci
     JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
     WHERE ci.card_instance_id = $1
@@ -881,8 +882,8 @@ export async function getTokenMetadataJsonSql(
   return {
     name: `${row.release_year} #${row.serial_number} ${row.name}`,
     description: `${row.set_name} — ${row.tagline} | Vaulted & Walrus-verified graded collectible on ${netCfg.arc.chainName}.`,
-    image: `${CONFIG.publicApiBaseUrl}/cards/${row.artwork_id}.png`,
-    external_url: `${CONFIG.publicApiBaseUrl}/#/items/${encodeURIComponent(row.card_instance_id)}`,
+    image: row.image_url?.trim() || `${CONFIG.publicWebBaseUrl}${resolveDefaultArtworkWebpPath(row.artwork_id)}`,
+    external_url: `${CONFIG.publicWebBaseUrl}/#/items/${encodeURIComponent(row.card_instance_id)}`,
     attributes: [
       { trait_type: "Set", value: row.set_name },
       { trait_type: "Card Name", value: row.name },

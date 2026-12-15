@@ -189,6 +189,7 @@ export interface BinderCardSlotDTO {
   edition: string;
   tagline: string;
   artworkId: string;
+  imageUrl?: string | null;
   sortOrder: number;
   ownedCount: number;
   historicalCount: number;

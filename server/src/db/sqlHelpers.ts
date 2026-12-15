@@ -22,12 +22,14 @@ export function buildCardTemplateFromRow(row: {
   edition: string;
   tagline: string;
   artwork_id: string;
+  image_url?: string | null;
   pool_copies: number;
 }): CardTemplate {
   const machineId: CardMachineId =
     row.machine_id === "nova" || row.machine_id === "sovereign" || row.machine_id === "daily_capsule"
       ? row.machine_id
       : "spark";
+  const imageUrl = row.image_url && row.image_url.trim() ? row.image_url.trim() : undefined;
   return {
     id: row.card_definition_id,
     machineId,
@@ -39,6 +41,7 @@ export function buildCardTemplateFromRow(row: {
     edition: row.edition,
     tagline: row.tagline,
     artworkId: row.artwork_id,
+    ...(imageUrl ? { imageUrl } : {}),
     poolCopies: Number(row.pool_copies || 1),
   };
 }

@@ -1162,13 +1162,14 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
       edition: string;
       tagline: string;
       artwork_id: string;
+      image_url: string | null;
       pool_copies: number;
     }>(
       `
       SELECT
         br.battle_id, br.round_index, br.seat_index, br.card_instance_id, br.card_fmv_usdc::text,
         ci.funding_source, ci.slot_index, ci.pool_id, ci.current_owner_wallet, ci.machine_id, ci.card_definition_id,
-        cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
+        cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.image_url, cc.pool_copies
       FROM sealpack_battle_rounds br
       JOIN sealpack_card_instances ci ON ci.card_instance_id = br.card_instance_id
       JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
@@ -1220,6 +1221,7 @@ async function hydrateBattles(pool: Pool, battleRows: Array<Record<string, unkno
         edition: r.edition,
         tagline: r.tagline,
         artworkId: r.artwork_id,
+        ...(r.image_url && r.image_url.trim() ? { imageUrl: r.image_url.trim() } : {}),
         poolCopies: r.pool_copies,
       },
     });

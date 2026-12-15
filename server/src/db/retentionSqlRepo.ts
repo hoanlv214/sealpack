@@ -240,13 +240,14 @@ export async function getDailyStatusSql(
       edition: string;
       tagline: string;
       artwork_id: string;
+      image_url: string | null;
       pool_copies: number;
     }>(
       `
       SELECT
         dc.claim_id, dc.card_instance_id, dc.streak_day, dc.xp_awarded, dc.created_at,
         ci.card_definition_id, ci.machine_id,
-        cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
+        cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.image_url, cc.pool_copies
       FROM sealpack_daily_claims dc
       JOIN sealpack_card_instances ci ON ci.card_instance_id = dc.card_instance_id
       JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
@@ -305,6 +306,7 @@ type DailyClaimRow = {
   edition: string;
   tagline: string;
   artwork_id: string;
+  image_url: string | null;
   pool_copies: number;
   legacy_record: PullRecord;
   current_streak: number | null;
@@ -324,7 +326,7 @@ async function fetchDailyClaimRowTx(
       dc.claim_id, to_char(dc.claim_day_utc, 'YYYY-MM-DD') AS claim_day_utc,
       dc.card_instance_id, dc.streak_day, dc.xp_awarded, dc.idempotency_key, dc.created_at,
       ci.card_definition_id, ci.machine_id,
-      cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies,
+      cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.image_url, cc.pool_copies,
       sp.record AS legacy_record,
       ds.current_streak, ds.longest_streak, ds.total_claims
     FROM sealpack_daily_claims dc
@@ -853,13 +855,14 @@ export async function getPublicShowcaseSql(
           edition: string;
           tagline: string;
           artwork_id: string;
+          image_url: string | null;
           pool_copies: number;
         }>(
           `
           SELECT
             ci.card_instance_id, ci.collection_id, ci.card_definition_id, ci.machine_id,
             ci.serial_number, ci.funding_source, ci.revealed_at, ci.walrus_blob_id,
-            cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
+            cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.image_url, cc.pool_copies
           FROM sealpack_card_instances ci
           JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
           WHERE ci.card_instance_id = ANY($1::text[])

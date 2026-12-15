@@ -15,6 +15,7 @@ export interface CardTemplate {
   edition: string;
   tagline: string;
   artworkId: string;
+  imageUrl?: string;
   poolCopies: number;
 }
 
@@ -958,8 +959,78 @@ export interface CollectionCardSeedRow {
   edition: string;
   tagline: string;
   artworkId: string;
+  imageUrl?: string | null;
   poolCopies: number;
   sortOrder: number;
+}
+
+export const ARTWORK_ID_TO_WEBP_PATH: Record<string, string> = {
+  // Spark — Arc Cyber Relics
+  "relic-relay": "/cards/spark-common-relay.webp",
+  "relic-chip": "/cards/spark-common-relay.webp",
+  "relic-cell": "/cards/spark-common-cell.webp",
+  "relic-sigil": "/cards/spark-common-cell.webp",
+  "relic-key": "/cards/spark-uncommon-turbine.webp",
+  "relic-prism": "/cards/spark-uncommon-turbine.webp",
+  "relic-turbine": "/cards/spark-uncommon-turbine.webp",
+  "relic-mirror": "/cards/spark-rare-engine.webp",
+  "relic-beacon": "/cards/spark-rare-engine.webp",
+  "relic-engine": "/cards/spark-rare-engine.webp",
+  "relic-amethyst": "/cards/spark-epic-hypercore.webp",
+  "relic-matrix": "/cards/spark-epic-matrix.webp",
+  "relic-hypercore": "/cards/spark-epic-hypercore.webp",
+  "relic-genesis": "/cards/spark-mythic-genesis.webp",
+  "relic-crown": "/cards/spark-mythic-crown.webp",
+
+  // Nova — Mecha Guardian Slabs
+  "mecha-scout": "/cards/nova-common-scout.webp",
+  "mecha-striker": "/cards/nova-common-scout.webp",
+  "mecha-drone": "/cards/nova-common-scout.webp",
+  "mecha-tusk": "/cards/nova-uncommon-lancer.webp",
+  "mecha-vanguard": "/cards/nova-uncommon-lancer.webp",
+  "mecha-lancer": "/cards/nova-uncommon-lancer.webp",
+  "mecha-titan": "/cards/nova-rare-valkyrie.webp",
+  "mecha-prime": "/cards/nova-rare-valkyrie.webp",
+  "mecha-valkyrie": "/cards/nova-rare-valkyrie.webp",
+  "mecha-paladin": "/cards/nova-epic-colossus.webp",
+  "mecha-colossus": "/cards/nova-epic-colossus.webp",
+  "mecha-seraph": "/cards/nova-epic-colossus.webp",
+  "mecha-hyperion": "/cards/nova-mythic-hyperion.webp",
+  "mecha-emperor": "/cards/nova-mythic-emperor.webp",
+
+  // Sovereign — Mythic Walrus & Arc Grails
+  "grail-tablet": "/cards/sov-common-astrolabe.webp",
+  "grail-astrolabe": "/cards/sov-common-astrolabe.webp",
+  "grail-medallion": "/cards/sov-common-medallion.webp",
+  "grail-signet": "/cards/sov-common-medallion.webp",
+  "grail-codex": "/cards/sov-uncommon-codex.webp",
+  "grail-vial": "/cards/sov-uncommon-codex.webp",
+  "grail-halo": "/cards/sov-uncommon-codex.webp",
+  "grail-chalice": "/cards/sov-rare-chalice.webp",
+  "grail-compass": "/cards/sov-rare-chalice.webp",
+  "grail-monolith": "/cards/sov-rare-chalice.webp",
+  "grail-diadem": "/cards/sov-epic-scepter.webp",
+  "grail-scepter": "/cards/sov-epic-scepter.webp",
+  "grail-ark": "/cards/sov-epic-scepter.webp",
+  "grail-immortal": "/cards/sov-mythic-immortal.webp",
+
+  // Daily Capsule — Collectible-Only Check-In Relics
+  "daily-spark-shard": "/cards/spark-common-cell.webp",
+  "daily-walrus-pebble": "/cards/spark-common-relay.webp",
+  "daily-arc-token": "/cards/sov-common-medallion.webp",
+  "daily-cipher-tag": "/cards/nova-common-scout.webp",
+  "daily-prism-key": "/cards/spark-uncommon-turbine.webp",
+  "daily-mecha-emblem": "/cards/nova-uncommon-lancer.webp",
+  "daily-aurora-crest": "/cards/spark-rare-engine.webp",
+  "daily-chronicle-seal": "/cards/sov-epic-scepter.webp",
+};
+
+export function resolveDefaultArtworkWebpPath(artworkId: string): string {
+  const mapped = ARTWORK_ID_TO_WEBP_PATH[artworkId];
+  if (mapped) return mapped;
+  if (artworkId.startsWith("mecha-")) return "/cards/nova-rare-valkyrie.webp";
+  if (artworkId.startsWith("grail-")) return "/cards/sov-rare-chalice.webp";
+  return "/cards/spark-rare-engine.webp";
 }
 
 export function getAllCollectionCardSeeds(): CollectionCardSeedRow[] {
@@ -977,6 +1048,7 @@ export function getAllCollectionCardSeeds(): CollectionCardSeedRow[] {
         edition: c.edition,
         tagline: c.tagline,
         artworkId: c.artworkId,
+        imageUrl: c.imageUrl ?? null,
         poolCopies: c.poolCopies,
         sortOrder: idx + 1,
       });
@@ -994,6 +1066,7 @@ export function getAllCollectionCardSeeds(): CollectionCardSeedRow[] {
       edition: c.edition,
       tagline: c.tagline,
       artworkId: c.artworkId,
+      imageUrl: c.imageUrl ?? null,
       poolCopies: 1,
       sortOrder: idx + 1,
     });
@@ -1010,6 +1083,7 @@ export function getAllCollectionCardSeeds(): CollectionCardSeedRow[] {
       edition: c.edition,
       tagline: c.tagline,
       artworkId: c.artworkId,
+      imageUrl: c.imageUrl ?? null,
       poolCopies: c.poolCopies,
       sortOrder: idx + 1,
     });

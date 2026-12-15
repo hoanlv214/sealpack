@@ -164,6 +164,7 @@ export function SetBinderView({
                 edition: slot.edition,
                 tagline: slot.tagline,
                 artworkId: slot.artworkId,
+                imageUrl: slot.imageUrl ?? undefined,
                 poolCopies: 1,
               };
 

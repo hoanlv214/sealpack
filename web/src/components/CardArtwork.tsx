@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useState, type CSSProperties, type MouseEvent } from "react";
 import type { CardTemplate } from "../services/api";
 import { cn } from "../utils/cn";
 
@@ -65,71 +65,85 @@ interface ArtworkSpec {
 
 const CARD_ARTWORK_MAP: Record<string, ArtworkSpec> = {
   // Spark — Arc Cyber Relics
-  "relic-relay": { src: "/cards/spark-common-relay.png", objectPosition: "50% 42%" },
-  "relic-chip": { src: "/cards/spark-common-relay.png", filter: "hue-rotate(16deg) saturate(1.16)", objectPosition: "50% 45%" },
-  "relic-cell": { src: "/cards/spark-common-cell.png", objectPosition: "50% 42%" },
-  "relic-sigil": { src: "/cards/spark-common-cell.png", filter: "hue-rotate(-14deg) brightness(1.06)", objectPosition: "50% 40%" },
-  "relic-key": { src: "/cards/spark-uncommon-turbine.png", filter: "hue-rotate(18deg) saturate(1.12)", objectPosition: "50% 44%" },
-  "relic-prism": { src: "/cards/spark-uncommon-turbine.png", filter: "hue-rotate(-12deg) contrast(1.08)", objectPosition: "50% 38%" },
-  "relic-turbine": { src: "/cards/spark-uncommon-turbine.png", objectPosition: "50% 42%" },
-  "relic-mirror": { src: "/cards/spark-rare-engine.png", filter: "hue-rotate(-16deg) brightness(1.06)", objectPosition: "50% 42%" },
-  "relic-beacon": { src: "/cards/spark-rare-engine.png", filter: "hue-rotate(16deg) saturate(1.14)", objectPosition: "50% 38%" },
-  "relic-engine": { src: "/cards/spark-rare-engine.png", objectPosition: "50% 42%" },
-  "relic-amethyst": { src: "/cards/spark-epic-hypercore.png", filter: "hue-rotate(-14deg) contrast(1.06)", objectPosition: "50% 42%" },
-  "relic-matrix": { src: "/cards/spark-epic-matrix.png", objectPosition: "50% 42%" },
-  "relic-hypercore": { src: "/cards/spark-epic-hypercore.png", objectPosition: "50% 40%" },
-  "relic-genesis": { src: "/cards/spark-mythic-genesis.png", objectPosition: "50% 42%" },
-  "relic-crown": { src: "/cards/spark-mythic-crown.png", objectPosition: "50% 36%" },
+  "relic-relay": { src: "/cards/spark-common-relay.webp", objectPosition: "50% 42%" },
+  "relic-chip": { src: "/cards/spark-common-relay.webp", filter: "hue-rotate(16deg) saturate(1.16)", objectPosition: "50% 45%" },
+  "relic-cell": { src: "/cards/spark-common-cell.webp", objectPosition: "50% 42%" },
+  "relic-sigil": { src: "/cards/spark-common-cell.webp", filter: "hue-rotate(-14deg) brightness(1.06)", objectPosition: "50% 40%" },
+  "relic-key": { src: "/cards/spark-uncommon-turbine.webp", filter: "hue-rotate(18deg) saturate(1.12)", objectPosition: "50% 44%" },
+  "relic-prism": { src: "/cards/spark-uncommon-turbine.webp", filter: "hue-rotate(-12deg) contrast(1.08)", objectPosition: "50% 38%" },
+  "relic-turbine": { src: "/cards/spark-uncommon-turbine.webp", objectPosition: "50% 42%" },
+  "relic-mirror": { src: "/cards/spark-rare-engine.webp", filter: "hue-rotate(-16deg) brightness(1.06)", objectPosition: "50% 42%" },
+  "relic-beacon": { src: "/cards/spark-rare-engine.webp", filter: "hue-rotate(16deg) saturate(1.14)", objectPosition: "50% 38%" },
+  "relic-engine": { src: "/cards/spark-rare-engine.webp", objectPosition: "50% 42%" },
+  "relic-amethyst": { src: "/cards/spark-epic-hypercore.webp", filter: "hue-rotate(-14deg) contrast(1.06)", objectPosition: "50% 42%" },
+  "relic-matrix": { src: "/cards/spark-epic-matrix.webp", objectPosition: "50% 42%" },
+  "relic-hypercore": { src: "/cards/spark-epic-hypercore.webp", objectPosition: "50% 40%" },
+  "relic-genesis": { src: "/cards/spark-mythic-genesis.webp", objectPosition: "50% 42%" },
+  "relic-crown": { src: "/cards/spark-mythic-crown.webp", objectPosition: "50% 36%" },
 
   // Nova — Mecha Guardian Slabs
-  "mecha-scout": { src: "/cards/nova-common-scout.png", objectPosition: "50% 25%" },
-  "mecha-striker": { src: "/cards/nova-common-scout.png", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 22%" },
-  "mecha-drone": { src: "/cards/nova-common-scout.png", filter: "hue-rotate(-16deg) brightness(1.06)", objectPosition: "50% 28%" },
-  "mecha-tusk": { src: "/cards/nova-uncommon-lancer.png", filter: "hue-rotate(-16deg) saturate(1.12)", objectPosition: "50% 25%" },
-  "mecha-vanguard": { src: "/cards/nova-uncommon-lancer.png", filter: "hue-rotate(18deg) brightness(1.05)", objectPosition: "50% 22%" },
-  "mecha-lancer": { src: "/cards/nova-uncommon-lancer.png", objectPosition: "50% 24%" },
-  "mecha-titan": { src: "/cards/nova-rare-valkyrie.png", filter: "hue-rotate(-18deg) contrast(1.08)", objectPosition: "50% 28%" },
-  "mecha-prime": { src: "/cards/nova-rare-valkyrie.png", filter: "hue-rotate(16deg) saturate(1.15)", objectPosition: "50% 24%" },
-  "mecha-valkyrie": { src: "/cards/nova-rare-valkyrie.png", objectPosition: "50% 26%" },
-  "mecha-paladin": { src: "/cards/nova-epic-colossus.png", filter: "hue-rotate(-15deg) saturate(1.1)", objectPosition: "50% 24%" },
-  "mecha-colossus": { src: "/cards/nova-epic-colossus.png", objectPosition: "50% 22%" },
-  "mecha-seraph": { src: "/cards/nova-epic-colossus.png", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 26%" },
-  "mecha-hyperion": { src: "/cards/nova-mythic-hyperion.png", objectPosition: "50% 28%" },
-  "mecha-emperor": { src: "/cards/nova-mythic-emperor.png", objectPosition: "50% 22%" },
+  "mecha-scout": { src: "/cards/nova-common-scout.webp", objectPosition: "50% 25%" },
+  "mecha-striker": { src: "/cards/nova-common-scout.webp", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 22%" },
+  "mecha-drone": { src: "/cards/nova-common-scout.webp", filter: "hue-rotate(-16deg) brightness(1.06)", objectPosition: "50% 28%" },
+  "mecha-tusk": { src: "/cards/nova-uncommon-lancer.webp", filter: "hue-rotate(-16deg) saturate(1.12)", objectPosition: "50% 25%" },
+  "mecha-vanguard": { src: "/cards/nova-uncommon-lancer.webp", filter: "hue-rotate(18deg) brightness(1.05)", objectPosition: "50% 22%" },
+  "mecha-lancer": { src: "/cards/nova-uncommon-lancer.webp", objectPosition: "50% 24%" },
+  "mecha-titan": { src: "/cards/nova-rare-valkyrie.webp", filter: "hue-rotate(-18deg) contrast(1.08)", objectPosition: "50% 28%" },
+  "mecha-prime": { src: "/cards/nova-rare-valkyrie.webp", filter: "hue-rotate(16deg) saturate(1.15)", objectPosition: "50% 24%" },
+  "mecha-valkyrie": { src: "/cards/nova-rare-valkyrie.webp", objectPosition: "50% 26%" },
+  "mecha-paladin": { src: "/cards/nova-epic-colossus.webp", filter: "hue-rotate(-15deg) saturate(1.1)", objectPosition: "50% 24%" },
+  "mecha-colossus": { src: "/cards/nova-epic-colossus.webp", objectPosition: "50% 22%" },
+  "mecha-seraph": { src: "/cards/nova-epic-colossus.webp", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 26%" },
+  "mecha-hyperion": { src: "/cards/nova-mythic-hyperion.webp", objectPosition: "50% 28%" },
+  "mecha-emperor": { src: "/cards/nova-mythic-emperor.webp", objectPosition: "50% 22%" },
 
   // Sovereign — Mythic Walrus & Arc Grails
-  "grail-tablet": { src: "/cards/sov-common-astrolabe.png", filter: "hue-rotate(-14deg) contrast(1.08)", objectPosition: "50% 40%" },
-  "grail-astrolabe": { src: "/cards/sov-common-astrolabe.png", objectPosition: "50% 38%" },
-  "grail-medallion": { src: "/cards/sov-common-medallion.png", objectPosition: "50% 42%" },
-  "grail-signet": { src: "/cards/sov-common-medallion.png", filter: "hue-rotate(16deg) contrast(1.08)", objectPosition: "50% 40%" },
-  "grail-codex": { src: "/cards/sov-uncommon-codex.png", objectPosition: "50% 42%" },
-  "grail-vial": { src: "/cards/sov-uncommon-codex.png", filter: "hue-rotate(20deg) saturate(1.12)", objectPosition: "50% 40%" },
-  "grail-halo": { src: "/cards/sov-uncommon-codex.png", filter: "hue-rotate(-18deg) brightness(1.06)", objectPosition: "50% 38%" },
-  "grail-chalice": { src: "/cards/sov-rare-chalice.png", objectPosition: "50% 40%" },
-  "grail-compass": { src: "/cards/sov-rare-chalice.png", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 38%" },
-  "grail-monolith": { src: "/cards/sov-rare-chalice.png", filter: "hue-rotate(-18deg) saturate(1.12)", objectPosition: "50% 42%" },
-  "grail-diadem": { src: "/cards/sov-epic-scepter.png", filter: "hue-rotate(-16deg) saturate(1.1)", objectPosition: "50% 40%" },
-  "grail-scepter": { src: "/cards/sov-epic-scepter.png", objectPosition: "50% 38%" },
-  "grail-ark": { src: "/cards/sov-epic-scepter.png", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 42%" },
-  "grail-immortal": { src: "/cards/sov-mythic-immortal.png", objectPosition: "50% 32%" },
+  "grail-tablet": { src: "/cards/sov-common-astrolabe.webp", filter: "hue-rotate(-14deg) contrast(1.08)", objectPosition: "50% 40%" },
+  "grail-astrolabe": { src: "/cards/sov-common-astrolabe.webp", objectPosition: "50% 38%" },
+  "grail-medallion": { src: "/cards/sov-common-medallion.webp", objectPosition: "50% 42%" },
+  "grail-signet": { src: "/cards/sov-common-medallion.webp", filter: "hue-rotate(16deg) contrast(1.08)", objectPosition: "50% 40%" },
+  "grail-codex": { src: "/cards/sov-uncommon-codex.webp", objectPosition: "50% 42%" },
+  "grail-vial": { src: "/cards/sov-uncommon-codex.webp", filter: "hue-rotate(20deg) saturate(1.12)", objectPosition: "50% 40%" },
+  "grail-halo": { src: "/cards/sov-uncommon-codex.webp", filter: "hue-rotate(-18deg) brightness(1.06)", objectPosition: "50% 38%" },
+  "grail-chalice": { src: "/cards/sov-rare-chalice.webp", objectPosition: "50% 40%" },
+  "grail-compass": { src: "/cards/sov-rare-chalice.webp", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 38%" },
+  "grail-monolith": { src: "/cards/sov-rare-chalice.webp", filter: "hue-rotate(-18deg) saturate(1.12)", objectPosition: "50% 42%" },
+  "grail-diadem": { src: "/cards/sov-epic-scepter.webp", filter: "hue-rotate(-16deg) saturate(1.1)", objectPosition: "50% 40%" },
+  "grail-scepter": { src: "/cards/sov-epic-scepter.webp", objectPosition: "50% 38%" },
+  "grail-ark": { src: "/cards/sov-epic-scepter.webp", filter: "hue-rotate(18deg) contrast(1.08)", objectPosition: "50% 42%" },
+  "grail-immortal": { src: "/cards/sov-mythic-immortal.webp", objectPosition: "50% 32%" },
 
   // Daily Capsule — Collectible-Only Check-In Relics
-  "daily-spark-shard": { src: "/cards/spark-common-cell.png", filter: "hue-rotate(36deg) saturate(1.15)", objectPosition: "50% 42%" },
-  "daily-walrus-pebble": { src: "/cards/spark-common-relay.png", filter: "hue-rotate(-28deg) brightness(1.06)", objectPosition: "50% 42%" },
-  "daily-arc-token": { src: "/cards/sov-common-medallion.png", filter: "hue-rotate(42deg) saturate(1.12)", objectPosition: "50% 40%" },
-  "daily-cipher-tag": { src: "/cards/nova-common-scout.png", filter: "hue-rotate(32deg) contrast(1.06)", objectPosition: "50% 24%" },
-  "daily-prism-key": { src: "/cards/spark-uncommon-turbine.png", filter: "hue-rotate(48deg) saturate(1.18)", objectPosition: "50% 42%" },
-  "daily-mecha-emblem": { src: "/cards/nova-uncommon-lancer.png", filter: "hue-rotate(-36deg) saturate(1.14)", objectPosition: "50% 24%" },
-  "daily-aurora-crest": { src: "/cards/spark-rare-engine.png", filter: "hue-rotate(55deg) saturate(1.22)", objectPosition: "50% 42%" },
-  "daily-chronicle-seal": { src: "/cards/sov-epic-scepter.png", filter: "hue-rotate(-40deg) saturate(1.25)", objectPosition: "50% 38%" },
+  "daily-spark-shard": { src: "/cards/spark-common-cell.webp", filter: "hue-rotate(36deg) saturate(1.15)", objectPosition: "50% 42%" },
+  "daily-walrus-pebble": { src: "/cards/spark-common-relay.webp", filter: "hue-rotate(-28deg) brightness(1.06)", objectPosition: "50% 42%" },
+  "daily-arc-token": { src: "/cards/sov-common-medallion.webp", filter: "hue-rotate(42deg) saturate(1.12)", objectPosition: "50% 40%" },
+  "daily-cipher-tag": { src: "/cards/nova-common-scout.webp", filter: "hue-rotate(32deg) contrast(1.06)", objectPosition: "50% 24%" },
+  "daily-prism-key": { src: "/cards/spark-uncommon-turbine.webp", filter: "hue-rotate(48deg) saturate(1.18)", objectPosition: "50% 42%" },
+  "daily-mecha-emblem": { src: "/cards/nova-uncommon-lancer.webp", filter: "hue-rotate(-36deg) saturate(1.14)", objectPosition: "50% 24%" },
+  "daily-aurora-crest": { src: "/cards/spark-rare-engine.webp", filter: "hue-rotate(55deg) saturate(1.22)", objectPosition: "50% 42%" },
+  "daily-chronicle-seal": { src: "/cards/sov-epic-scepter.webp", filter: "hue-rotate(-40deg) saturate(1.25)", objectPosition: "50% 38%" },
 };
 
-function resolveCardArtwork(artworkId: string): ArtworkSpec {
+function isSafeCardImageUrl(url?: string | null): string | null {
+  if (!url) return null;
+  const clean = url.trim();
+  if (!clean || clean.startsWith("//")) return null;
+  if (/^https?:\/\//i.test(clean) || clean.startsWith("/")) {
+    return clean;
+  }
+  return null;
+}
+
+function resolveCardArtwork(artworkId: string, imageUrl?: string | null): ArtworkSpec {
+  const safeCustom = isSafeCardImageUrl(imageUrl);
+  if (safeCustom) {
+    return { src: safeCustom, objectPosition: "50% 35%" };
+  }
   const mapped = CARD_ARTWORK_MAP[artworkId];
   if (mapped) return mapped;
-  if (artworkId.startsWith("mecha-")) return { src: "/cards/nova-rare-valkyrie.png", objectPosition: "50% 26%" };
-  if (artworkId.startsWith("grail-")) return { src: "/cards/sov-rare-chalice.png", objectPosition: "50% 40%" };
-  return { src: "/cards/spark-rare-engine.png", objectPosition: "50% 42%" };
+  if (artworkId.startsWith("mecha-")) return { src: "/cards/nova-rare-valkyrie.webp", objectPosition: "50% 26%" };
+  if (artworkId.startsWith("grail-")) return { src: "/cards/sov-rare-chalice.webp", objectPosition: "50% 40%" };
+  return { src: "/cards/spark-rare-engine.webp", objectPosition: "50% 42%" };
 }
 
 function parseGradeBadge(grade: string): { agency: string; score: string; tier: string; accent: string } {
@@ -174,7 +188,11 @@ export function CardSlab({
   silhouette?: boolean;
 }) {
   const meta = RARITY_COLORS[card.rarity];
-  const art = resolveCardArtwork(card.artworkId);
+  const [customImgFailed, setCustomImgFailed] = useState(false);
+  useEffect(() => {
+    setCustomImgFailed(false);
+  }, [card.imageUrl, card.artworkId]);
+  const art = resolveCardArtwork(card.artworkId, customImgFailed ? null : card.imageUrl);
   const gradeInfo = parseGradeBadge(card.grade);
   const [tilt, setTilt] = useState({ rx: 0, ry: 0, gx: 50, gy: 50, hovering: false });
 
@@ -293,6 +311,11 @@ export function CardSlab({
           alt={card.name}
           loading="lazy"
           draggable={false}
+          onError={() => {
+            if (card.imageUrl && !customImgFailed) {
+              setCustomImgFailed(true);
+            }
+          }}
           className="slab-art-img"
           style={
             {

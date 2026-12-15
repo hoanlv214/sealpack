@@ -726,6 +726,7 @@ interface GiftRevealedCardRow {
   edition: string;
   tagline: string;
   artwork_id: string;
+  image_url: string | null;
   pool_copies: number;
 }
 
@@ -741,7 +742,7 @@ async function fetchRevealedGiftCardsMap(
     `
     SELECT ci.card_instance_id, ci.pool_id, ci.slot_index, ci.card_definition_id,
            ci.machine_id, cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text,
-           cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
+           cc.edition, cc.tagline, cc.artwork_id, cc.image_url, cc.pool_copies
     FROM sealpack_card_instances ci
     JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
     WHERE ci.card_instance_id = ANY($1::text[])
@@ -1411,12 +1412,13 @@ export async function getTradeDetailSql(pool: Pool, tradeId: string): Promise<Tr
     edition: string;
     tagline: string;
     artwork_id: string;
+    image_url: string | null;
     pool_copies: number;
   }>(
     `
     SELECT ti.card_instance_id, ti.side, ti.is_active, ci.ownership_state, ci.current_owner_wallet,
            ci.pool_id, ci.slot_index, ci.card_definition_id, ci.machine_id,
-           cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
+           cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.image_url, cc.pool_copies
     FROM sealpack_trade_items ti
     JOIN sealpack_card_instances ci ON ci.card_instance_id = ti.card_instance_id
     JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id
@@ -1531,12 +1533,13 @@ export async function listTradesPagedSql(
     edition: string;
     tagline: string;
     artwork_id: string;
+    image_url: string | null;
     pool_copies: number;
   }>(
     `
     SELECT ti.trade_id, ti.card_instance_id, ti.side, ti.is_active, ci.ownership_state, ci.current_owner_wallet,
            ci.pool_id, ci.slot_index, ci.card_definition_id, ci.machine_id,
-           cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies
+           cc.name, cc.set_name, cc.rarity, cc.grade, cc.fmv_usdc::text, cc.edition, cc.tagline, cc.artwork_id, cc.image_url, cc.pool_copies
     FROM sealpack_trade_items ti
     JOIN sealpack_card_instances ci ON ci.card_instance_id = ti.card_instance_id
     JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id

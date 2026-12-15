@@ -1002,6 +1002,7 @@ export class JsonP0StoreHelper {
           edition: c.edition,
           tagline: c.tagline,
           artworkId: c.artworkId,
+          imageUrl: c.imageUrl ?? null,
           sortOrder: c.sortOrder,
           ownedCount: matchedOwned.length,
           historicalCount: matchedAll.length,

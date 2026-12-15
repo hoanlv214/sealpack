@@ -658,6 +658,15 @@ export const CONFIG = {
   arcSlabContractAddress: activeNet.arc.slabContractAddress,
   arcVaultRouterContractAddress: activeNet.arc.vaultRouterContractAddress,
   publicApiBaseUrl: String(process.env.PUBLIC_API_BASE_URL || process.env.RENDER_EXTERNAL_URL || "http://127.0.0.1:4100").trim().replace(/\/$/, ""),
+  publicWebBaseUrl: String(
+    process.env.PUBLIC_WEB_BASE_URL ||
+      corsAllowedOrigins.find((o) => /^https?:\/\//i.test(o)) ||
+      process.env.PUBLIC_API_BASE_URL ||
+      process.env.RENDER_EXTERNAL_URL ||
+      "http://127.0.0.1:4100",
+  )
+    .trim()
+    .replace(/\/$/, ""),
   arcFaucetUrl: activeNet.arc.faucetUrl || "https://faucet.circle.com",
   morseNetwork: activeNet.morse.network,
   morseSuiRpcUrl: activeNet.morse.suiRpcUrl,

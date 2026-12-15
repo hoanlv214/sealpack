@@ -24,6 +24,7 @@ export interface CardTemplate {
   edition: string;
   tagline: string;
   artworkId: string;
+  imageUrl?: string | null;
   poolCopies: number;
 }
 
@@ -900,6 +901,7 @@ export interface BinderCardSlot {
   edition: string;
   tagline: string;
   artworkId: string;
+  imageUrl?: string | null;
   sortOrder: number;
   ownedCount: number;
   historicalCount: number;

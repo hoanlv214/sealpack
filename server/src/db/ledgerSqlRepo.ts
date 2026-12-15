@@ -1014,6 +1014,7 @@ export async function getBinderDataSql(
       edition: string;
       tagline: string;
       artwork_id: string;
+      image_url: string | null;
       sort_order: number;
     }>(`SELECT * FROM sealpack_collection_cards ORDER BY collection_id ASC, sort_order ASC`),
     pool.query<{
@@ -1088,6 +1089,7 @@ export async function getBinderDataSql(
         edition: c.edition,
         tagline: c.tagline,
         artworkId: c.artwork_id,
+        imageUrl: c.image_url ?? null,
         sortOrder: c.sort_order,
         ownedCount: ownedIds.length,
         historicalCount: histIds.length,
@@ -1172,13 +1174,14 @@ export async function getCardDetailSql(
     edition: string;
     tagline: string;
     artwork_id: string;
+    image_url: string | null;
     pool_copies: number;
     legacy_record: PullRecord | null;
   }>(
     `
     SELECT
       ci.*,
-      cc.name, cc.set_name, cc.grade, cc.edition, cc.tagline, cc.artwork_id, cc.pool_copies,
+      cc.name, cc.set_name, cc.grade, cc.edition, cc.tagline, cc.artwork_id, cc.image_url, cc.pool_copies,
       sp.record AS legacy_record
     FROM sealpack_card_instances ci
     JOIN sealpack_collection_cards cc ON cc.card_definition_id = ci.card_definition_id

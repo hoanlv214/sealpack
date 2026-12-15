@@ -38,7 +38,7 @@ export async function applyP0Seed(client: PoolClient): Promise<void> {
     `
     INSERT INTO sealpack_collection_cards (
       card_definition_id, collection_id, name, set_name, rarity, grade,
-      fmv_usdc, edition, tagline, artwork_id, pool_copies, sort_order
+      fmv_usdc, edition, tagline, artwork_id, pool_copies, sort_order, image_url
     )
     SELECT * FROM unnest(
       $1::text[],
@@ -52,7 +52,8 @@ export async function applyP0Seed(client: PoolClient): Promise<void> {
       $9::text[],
       $10::text[],
       $11::integer[],
-      $12::integer[]
+      $12::integer[],
+      $13::text[]
     )
     ON CONFLICT (card_definition_id) DO UPDATE SET
       collection_id = EXCLUDED.collection_id,
@@ -65,7 +66,8 @@ export async function applyP0Seed(client: PoolClient): Promise<void> {
       tagline = EXCLUDED.tagline,
       artwork_id = EXCLUDED.artwork_id,
       pool_copies = EXCLUDED.pool_copies,
-      sort_order = EXCLUDED.sort_order
+      sort_order = EXCLUDED.sort_order,
+      image_url = COALESCE(EXCLUDED.image_url, sealpack_collection_cards.image_url)
     `,
     [
       cards.map((c) => c.cardDefinitionId),
@@ -80,6 +82,7 @@ export async function applyP0Seed(client: PoolClient): Promise<void> {
       cards.map((c) => c.artworkId),
       cards.map((c) => c.poolCopies),
       cards.map((c) => c.sortOrder),
+      cards.map((c) => c.imageUrl ?? null),
     ],
   );
 
