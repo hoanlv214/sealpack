@@ -70,6 +70,7 @@ Deep-dive documentation:
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Provenance isolation, concurrency locking, PostgreSQL Outbox, ERC-721 state machine, Retention Foundation, 3-Slab Deck Duel, and auth model.
 - [docs/API.md](docs/API.md) — Complete REST & SSE endpoint reference, auth requirements, and payloads.
 - [docs/STAGING_CHECKLIST.md](docs/STAGING_CHECKLIST.md) — Pre-deploy secrets, Migration `012`–`014` rollout/rollback plan, live smoke tests, and commit batching.
+- [docs/MAINNET_ECONOMICS_ROADMAP.md](docs/MAINNET_ECONOMICS_ROADMAP.md) — Unit economics audit, Arc Mainnet `$5/$10/$25/$50` pricing & margin model, anti-sniping/anti-dead-pool design, lazy minting, and phased launch roadmap.
 - [docs/audit/sealpack-contracts-audit.md](docs/audit/sealpack-contracts-audit.md) — Internal security review of `SealPackVaultRouter.sol` & hardened `SealPackSlab.sol` (`262/262` Foundry tests, `45/45` Arc Testnet fork checks, Slither `0 High`).
 
 ---
@@ -85,6 +86,7 @@ sealpack/
 ├── docs/
 │   ├── ARCHITECTURE.md           # Deep-dive security, concurrency, dual-network, Retention & Deck Duel
 │   ├── API.md                    # Complete HTTP + SSE API documentation
+│   ├── MAINNET_ECONOMICS_ROADMAP.md # Arc Mainnet unit economics, EV/buyback tuning & anti-sniping roadmap
 │   └── STAGING_CHECKLIST.md      # Staging env checklist, Migration 012–014 rollout/rollback & smoke tests
 ├── server/
 │   ├── src/
