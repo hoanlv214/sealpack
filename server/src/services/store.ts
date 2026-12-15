@@ -122,6 +122,10 @@ import {
   type WalrusSealAnchor,
 } from "./poolEngine.js";
 
+export function isHideLivePoolEvEnabled(): boolean {
+  return String(process.env.SEALPACK_HIDE_LIVE_POOL_EV ?? "true").trim().toLowerCase() !== "false";
+}
+
 export interface PullRecord {
   pullId: string;
   machineId: CardMachineId;
@@ -1120,16 +1124,19 @@ export class SealPackStore {
   }
 
   static sanitizePublicMachineStats(machine: MachineConfig, stats: LiveMachineStats): LiveMachineStats {
-    const inDeepSniperZone = stats.remainingCount > 0 && stats.remainingCount <= 25;
-    if (!inDeepSniperZone) {
+    const hideLivePoolStats =
+      stats.remainingCount > 0 && (isHideLivePoolEvEnabled() || stats.remainingCount <= 25);
+    if (!hideLivePoolStats) {
       return {
         ...stats,
+        blindStats: false,
         liveEvUsdc: roundUsdc(stats.liveEvUsdc, 3),
         liveBuybackEvUsdc: roundUsdc(stats.liveBuybackEvUsdc, 3),
       };
     }
     return {
       ...stats,
+      blindStats: true,
       liveEvUsdc: roundUsdc(stats.baseEvUsdc, 3),
       liveBuybackEvUsdc: roundUsdc(stats.baseEvUsdc * machine.buybackRate, 3),
       odds: stats.odds.map((row) => ({
@@ -1257,6 +1264,7 @@ export class SealPackStore {
     if (!machine) throw new Error(`Unknown machine: ${machineId}`);
     const pool = this.state!.pools[machine.id];
     if (!pool) throw new Error(`Active pool not initialized for machine: ${machineId}`);
+    const hideActiveSlotRefs = isHideLivePoolEvEnabled() && pool.slots.some((s) => !s.opened);
     return {
       poolId: pool.poolId,
       machineId: pool.machineId,
@@ -1264,13 +1272,13 @@ export class SealPackStore {
       merkleRoot: pool.merkleRoot,
       createdAt: pool.createdAt,
       walrusSeal: pool.walrusSeal,
-      // Strictly redacted: unopened slots reveal ONLY commitment, never card or salt
+      // Strictly redacted: unopened slots reveal ONLY commitment; active pools hide pullId/openedAt
       slots: pool.slots.map((s) => ({
         slotIndex: s.slotIndex,
         opened: s.opened,
         commitment: s.commitment,
-        openedAt: s.openedAt,
-        pullId: s.pullId,
+        openedAt: hideActiveSlotRefs ? undefined : s.openedAt,
+        pullId: hideActiveSlotRefs ? undefined : s.pullId,
       })),
     };
   }
@@ -2264,6 +2272,26 @@ export class SealPackStore {
       { defaultPageSize: 20, legacyDefaultPageSize: 40, maxPageSize: 100 },
     );
 
+    const activePoolIds = new Set<string>();
+    for (const pool of Object.values(this.state!.pools)) {
+      if (pool && pool.slots.some((s) => !s.opened)) {
+        activePoolIds.add(pool.poolId);
+      }
+    }
+    const hideActiveBatchMeta = isHideLivePoolEvEnabled();
+    const redactFeedPull = (pull: PullRecord): PullRecord => {
+      if (hideActiveBatchMeta && activePoolIds.has(pull.poolId)) {
+        return {
+          ...pull,
+          poolId: "",
+          batchNumber: 0,
+          slotIndex: -1,
+          salt: "",
+        };
+      }
+      return { ...pull, salt: "" };
+    };
+
     if (this.repo.listGlobalPullFeed) {
       const res = await this.repo.listGlobalPullFeed({
         machineId,
@@ -2272,7 +2300,7 @@ export class SealPackStore {
         offset: parsed.offset,
       });
       return {
-        items: res.items,
+        items: res.items.map(redactFeedPull),
         pagination: buildPaginationMeta(res.total, parsed.page, parsed.pageSize),
       };
     }
@@ -2299,7 +2327,7 @@ export class SealPackStore {
       return true;
     });
     return {
-      items: filtered.slice(parsed.offset, parsed.offset + parsed.pageSize),
+      items: filtered.slice(parsed.offset, parsed.offset + parsed.pageSize).map(redactFeedPull),
       pagination: buildPaginationMeta(filtered.length, parsed.page, parsed.pageSize),
     };
   }

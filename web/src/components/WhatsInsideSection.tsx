@@ -43,7 +43,7 @@ export function WhatsInsideSection({
       .sort((a, b) => b.fmvUsdc - a.fmvUsdc)
       .map((card) => ({
         card,
-        remainingCopies: chaseMap.get(card.id),
+        remainingCopies: machine.stats.blindStats ? undefined : chaseMap.get(card.id),
       }));
   }, [machine]);
 
@@ -174,7 +174,8 @@ export function WhatsInsideSection({
                         <td>
                           <div className="font-semibold text-white">{p.card.name}</div>
                           <div className="mono text-[10.5px] text-slate-400">
-                            {p.card.rarity.toUpperCase()} · Slot #{p.slotIndex + 1}
+                            {p.card.rarity.toUpperCase()}
+                            {p.slotIndex >= 0 ? ` · Slot #${p.slotIndex + 1}` : " · Active Batch"}
                           </div>
                         </td>
                         <td className="mono font-bold text-[#C7F284]">

@@ -7,7 +7,7 @@ import type {
 } from "../db/types.js";
 import { roundUsdc } from "./poolEngine.js";
 import { resolvePullFundingSource } from "./provenance.js";
-import type { PullRecord, SealPackStore } from "./store.js";
+import { isHideLivePoolEvEnabled, type PullRecord, type SealPackStore } from "./store.js";
 
 export interface ScoutFactMetric {
   label: string;
@@ -122,20 +122,21 @@ export async function computeMachineEvReport(
 
   for (const entry of filtered) {
     const { config, stats, walrusSeal, merkleRoot } = entry;
-    const distribution = await store.getRemainingCardDistribution(config.id);
+    const hideLivePoolStats =
+      stats.remainingCount > 0 && (isHideLivePoolEvEnabled() || stats.remainingCount <= 25);
+    const distribution = hideLivePoolStats ? [] : await store.getRemainingCardDistribution(config.id);
     const totalRemainingCopies = distribution.reduce((acc, d) => acc + d.remainingCopies, 0);
     const breakEvenCopies = distribution
       .filter((d) => d.fmvUsdc >= config.packPriceUsdc)
       .reduce((acc, d) => acc + d.remainingCopies, 0);
 
-    // G2-2: In the deep sniper zone (<=25 slots) never derive odds from the live remaining deck;
-    // fall back to the static base distribution so nothing about the remaining slots leaks.
-    const deepZoneForOdds = stats.remainingCount > 0 && stats.remainingCount <= 25;
+    // G2-2 / Blind-EV: Never derive live odds from the remaining deck when blind stats apply;
+    // fall back to the static base distribution so nothing about remaining slots leaks.
     const baseTotalCopies = config.cards.reduce((acc, c) => acc + c.poolCopies, 0);
     const baseBreakEvenCopies = config.cards
       .filter((c) => c.fmvUsdc >= config.packPriceUsdc)
       .reduce((acc, c) => acc + c.poolCopies, 0);
-    const breakEvenProbabilityPct = deepZoneForOdds
+    const breakEvenProbabilityPct = hideLivePoolStats
       ? baseTotalCopies > 0
         ? roundUsdc((baseBreakEvenCopies / baseTotalCopies) * 100, 2)
         : 0
@@ -155,8 +156,7 @@ export async function computeMachineEvReport(
     const mythicRow = stats.odds.find((o) => o.rarity === "mythic");
     const epicRow = stats.odds.find((o) => o.rarity === "epic");
 
-    const inDeepSniperZone = stats.remainingCount > 0 && stats.remainingCount <= 25;
-    const topRemainingChaseCards = inDeepSniperZone
+    const topRemainingChaseCards = hideLivePoolStats
       ? []
       : distribution
           .filter((d) => (d.rarity === "mythic" || d.rarity === "epic") && d.remainingCopies > 0)

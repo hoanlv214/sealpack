@@ -1675,7 +1675,7 @@ export async function getUnifiedActivityFeedPagedSql(
             ci.initial_owner_wallet AS actor_wallet,
             NULL::text AS counterparty_wallet,
             cc.name AS title,
-            UPPER(ci.machine_id) || ' · ' || UPPER(ci.rarity) || ' · Slot #' || (ci.slot_index + 1)::text AS subtitle,
+            UPPER(ci.machine_id) || ' · ' || UPPER(ci.rarity) AS subtitle,
             ci.fmv_usdc::text AS amount_usdc,
             ci.card_instance_id AS primary_card_instance_id,
             ci.card_instance_id AS reference_id,

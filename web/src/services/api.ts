@@ -116,6 +116,7 @@ export interface MachineSummary {
     liveBuybackEvUsdc: number;
     odds: RarityRow[];
     chaseCards: Array<{ card: CardTemplate; remainingCopies: number }>;
+    blindStats?: boolean;
   };
   walrusSeal?: WalrusAnchor;
   merkleRoot: string;

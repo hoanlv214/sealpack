@@ -35,7 +35,7 @@ export function OddsPanel({
         <div className="flex items-center gap-2">
           <BarChart3 size={15} className="text-[#C7F284]" />
           <span className="text-[13px] font-semibold text-slate-100">
-            Live Pool Odds ({machine.stats.remainingCount}/{machine.stats.totalSlots})
+            {machine.stats.blindStats ? "Pool Odds" : "Live Pool Odds"} ({machine.stats.remainingCount}/{machine.stats.totalSlots})
           </span>
         </div>
 
@@ -67,7 +67,9 @@ export function OddsPanel({
           <strong className="mono text-[12.5px] text-white">${machine.stats.baseEvUsdc.toFixed(4)}</strong>
         </div>
         <div className="rounded-xl border border-white/[0.06] bg-[#0B1015] p-2.5">
-          <div className="text-[10px] text-slate-400">Live EV</div>
+          <div className="text-[10px] text-slate-400">
+            {machine.stats.blindStats ? "Pool EV" : "Live EV"}
+          </div>
           <strong className="mono text-[12.5px] text-[#C7F284]">${machine.stats.liveEvUsdc.toFixed(4)}</strong>
         </div>
         <div className="rounded-xl border border-white/[0.06] bg-[#0B1015] p-2.5">
@@ -121,10 +123,16 @@ export function OddsPanel({
               <div
                 className={cn(
                   "mono text-center py-1 px-2 rounded-lg border border-white/[0.07] bg-[#0B1015] text-[10.5px]",
-                  entry.remainingCopies > 0 ? "text-emerald-400" : "text-rose-400",
+                  machine.stats.blindStats
+                    ? "text-slate-300"
+                    : entry.remainingCopies > 0
+                      ? "text-emerald-400"
+                      : "text-rose-400",
                 )}
               >
-                {entry.remainingCopies} left in pool
+                {machine.stats.blindStats
+                  ? `${entry.card.poolCopies} per batch`
+                  : `${entry.remainingCopies} left in pool`}
               </div>
             </div>
           ))}

@@ -1931,7 +1931,7 @@ export class JsonP0StoreHelper {
           actorWallet: p.ownerWallet.toLowerCase(),
           counterpartyWallet: null,
           title: p.card.name,
-          subtitle: `${p.machineId.toUpperCase()} · ${p.card.rarity.toUpperCase()} · Slot #${p.slotIndex + 1}`,
+          subtitle: `${p.machineId.toUpperCase()} · ${p.card.rarity.toUpperCase()}`,
           amountUsdc: p.card.fmvUsdc,
           primaryCardInstanceId: p.pullId,
           referenceId: p.pullId,

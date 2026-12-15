@@ -73,6 +73,7 @@ export interface LiveMachineStats {
     card: CardTemplate;
     remainingCopies: number;
   }>;
+  blindStats?: boolean;
 }
 
 export function stableSortKeys(value: unknown): unknown {
